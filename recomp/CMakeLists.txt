@@ -12,6 +12,12 @@ else()
     set(PPC_DIR ${ROOT}/ppc)
     set(PPC_CONFIG config/nfsmw.toml)
 endif()
+# Android (nfsc-android): the generated code may live outside the checkout
+# (the PC tool's output for the player's own default.xex).
+set(SB_PPC_DIR "" CACHE PATH "XenonRecomp's output, when not in ppc/ or ppc-carbon/")
+if(SB_PPC_DIR)
+    set(PPC_DIR ${SB_PPC_DIR})
+endif()
 file(GLOB PPC_SOURCES ${PPC_DIR}/*.cpp)
 if(NOT PPC_SOURCES)
     message(FATAL_ERROR "No generated sources in ${PPC_DIR}. Run XenonRecomp (${PPC_CONFIG}) first.")

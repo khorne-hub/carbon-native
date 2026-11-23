@@ -14,6 +14,9 @@
 #ifdef __APPLE__
 #include <mach/mach.h>
 #endif
+#ifdef __ANDROID__
+#include <sys/syscall.h>
+#endif
 
 bool Memory::MapPhysicalMirrors()
 {
@@ -32,6 +35,19 @@ bool Memory::MapPhysicalMirrors()
         return false;
     }
     bool ok = true;
+#elif defined(__ANDROID__)
+    // Android has no shm_open: an anonymous memfd (the syscall, as bionic's
+    // memfd_create wrapper needs API 30), sized like the shm object below.
+    int fd = int(syscall(__NR_memfd_create, "speedbreaker-physical", 0u));
+    if (fd < 0)
+    {
+        failedError = errno;
+        perror("[memory] memfd_create");
+        return false;
+    }
+    bool ok = ftruncate(fd, PHYSICAL_SIZE) == 0;
+    if (!ok)
+        failedError = errno;
 #else
     char name[64];
     snprintf(name, sizeof(name), "/speedbreaker-%d", int(getpid()));

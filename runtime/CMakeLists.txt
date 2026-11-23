@@ -73,6 +73,17 @@ if(IOS)
     # On iOS the app is linked and signed by Xcode (scripts/ios): the runtime
     # is a static library there, and the app links it with the rest.
     add_library(SpeedBreaker STATIC ${RUNTIME_SOURCES})
+elseif(ANDROID)
+    # Android (nfsc-android): the runtime and the game's code are one shared
+    # library, libspeedbreaker.so, which SDLActivity loads (SDL_main).
+    add_library(SpeedBreaker SHARED ${RUNTIME_SOURCES})
+    set_target_properties(SpeedBreaker PROPERTIES OUTPUT_NAME speedbreaker)
+    target_link_libraries(SpeedBreaker PRIVATE android log)
+    # 16 KB pages (Android 15+ devices).
+    # The static libraries' symbols stay inside it (FFmpeg's NEON tables need that).
+    target_link_options(SpeedBreaker PRIVATE -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL)
+    # What the NDK lacks: std::atomic_ref, backtrace() (platform/android/compat.h).
+    target_compile_options(SpeedBreaker PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/platform/android/compat.h\">")
 else()
     add_executable(SpeedBreaker ${RUNTIME_SOURCES})
 endif()

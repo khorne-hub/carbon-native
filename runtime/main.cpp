@@ -44,6 +44,9 @@
 #include <platform/ios_files.h>
 #include <platform/ios_ui.h>
 #endif
+#ifdef __ANDROID__
+#include <SDL3/SDL_main.h>  // SDLActivity loads the library and calls SDL_main (main, renamed)
+#endif
 
 #include <cerrno>
 #include <csignal>
