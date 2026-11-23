@@ -438,7 +438,15 @@ namespace report
         std::filesystem::path dir = LogDirectory();
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
+#ifdef __ANDROID__
+        // Android port: Settings > System > Logs kept (the app sets NFSMW_LOG_KEEP).
+        size_t keep = kKeepSessions;
+        if (const char* v = std::getenv("NFSMW_LOG_KEEP"); v && std::atoi(v) >= 1 && std::atoi(v) <= 100)
+            keep = size_t(std::atoi(v));
+        detail::KeepNewest(dir.string(), "", ".log", keep - 1);
+#else
         detail::KeepNewest(dir.string(), "", ".log", kKeepSessions - 1);
+#endif
         int file = -1;
         for (int attempt = 1; attempt < 10 && file < 0; attempt++)
         {

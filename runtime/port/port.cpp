@@ -37,6 +37,11 @@ namespace port
 
     bool ProcessEvent(const SDL_Event& e)
     {
+        // The app's lifecycle (the runtime suspends the game itself: video/presenter.cpp).
+        if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND)
+            Pause();
+        else if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND)
+            Resume();
         // Android's Back: the editor closes, our menu closes, else it opens.
         if (e.type == SDL_EVENT_KEY_DOWN && (e.key.key == SDLK_AC_BACK || e.key.scancode == SDL_SCANCODE_AC_BACK) && !e.key.repeat)
         {

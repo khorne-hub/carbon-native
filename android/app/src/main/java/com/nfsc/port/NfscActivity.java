@@ -68,6 +68,24 @@ public class NfscActivity extends SDLActivity {
             if (ext != null) {
                 // Development: files/env.txt (KEY=VALUE lines) for the runtime's NFSMW_* switches, and
                 // files/gpu_selftest for the renderer's check on this GPU (NFSMW_GPU_SELFTEST).
+                // The log's cap and how many sessions' logs stay (Settings > System, nfsc-port.ini): read
+                // before the runtime starts its log.
+                File ini = new File(ext, "data/speedbreaker-carbon/nfsc-port.ini");
+                int capMb = 8, kept = 10;
+                if (ini.isFile()) {
+                    try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(ini))) {
+                        for (String line; (line = r.readLine()) != null; ) {
+                            if (line.startsWith("log_cap_mb="))
+                                capMb = Integer.parseInt(line.substring(11).trim());
+                            else if (line.startsWith("logs_kept="))
+                                kept = Integer.parseInt(line.substring(10).trim());
+                        }
+                    } catch (Exception e) {
+                        Log.w(TAG, "nfsc-port.ini: " + e);
+                    }
+                }
+                Os.setenv("NFSMW_LOG_MAX_KB", Integer.toString(Math.max(1, capMb) * 1024), true);
+                Os.setenv("NFSMW_LOG_KEEP", Integer.toString(Math.max(1, kept)), true);
                 if (new File(ext, "gpu_selftest").isFile())
                     Os.setenv("NFSMW_GPU_SELFTEST", "1", true);
                 File env = new File(ext, "env.txt");
