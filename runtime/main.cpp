@@ -46,6 +46,7 @@
 #endif
 #ifdef __ANDROID__
 #include <SDL3/SDL_main.h>  // SDLActivity loads the library and calls SDL_main (main, renamed)
+#include <port/port.h>      // the Android port's layer (our menu, touch controls, import screen)
 #endif
 
 #include <cerrno>
@@ -502,6 +503,9 @@ int main(int argc, char** argv)
     // The window must live on the main thread (macOS); the game gets its own.
     bool windowed = video::Initialize();
 #ifdef __ANDROID__
+    port::Init();  // after the settings and the window (its frame-rate request needs the activity)
+#endif
+#ifdef __ANDROID__
     // NFSMW_GPU_SELFTEST=1 (the app's files/gpu_selftest): the renderer's own
     // check on this GPU, before the game or its installer (gpu/renderer.cpp).
     if (const char* v = std::getenv("NFSMW_GPU_SELFTEST"); windowed && v && v[0] == '1')
@@ -601,7 +605,12 @@ int main(int argc, char** argv)
     else if (windowed)
     {
         // First run: install from the player's disc image.
+#ifdef __ANDROID__
+        // (Android: our screen, with the system's file picker.)
+        std::optional<std::filesystem::path> installed = port::RunMissingGame([] { return video::RunFrame(); });
+#else
         std::optional<std::filesystem::path> installed = ui::RunInstaller([] { return video::RunFrame(); });
+#endif
         if (!installed)
         {
             if (settings::Dirty())

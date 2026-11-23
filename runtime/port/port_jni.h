@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// nfsc-android: the app's side, through JNI (NfscActivity.java): haptics,
+// sharing, the system's file picker (SAF) and the display's refresh rate.
+// Results of a pick come back from the UI thread (nativePicked) and are taken
+// here once, on the main thread.
+#pragma once
+#include <cstdint>
+#include <string>
+
+namespace port::jni
+{
+    enum class Pick : int { Iso = 1, Folder = 2, Layout = 3 };
+
+    void Vibrate(int ms);
+    void ShareText(const std::string& subject, const std::string& text);
+    void ShareFile(const std::string& path, const std::string& mime);
+    void PickFile(Pick kind);
+    // Iso: fd >= 0 open on the picked image (path "/proc/self/fd/N"); Folder:
+    // `path` is the folder it was copied to (the app copies a SAF tree into the
+    // game folder), `error` empty when the copy finished. Layout: `text`.
+    struct Picked
+    {
+        int fd = -1;
+        std::string name, path, text, error;
+    };
+    bool TakePicked(Pick kind, Picked& out);
+    bool TakePickedText(Pick kind, std::string& text);
+    // A folder copy under way (Pick::Folder).
+    struct Copy
+    {
+        bool running = false;
+        uint64_t done = 0, total = 0;
+        std::string file;
+    };
+    Copy FolderCopy();
+    void CancelFolderCopy();
+    // The display's refresh rate for this window (0: the system's choice).
+    void SetRefreshRate(float hz);
+    // The display's modes, "60, 90, 120" (for the menu's note).
+    std::string RefreshRates();
+    // Android's sustained performance mode (Window.setSustainedPerformanceMode).
+    void SetSustained(bool on);
+    // Keep the screen on while the game runs.
+    void KeepScreenOn(bool on);
+}

@@ -27,6 +27,12 @@
 
         <meta-data android:name="SDL_ENV.SDL_ANDROID_TRAP_BACK_BUTTON" android:value="1" />
 
+        <!-- The log the player shares (Settings > System > Share the log): one read-only file. -->
+        <provider android:name=".LogProvider"
+            android:authorities="${applicationId}.logs"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <activity android:name=".NfscActivity"
             android:label="@string/app_name"
             android:alwaysRetainTaskState="true"

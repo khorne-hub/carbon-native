@@ -1,17 +1,36 @@
 // nfsc-android: SpeedBreaker: Carbon on Android. GPL-3.0-or-later (see COPYING).
 package com.nfsc.port;
 
+import android.content.Intent;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
 import android.system.Os;
 import android.util.Log;
+import android.view.Display;
+import android.view.Surface;
+import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.view.WindowManager;
 
 import org.libsdl.app.SDLActivity;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 
 /**
  * The game's activity. The APK carries no game code: the runtime with the code recompiled from the player's own
@@ -71,6 +90,265 @@ public class NfscActivity extends SDLActivity {
         if (ext != null)
             importGameLib(new File(ext, GAME_LIB));
         super.onCreate(savedInstanceState);
+        // The game's library is loaded by the JVM too (SDL then dlopens the same one), so its JNI methods
+        // (nativePicked, nativeCopyProgress) resolve.
+        File lib = gameLib();
+        if (lib.isFile()) {
+            try {
+                System.load(lib.getAbsolutePath());
+                hasGame = true;
+            } catch (Throwable t) {
+                Log.e(TAG, "System.load " + lib + ": " + t);
+            }
+        }
+        fullscreen();
+    }
+
+    boolean hasGame;
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus)
+            fullscreen();
+    }
+
+    /** Edge to edge, without the status and navigation bars (a swipe shows them for a moment). */
+    void fullscreen() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            WindowInsetsController c = getWindow().getInsetsController();
+            if (c != null) {
+                c.hide(WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
+                c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            }
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        }
+        if (Build.VERSION.SDK_INT >= 28) {
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+            getWindow().setAttributes(lp);
+        }
+    }
+
+    // ---- Called from the native side (port/port_jni.cpp), on SDL's thread --------------------------------------
+
+    static native void nativePicked(int kind, int fd, String name, String path, String text, String error);
+    static native void nativeCopyProgress(boolean running, long done, long total, String file);
+
+    static final int PICK_ISO = 1, PICK_FOLDER = 2, PICK_LAYOUT = 3;
+    volatile boolean cancelCopy;
+
+    public void vibrate(int ms) {
+        Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+        if (v == null || !v.hasVibrator())
+            return;
+        if (Build.VERSION.SDK_INT >= 26)
+            v.vibrate(VibrationEffect.createOneShot(Math.max(1, ms), VibrationEffect.DEFAULT_AMPLITUDE));
+        else
+            v.vibrate(ms);
+    }
+
+    public void shareText(String subject, String text) {
+        runOnUiThread(() -> {
+            Intent i = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_SUBJECT, subject)
+                .putExtra(Intent.EXTRA_TEXT, text);
+            startActivity(Intent.createChooser(i, subject));
+        });
+    }
+
+    /** A copy of the file (the log) in the cache, handed out by LogProvider. */
+    public void shareFile(String path, String mime) {
+        File dst = LogProvider.report(this);
+        try (InputStream in = new FileInputStream(path); OutputStream out = new FileOutputStream(dst)) {
+            byte[] buf = new byte[1 << 16];
+            for (int n; (n = in.read(buf)) > 0; )
+                out.write(buf, 0, n);
+        } catch (Exception e) {
+            Log.e(TAG, "share " + path + ": " + e);
+            return;
+        }
+        runOnUiThread(() -> {
+            Intent i = new Intent(Intent.ACTION_SEND).setType(mime).putExtra(Intent.EXTRA_STREAM, LogProvider.uri(this))
+                .putExtra(Intent.EXTRA_SUBJECT, "NFS Carbon (Android) log").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(i, "Log"));
+        });
+    }
+
+    public void pickFile(int kind) {
+        runOnUiThread(() -> {
+            Intent i;
+            if (kind == PICK_FOLDER)
+                i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            else {
+                i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType(kind == PICK_LAYOUT ? "text/*" : "*/*");
+            }
+            try {
+                startActivityForResult(i, 0x4E00 + kind);
+            } catch (Exception e) {
+                nativePicked(kind, -1, "", "", "", "No file picker: " + e);
+            }
+        });
+    }
+
+    public void cancelCopy() { cancelCopy = true; }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        int kind = request - 0x4E00;
+        if (kind < PICK_ISO || kind > PICK_LAYOUT)
+            return;
+        Uri uri = data != null ? data.getData() : null;
+        if (result != RESULT_OK || uri == null) {
+            nativePicked(kind, -1, "", "", "", "");
+            return;
+        }
+        String name = displayName(uri);
+        try {
+            if (kind == PICK_ISO) {
+                ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r");
+                nativePicked(kind, pfd.detachFd(), name, "", "", "");
+            } else if (kind == PICK_LAYOUT) {
+                try (InputStream in = getContentResolver().openInputStream(uri)) {
+                    ByteArrayOutputStream b = new ByteArrayOutputStream();
+                    byte[] buf = new byte[8192];
+                    for (int n; (n = in.read(buf)) > 0 && b.size() < (1 << 20); )
+                        b.write(buf, 0, n);
+                    nativePicked(kind, -1, name, "", b.toString("UTF-8"), "");
+                }
+            } else
+                copyTree(uri);
+        } catch (Exception e) {
+            nativePicked(kind, -1, name, "", "", e.toString());
+        }
+    }
+
+    String displayName(Uri uri) {
+        try (Cursor c = getContentResolver().query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst())
+                return c.getString(0);
+        } catch (Exception ignored) {
+        }
+        return uri.getLastPathSegment();
+    }
+
+    /** A folder picked with SAF, copied into the game folder (NFSMW_GAME_DIR) on a thread; the native side then
+     *  verifies it with the runtime's installer. The folder may hold the disc itself or one folder with it. */
+    void copyTree(Uri tree) {
+        File dst = new File(getExternalFilesDir(null), "game/files");
+        cancelCopy = false;
+        new Thread(() -> {
+            String error = "";
+            try {
+                List<String[]> files = new ArrayList<>();  // {document id, relative path, size}
+                String root = DocumentsContract.getTreeDocumentId(tree);
+                list(tree, root, "", files, 0);
+                long total = 0, done = 0;
+                for (String[] f : files)
+                    total += Long.parseLong(f[2]);
+                byte[] buf = new byte[1 << 20];
+                for (String[] f : files) {
+                    if (cancelCopy)
+                        throw new Exception("Cancelled");
+                    File out = new File(dst, f[1]);
+                    out.getParentFile().mkdirs();
+                    Uri doc = DocumentsContract.buildDocumentUriUsingTree(tree, f[0]);
+                    try (InputStream in = getContentResolver().openInputStream(doc); OutputStream o = new FileOutputStream(out)) {
+                        for (int n; (n = in.read(buf)) > 0; ) {
+                            o.write(buf, 0, n);
+                            done += n;
+                            nativeCopyProgress(true, done, total, f[1]);
+                            if (cancelCopy)
+                                throw new Exception("Cancelled");
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                error = e.getMessage() != null ? e.getMessage() : e.toString();
+            }
+            nativeCopyProgress(false, 0, 0, "");
+            nativePicked(PICK_FOLDER, -1, "", dst.getAbsolutePath(), "", error);
+        }, "nfsc-copy").start();
+    }
+
+    void list(Uri tree, String parent, String rel, List<String[]> out, int depth) {
+        if (depth > 8)
+            return;
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
+        try (Cursor c = getContentResolver().query(children, new String[] {DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE}, null, null, null)) {
+            while (c != null && c.moveToNext()) {
+                String id = c.getString(0), name = c.getString(1), mime = c.getString(2);
+                String path = rel.isEmpty() ? name : rel + "/" + name;
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime))
+                    list(tree, id, path, out, depth + 1);
+                else
+                    out.add(new String[] {id, path, Long.toString(c.getLong(3))});
+            }
+        }
+    }
+
+    /** The display's refresh rate for this window: the mode closest to `hz` at the current size (0: the system's). */
+    public void setRefreshRate(float hz) {
+        runOnUiThread(() -> {
+            Display d = getWindowManager().getDefaultDisplay();
+            WindowManager.LayoutParams lp = getWindow().getAttributes();
+            int best = 0;
+            if (hz > 0 && Build.VERSION.SDK_INT >= 23) {
+                Display.Mode cur = d.getMode();
+                float bestDiff = Float.MAX_VALUE;
+                for (Display.Mode m : d.getSupportedModes()) {
+                    if (m.getPhysicalWidth() != cur.getPhysicalWidth() || m.getPhysicalHeight() != cur.getPhysicalHeight())
+                        continue;
+                    float diff = Math.abs(Math.min(m.getRefreshRate(), hz) - hz) + (m.getRefreshRate() > hz + 1 ? 0.5f : 0);
+                    if (diff < bestDiff) {
+                        bestDiff = diff;
+                        best = m.getModeId();
+                    }
+                }
+                lp.preferredDisplayModeId = best;
+            }
+            lp.preferredRefreshRate = hz > 0 ? Math.min(hz, 1000f) : 0;
+            getWindow().setAttributes(lp);
+            Log.i(TAG, "refresh rate asked: " + hz + " Hz (mode " + best + ")");
+        });
+    }
+
+    public String refreshRates() {
+        StringBuilder b = new StringBuilder();
+        if (Build.VERSION.SDK_INT >= 23) {
+            List<Integer> seen = new ArrayList<>();
+            for (Display.Mode m : getWindowManager().getDefaultDisplay().getSupportedModes()) {
+                int r = Math.round(m.getRefreshRate());
+                if (!seen.contains(r)) {
+                    seen.add(r);
+                    b.append(b.length() > 0 ? ", " : "").append(r);
+                }
+            }
+        }
+        return b.toString();
+    }
+
+    public void setSustained(boolean on) {
+        runOnUiThread(() -> {
+            if (Build.VERSION.SDK_INT >= 24)
+                getWindow().setSustainedPerformanceMode(on);
+        });
+    }
+
+    public void keepScreenOn(boolean on) {
+        runOnUiThread(() -> {
+            if (on)
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            else
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        });
     }
 
     /** A libspeedbreaker.so pushed from the PC: moved into the private folder (code can't run from shared storage). */

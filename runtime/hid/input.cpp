@@ -17,6 +17,10 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#ifdef __ANDROID__
+#include <port/port.h>
+#include <port/port_touch.h>
+#endif
 
 // key_map.h names XInput's bits as literals (it has no kernel header): keep
 // them the bits the game reads.
@@ -1347,7 +1351,12 @@ namespace hid
         else if (s_gamepad)
         {
             for (auto& [button, bit] : kButtonMap)
+#ifdef __ANDROID__
+                // (The player's mapping: Settings > Controller, port/port.h.)
+                if (bit != XAMINPUT_GAMEPAD_BACK && SDL_GetGamepadButton(s_gamepad, SDL_GamepadButton(port::PadSource(int(button)))))
+#else
                 if (bit != XAMINPUT_GAMEPAD_BACK && SDL_GetGamepadButton(s_gamepad, button))
+#endif
                     p.buttons |= bit;
             padBack = SDL_GetGamepadButton(s_gamepad, SDL_GAMEPAD_BUTTON_BACK);
             if (PadBackForGame(padBack, SDL_GetGamepadButton(s_gamepad, SDL_GAMEPAD_BUTTON_START)))
@@ -1393,6 +1402,17 @@ namespace hid
             if (r.axisSet[size_t(keymap::Axis::LX)])
                 lxFromWheel = false;
         }
+#ifdef __ANDROID__
+        // The touch controls (port/port_touch.h), merged as the keyboard is.
+        {
+            uint16_t touchButtons = 0;
+            const float lx0 = lx;
+            port::touch::Merge(touchButtons, lx, ly, rx, ry, lt, rt);
+            p.buttons |= touchButtons;
+            if (lx != lx0)
+                lxFromWheel = false;
+        }
+#endif
         p.lx = ToShort(lx);
         p.ly = ToShort(ly);
         p.rx = ToShort(rx);

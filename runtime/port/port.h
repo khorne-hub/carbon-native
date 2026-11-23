@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// nfsc-android: the Android port's own layer over SpeedBreaker's runtime: our
+// settings menu and touch controls in a racing look of our own (port_theme.h),
+// the touch layout editor, the "game missing" / import screen, the frame-rate
+// target and the app's side (JNI: SAF import, log sharing, haptics, the
+// display's refresh rate). Drawn with the runtime's Dear ImGui (ui/ui.cpp calls
+// in here on Android only); nothing here changes another platform's build.
+#pragma once
+#include <SDL3/SDL_events.h>
+
+#include <filesystem>
+#include <functional>
+#include <optional>
+
+namespace port
+{
+    // main.cpp, after the runtime's settings load.
+    void Init();
+    // ui::ProcessEvent, first: true when the event was ours (a finger on a
+    // touch control, the editor, Android's Back) and the UI must not see it.
+    bool ProcessEvent(const SDL_Event& e);
+    // ui::BeginFrame: whether anything of ours is on screen this frame (the
+    // touch controls, the editor), so the UI builds a frame for it.
+    bool WantsFrame();
+    // ui::BeginFrame, inside the ImGui frame, before the runtime's panels: the
+    // touch controls (or their editor).
+    void DrawOverlay();
+    // ui::BeginFrame, instead of the runtime's settings window (ui::DrawSettings).
+    void DrawMenu();
+    // ui::OpenSettings: the menu opened (back to its first tab).
+    void MenuOpened();
+    // main.cpp, instead of the runtime's installer: the "game missing" screen
+    // with the import (SAF: a folder, or an ISO/XISO), the settings and the
+    // touch editor. The installed folder, or nothing when the player quit.
+    std::optional<std::filesystem::path> RunMissingGame(const std::function<bool()>& runFrame);
+    // Every frame (main thread, the presenter): the virtual pad's state from
+    // the touch controls and the tilt sensor.
+    void Update();
+    // The app went to the background / came back (SDL's lifecycle events).
+    void Pause();
+    void Resume();
+    // The FPS the player chose (0: no cap), for the presenter's pacing and the
+    // display's refresh rate request; port_fps.cpp.
+    int TargetFps();
+
+    // hid/input.cpp: the physical button the player mapped to `target`
+    // (Settings > Controller > Mapping); the identity by default.
+    int PadSource(int target);
+}

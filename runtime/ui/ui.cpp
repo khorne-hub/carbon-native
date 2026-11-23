@@ -19,6 +19,9 @@
 // FeedWheelNav: the input events the backend has queued this frame; on iOS also DragToScroll (the window under a
 // touch, its scroll and the active item).
 #include <imgui_internal.h>
+#ifdef __ANDROID__
+#include <port/port.h>  // the Android port's menu, touch controls and screens
+#endif
 #if defined(__APPLE__) && TARGET_OS_IOS
 #include <platform/ios_ui.h>
 #endif
@@ -764,6 +767,10 @@ namespace ui
 #endif
         if (!s_ready)
             return;
+#ifdef __ANDROID__
+        if (port::ProcessEvent(e))
+            return;
+#endif
         bool forward = s_capturing.load(std::memory_order_relaxed);
         switch (e.type)
         {
@@ -1055,6 +1062,10 @@ namespace ui
             return false;
         if (s_settingsOpen || s_modal)
             return true;
+#ifdef __ANDROID__
+        if (port::WantsFrame())
+            return true;
+#endif
         std::lock_guard lock(s_toastMutex);
         return !s_toast.empty() || !s_toastQueue.empty();
     }
@@ -1083,8 +1094,14 @@ namespace ui
             toastText = CurrentToastLocked();
         }
         bool toast = !toastText.empty();
+#ifdef __ANDROID__
+        port::Update();
+        if (!s_modal && !s_settingsOpen && !perf && !toast && !port::WantsFrame())
+            return false;
+#else
         if (!s_modal && !s_settingsOpen && !perf && !toast)
             return false;
+#endif
         ImGui_ImplVulkan_NewFrame();
         ImGui_ImplSDL3_NewFrame();
         FeedWheelNav();  // after the backend's gamepads: a wheel's keys merged with the controller's
@@ -1137,6 +1154,9 @@ namespace ui
 #if defined(__APPLE__) && TARGET_OS_IOS
         DragToScroll();
 #endif
+#ifdef __ANDROID__
+        port::DrawOverlay();  // the touch controls (or their editor), under the panels
+#endif
         if (s_modal)
         {
             auto modal = s_modal;  // it may clear itself
@@ -1145,7 +1165,11 @@ namespace ui
         else
         {
             if (s_settingsOpen)
+#ifdef __ANDROID__
+                port::DrawMenu();
+#else
                 DrawSettings();
+#endif
             else if (perf)
                 DrawPerfOverlay();
         }
@@ -1196,6 +1220,9 @@ namespace ui
             return;
         s_settingsOpen = true;
         ResetSettingsMenu();
+#ifdef __ANDROID__
+        port::MenuOpened();
+#endif
         // Keys released while the UI wasn't listening would still read as held.
         ImGui::GetIO().ClearInputKeys();
         ImGui::GetIO().ClearInputMouse();

@@ -1,0 +1,103 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// nfsc-android: the port's layer, glued to the runtime (port.h).
+#ifdef __ANDROID__
+#include "port.h"
+#include "port_fps.h"
+#include "port_jni.h"
+#include "port_settings.h"
+#include "port_touch.h"
+
+#include <ui/ui.h>
+
+#include <SDL3/SDL.h>
+#include <imgui.h>
+
+#include <chrono>
+#include <cstdio>
+
+namespace port
+{
+    namespace
+    {
+        bool s_menuInModal = false;  // our menu opened from the missing-game screen
+        std::chrono::steady_clock::time_point s_last = std::chrono::steady_clock::now();
+    }
+
+    void MenuInModal(bool on) { s_menuInModal = on; }
+    bool MenuInModal() { return s_menuInModal; }
+
+    void Init()
+    {
+        LoadPrefs();
+        touch::Init();
+        fps::Apply();
+        fprintf(stderr, "[port] ready: language %s, touch %s, frame rate %d\n", P().lang == Lang::Es ? "es" : "en",
+            P().touch ? "on" : "off", P().fps);
+    }
+
+    bool ProcessEvent(const SDL_Event& e)
+    {
+        // Android's Back: the editor closes, our menu closes, else it opens.
+        if (e.type == SDL_EVENT_KEY_DOWN && (e.key.key == SDLK_AC_BACK || e.key.scancode == SDL_SCANCODE_AC_BACK) && !e.key.repeat)
+        {
+            if (touch::Editing())
+            {
+                touch::EndEdit();
+                return true;
+            }
+            if (s_menuInModal)
+            {
+                SavePrefs();
+                s_menuInModal = false;
+                return true;
+            }
+            if (ui::HasModal())
+                return true;
+            if (ui::SettingsOpen())
+            {
+                SavePrefs();
+                ui::CloseSettings();
+            }
+            else
+                ui::OpenSettings();
+            return true;
+        }
+        if (e.type == SDL_EVENT_KEY_UP && (e.key.key == SDLK_AC_BACK || e.key.scancode == SDL_SCANCODE_AC_BACK))
+            return true;
+        // Fingers on the controls aren't the UI's (outside a menu).
+        if (ui::SettingsOpen() || s_menuInModal)
+            return false;
+        return touch::ProcessEvent(e);
+    }
+
+    bool WantsFrame() { return touch::Visible(); }
+
+    void DrawOverlay()
+    {
+        if (ui::SettingsOpen() && !touch::Editing())
+            return;
+        touch::Draw();
+    }
+
+    void Update()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        const double dt = std::min(std::chrono::duration<double>(now - s_last).count(), 0.1);
+        s_last = now;
+        touch::Update(dt);
+    }
+
+    void Pause()
+    {
+        touch::ReleaseAll();
+        SavePrefs();
+    }
+
+    void Resume() { fps::Apply(); }
+
+    int PadSource(int target)
+    {
+        return target >= 0 && target < kPadButtons ? P().padMap[target] : target;
+    }
+}
+#endif
