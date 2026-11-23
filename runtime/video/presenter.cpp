@@ -862,6 +862,7 @@ namespace video
         // The surface's extent: Vulkan's current extent, else (Wayland: the
         // swapchain decides) the window's pixels.
         bool s_identityOnTurned = false;  // Android port: see CreateSwapchain
+        bool s_surfaceLost = false;       // Android port: the window's surface is to be made again (RecreateSurface)
 
         Extent SurfaceExtent(const VkSurfaceCapabilitiesKHR& caps)
         {
@@ -982,8 +983,46 @@ namespace video
             DestroyHdrTargets();
         }
 
+#ifdef __ANDROID__
+        // Android port: the app's window is destroyed in the background and a
+        // new one comes back, so the Vulkan surface is made again from it
+        // (VK_ERROR_SURFACE_LOST_KHR otherwise, every frame). False while
+        // there is no window yet (still in the background).
+        bool RecreateSurface()
+        {
+            vkDeviceWaitIdle(s_device);
+            if (s_surface)
+                vkDestroySurfaceKHR(s_instance, s_surface, nullptr);
+            s_surface = VK_NULL_HANDLE;
+            if (!SDL_Vulkan_CreateSurface(s_window, s_instance, nullptr, &s_surface))
+            {
+                s_surface = VK_NULL_HANDLE;
+                return false;
+            }
+            VkBool32 supported = VK_FALSE;
+            vkGetPhysicalDeviceSurfaceSupportKHR(s_physical, s_queueFamily, s_surface, &supported);
+            fprintf(stderr, "[video] the window's surface was made again (Android: back from the background)%s\n",
+                supported ? "" : ", but the queue can't present to it");
+            s_surfaceLost = false;
+            return supported == VK_TRUE;
+        }
+#endif
+
         bool CreateSwapchain()
         {
+#ifdef __ANDROID__
+            if (!s_surface || s_surfaceLost)
+            {
+                if (!RecreateSurface())
+                    return false;
+            }
+            else
+            {
+                VkSurfaceCapabilitiesKHR probe;
+                if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(s_physical, s_surface, &probe) == VK_ERROR_SURFACE_LOST_KHR && !RecreateSurface())
+                    return false;
+            }
+#endif
 #if defined(__APPLE__) && TARGET_OS_IOS
             // The present scale: the view's bounds may have changed since its
             // scale was snapped, or the scale itself (before the surface's
@@ -1195,8 +1234,20 @@ namespace video
                     }
             }
             info.clipped = VK_TRUE;
+#ifdef __ANDROID__
+            if (VkResult r = vkCreateSwapchainKHR(s_device, &info, nullptr, &s_swapchain); r == VK_ERROR_SURFACE_LOST_KHR ||
+                r == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR)
+            {
+                s_swapchain = VK_NULL_HANDLE;
+                s_surfaceLost = true;
+                return false;  // (made again at the next try)
+            }
+            else if (!Check(r, "vkCreateSwapchainKHR"))
+                return false;
+#else
             if (!Check(vkCreateSwapchainKHR(s_device, &info, nullptr, &s_swapchain), "vkCreateSwapchainKHR"))
                 return false;
+#endif
             if (s_swapPq && s_setHdrMetadata)
             {
                 const VkHdrMetadataEXT metadata = Hdr10Metadata(float(s_hdrStrength) * s_hdrPaperWhite, s_hdrPaperWhite);
@@ -5166,6 +5217,15 @@ void main()
         }
         uint32_t imageIndex;
         VkResult acquire = vkAcquireNextImageKHR(s_device, s_swapchain, UINT64_MAX, f.imageAvailable, VK_NULL_HANDLE, &imageIndex);
+#ifdef __ANDROID__
+        // The window's surface goes with the app to the background: rebuilt
+        // like an out-of-date swapchain (CreateSwapchain makes the surface again).
+        if (acquire == VK_ERROR_SURFACE_LOST_KHR)
+        {
+            s_surfaceLost = true;
+            acquire = VK_ERROR_OUT_OF_DATE_KHR;
+        }
+#endif
         // Either is for the next frame's CheckSwapchain, which runs before
         // its acquire (one decision a frame: the policy counts in frames).
         if (acquire == VK_SUBOPTIMAL_KHR && !s_identityOnTurned)
@@ -5843,6 +5903,13 @@ void main()
             presented = NowNs();
         }
         VkResult present = vkQueuePresentKHR(s_queue, &pi);
+#ifdef __ANDROID__
+        if (present == VK_ERROR_SURFACE_LOST_KHR)
+        {
+            s_surfaceLost = true;
+            present = VK_ERROR_OUT_OF_DATE_KHR;
+        }
+#endif
         queueLock.unlock();
         if (s_presentTiming && (present == VK_SUCCESS || present == VK_SUBOPTIMAL_KHR))
         {
