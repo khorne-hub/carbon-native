@@ -66,6 +66,7 @@
 #include <fstream>
 #include <utility>
 #include <vulkan/vulkan.h>
+#include "gpu/push_fallback.h"
 
 namespace video
 {
@@ -860,6 +861,8 @@ namespace video
 
         // The surface's extent: Vulkan's current extent, else (Wayland: the
         // swapchain decides) the window's pixels.
+        bool s_identityOnTurned = false;  // Android port: see CreateSwapchain
+
         Extent SurfaceExtent(const VkSurfaceCapabilitiesKHR& caps)
         {
             if (caps.currentExtent.width != UINT32_MAX)
@@ -1163,6 +1166,17 @@ namespace video
             s_swapReadable = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0;
             info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
             info.preTransform = caps.currentTransform;
+#ifdef __ANDROID__
+            // Android port: the frames are drawn upright and the system turns
+            // them (a phone's panel is portrait; the game is landscape): with
+            // the surface's own transform the picture came out sideways. The
+            // presents then report SUBOPTIMAL each frame, which is ignored
+            // (s_identityOnTurned). Drawing pre-turned is for later (phase 2).
+            s_identityOnTurned = caps.currentTransform != VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR &&
+                (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR);
+            if (s_identityOnTurned)
+                info.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
+#endif
             info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
             // V-Sync off: mailbox (no tearing, newest frame) where there is
             // one, else immediate.
@@ -2234,7 +2248,7 @@ void main()
             }
             if (!s_hdrComposite.push)
             {
-                s_hdrComposite.push = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(vkGetDeviceProcAddr(s_device, "vkCmdPushDescriptorSetKHR"));
+                s_hdrComposite.push = pushfb::Push();
                 if (!s_hdrComposite.push)
                     return false;
             }
@@ -2261,7 +2275,7 @@ void main()
                 dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
                 dslci.bindingCount = 4;
                 dslci.pBindings = bindings;
-                if (!Check(vkCreateDescriptorSetLayout(s_device, &dslci, nullptr, &s_hdrComposite.set), "HDR set layout"))
+                if (!Check(pushfb::CreateDescriptorSetLayout(s_device, &dslci, nullptr, &s_hdrComposite.set), "HDR set layout"))
                     return false;
             }
             if (!s_hdrComposite.state)
@@ -2303,7 +2317,7 @@ void main()
                 plci.pSetLayouts = &s_hdrComposite.set;
                 plci.pushConstantRangeCount = 1;
                 plci.pPushConstantRanges = &range;
-                if (!Check(vkCreatePipelineLayout(s_device, &plci, nullptr, &s_hdrComposite.layout), "HDR pipeline layout"))
+                if (!Check(pushfb::CreatePipelineLayout(s_device, &plci, nullptr, &s_hdrComposite.layout), "HDR pipeline layout"))
                     return false;
             }
             if (!s_hdrComposite.vs)
@@ -2388,7 +2402,7 @@ void main()
             dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
             dslci.bindingCount = 2;
             dslci.pBindings = bindings;
-            if (!Check(vkCreateDescriptorSetLayout(s_device, &dslci, nullptr, &s_hdrAverage.set), "HDR average set layout"))
+            if (!Check(pushfb::CreateDescriptorSetLayout(s_device, &dslci, nullptr, &s_hdrAverage.set), "HDR average set layout"))
             {
                 DestroyHdrAverage();
                 return false;
@@ -2396,7 +2410,7 @@ void main()
             VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
             plci.setLayoutCount = 1;
             plci.pSetLayouts = &s_hdrAverage.set;
-            if (!Check(vkCreatePipelineLayout(s_device, &plci, nullptr, &s_hdrAverage.layout), "HDR average pipeline layout"))
+            if (!Check(pushfb::CreatePipelineLayout(s_device, &plci, nullptr, &s_hdrAverage.layout), "HDR average pipeline layout"))
             {
                 DestroyHdrAverage();
                 return false;
@@ -2541,8 +2555,7 @@ void main()
             if (s_post.tried)
                 return s_post.ready && EnsureScalePipeline();
             s_post.tried = true;
-            s_post.pushDescriptorSet = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
-                vkGetDeviceProcAddr(s_device, "vkCmdPushDescriptorSetKHR"));
+            s_post.pushDescriptorSet = pushfb::Push();
             if (!s_post.pushDescriptorSet || !s_context.cmdBeginRendering)
                 return false;
             VkSamplerCreateInfo sci{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
@@ -2560,20 +2573,20 @@ void main()
             dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
             dslci.bindingCount = 2;
             dslci.pBindings = aaBindings;
-            vkCreateDescriptorSetLayout(s_device, &dslci, nullptr, &s_post.aaSet);
+            pushfb::CreateDescriptorSetLayout(s_device, &dslci, nullptr, &s_post.aaSet);
             dslci.bindingCount = 1;
             dslci.pBindings = &scaleBinding;
-            vkCreateDescriptorSetLayout(s_device, &dslci, nullptr, &s_post.scaleSet);
+            pushfb::CreateDescriptorSetLayout(s_device, &dslci, nullptr, &s_post.scaleSet);
             VkPushConstantRange aaRange{ VK_SHADER_STAGE_COMPUTE_BIT, 0, 32 }, scaleRange{ VK_SHADER_STAGE_FRAGMENT_BIT, 0, 36 };
             VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
             plci.setLayoutCount = 1;
             plci.pSetLayouts = &s_post.aaSet;
             plci.pushConstantRangeCount = 1;
             plci.pPushConstantRanges = &aaRange;
-            vkCreatePipelineLayout(s_device, &plci, nullptr, &s_post.aaLayout);
+            pushfb::CreatePipelineLayout(s_device, &plci, nullptr, &s_post.aaLayout);
             plci.pSetLayouts = &s_post.scaleSet;
             plci.pPushConstantRanges = &scaleRange;
-            vkCreatePipelineLayout(s_device, &plci, nullptr, &s_post.scaleLayout);
+            pushfb::CreatePipelineLayout(s_device, &plci, nullptr, &s_post.scaleLayout);
 
             VkShaderModule cs = PostModule(kAaCs, 2);
             s_post.vs = PostModule(kFullscreenVs, 0);
@@ -2667,8 +2680,8 @@ void main()
                 plci.pSetLayouts = &s_tone.set;
                 plci.pushConstantRangeCount = 1;
                 plci.pPushConstantRanges = &range;
-                if (!Check(vkCreateDescriptorSetLayout(s_device, &dslci, nullptr, &s_tone.set), "tone set layout") ||
-                    !Check(vkCreatePipelineLayout(s_device, &plci, nullptr, &s_tone.layout), "tone pipeline layout"))
+                if (!Check(pushfb::CreateDescriptorSetLayout(s_device, &dslci, nullptr, &s_tone.set), "tone set layout") ||
+                    !Check(pushfb::CreatePipelineLayout(s_device, &plci, nullptr, &s_tone.layout), "tone pipeline layout"))
                     return false;
                 s_tone.fs = PostModule(glsl.c_str(), 1);
                 if (!s_tone.fs)
@@ -2856,10 +2869,10 @@ void main()
             VkPipelineLayoutCreateInfo rcasPlci = plci;
             rcasPlci.pSetLayouts = &s_fsr.rcasSet;
             rcasPlci.pPushConstantRanges = &rcasRange;
-            if (!Check(vkCreateDescriptorSetLayout(s_device, &dslci, nullptr, &s_fsr.easuSet), "FSR 1 EASU set layout") ||
-                !Check(vkCreateDescriptorSetLayout(s_device, &rcasDslci, nullptr, &s_fsr.rcasSet), "FSR 1 RCAS set layout") ||
-                !Check(vkCreatePipelineLayout(s_device, &plci, nullptr, &s_fsr.easuLayout), "FSR 1 EASU pipeline layout") ||
-                !Check(vkCreatePipelineLayout(s_device, &rcasPlci, nullptr, &s_fsr.rcasLayout), "FSR 1 RCAS pipeline layout"))
+            if (!Check(pushfb::CreateDescriptorSetLayout(s_device, &dslci, nullptr, &s_fsr.easuSet), "FSR 1 EASU set layout") ||
+                !Check(pushfb::CreateDescriptorSetLayout(s_device, &rcasDslci, nullptr, &s_fsr.rcasSet), "FSR 1 RCAS set layout") ||
+                !Check(pushfb::CreatePipelineLayout(s_device, &plci, nullptr, &s_fsr.easuLayout), "FSR 1 EASU pipeline layout") ||
+                !Check(pushfb::CreatePipelineLayout(s_device, &rcasPlci, nullptr, &s_fsr.rcasLayout), "FSR 1 RCAS pipeline layout"))
             {
                 fprintf(stderr, "[video] FSR 1 is off: its pipeline layouts couldn't be made; bicubic upscaling instead\n");
                 return false;
@@ -3636,8 +3649,9 @@ void main()
         // enables them, and ChooseDevice puts a device with all of them first.
         constexpr const char* kNeededDeviceExtensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME,
             VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME,
-            VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME, VK_KHR_MULTIVIEW_EXTENSION_NAME, VK_KHR_MAINTENANCE_2_EXTENSION_NAME,
-            VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME };
+            VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME, VK_KHR_MULTIVIEW_EXTENSION_NAME, VK_KHR_MAINTENANCE_2_EXTENSION_NAME };
+        // (Android port: VK_KHR_push_descriptor is optional, gpu/push_fallback.h;
+        // Initialize enables it where the device has it.)
 
         // The Vulkan device to draw with (s_physical, s_queueFamily; left
         // null when none can present to the window), and the log's one line
@@ -3683,9 +3697,20 @@ void main()
                 vkEnumerateDeviceExtensionProperties(d, nullptr, &extCount, exts.data());
                 std::string lacks;
                 for (const char* needed : kNeededDeviceExtensions)
-                    if (lacks.empty() && std::none_of(exts.begin(), exts.end(),
+                    if (std::none_of(exts.begin(), exts.end(),
                             [needed](const VkExtensionProperties& e) { return strcmp(e.extensionName, needed) == 0; }))
-                        lacks = needed;
+                        lacks += (lacks.empty() ? "" : " and ") + std::string(needed);  // (all of them, for the log)
+#ifdef __ANDROID__
+                {
+                    VkPhysicalDeviceFeatures f;
+                    vkGetPhysicalDeviceFeatures(d, &f);
+                    fprintf(stderr, "[video] device %zu %s: Vulkan %u.%u.%u, driver %08X; BC %s, ETC2 %s, ASTC %s; %u extensions%s%s\n", i,
+                        props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
+                        VK_API_VERSION_PATCH(props.apiVersion), props.driverVersion, f.textureCompressionBC ? "yes" : "no",
+                        f.textureCompressionETC2 ? "yes" : "no", f.textureCompressionASTC_LDR ? "yes" : "no", extCount,
+                        lacks.empty() ? "" : "; lacks ", lacks.c_str());
+                }
+#endif
                 // Mesa's Dozen (Vulkan on Direct3D 12: Windows, WSL) lists GPUs
                 // a native driver may list too.
                 bool dozen = false;
@@ -3855,6 +3880,9 @@ void main()
         // a buffer where the device can (host-memory import; Turnip, the
         // Steam Frame's driver, can't: the renderer's GPU copy instead).
         std::vector<const char*> devExts(std::begin(kNeededDeviceExtensions), std::end(kNeededDeviceExtensions));
+        const bool pushExt = pushfb::WantExtension(s_physical);
+        if (pushExt)
+            devExts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
         uint32_t extAvail = 0;
         vkEnumerateDeviceExtensionProperties(s_physical, nullptr, &extAvail, nullptr);
         std::vector<VkExtensionProperties> avail(extAvail);
@@ -4022,6 +4050,8 @@ void main()
         if (!Check(vkCreateDevice(s_physical, &dci, nullptr, &s_device), "vkCreateDevice"))
             return false;
         vkGetDeviceQueue(s_device, s_queueFamily, 0, &s_queue);
+        pushfb::SetDevice(s_device, pushExt);
+        gpu::renderer::SetShaderTarget(props.apiVersion);
         if (s_hdrMetadataExt)
             s_setHdrMetadata = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(s_device, "vkSetHdrMetadataEXT"));
         if (!s_setHdrMetadata)
@@ -4178,7 +4208,7 @@ void main()
                     "Properties > General > Game Resolution to Native in Steam.", mode->w, mode->h, nativeW, nativeH);
         }
         s_uiReady = ui::Initialize(s_window, { s_instance, s_physical, s_device, s_queueFamily, s_queue, &s_queueMutex,
-            VK_API_VERSION_1_2, TargetFormat() });
+            std::min<uint32_t>(VK_API_VERSION_1_2, props.apiVersion), TargetFormat() });
         if (!s_resolutionHint.empty())
         {
             fprintf(stderr, "[video] %s\n", s_resolutionHint.c_str());
@@ -5138,7 +5168,7 @@ void main()
         VkResult acquire = vkAcquireNextImageKHR(s_device, s_swapchain, UINT64_MAX, f.imageAvailable, VK_NULL_HANDLE, &imageIndex);
         // Either is for the next frame's CheckSwapchain, which runs before
         // its acquire (one decision a frame: the policy counts in frames).
-        if (acquire == VK_SUBOPTIMAL_KHR)
+        if (acquire == VK_SUBOPTIMAL_KHR && !s_identityOnTurned)
             s_swapPolicy.Reported(SurfaceResult::Suboptimal);  // this frame is drawn and presented anyway
         if (acquire == VK_ERROR_OUT_OF_DATE_KHR)
         {
@@ -5162,7 +5192,7 @@ void main()
         vkResetCommandBuffer(cmd, 0);
         VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(cmd, &bi);
+        pushfb::BeginCommandBuffer(cmd, &bi);
 
         VkImage source = gpuImage;
         VkImageLayout sourceLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -5961,7 +5991,7 @@ void main()
             SaveCompare(compareShots, captureIndex);
         }
         // The next frame's CheckSwapchain builds again (before its acquire).
-        if (present == VK_ERROR_OUT_OF_DATE_KHR || present == VK_SUBOPTIMAL_KHR)
+        if (present == VK_ERROR_OUT_OF_DATE_KHR || (present == VK_SUBOPTIMAL_KHR && !s_identityOnTurned))
             s_swapPolicy.Reported(present == VK_ERROR_OUT_OF_DATE_KHR ? SurfaceResult::OutOfDate : SurfaceResult::Suboptimal);
         s_frameIndex = (s_frameIndex + 1) % FRAMES_IN_FLIGHT;
         return true;

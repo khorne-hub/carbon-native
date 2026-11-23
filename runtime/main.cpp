@@ -501,6 +501,12 @@ int main(int argc, char** argv)
         fprintf(stderr, "[version] v%s (the last version isn't known: settings.toml didn't load)\n", report::Version());
     // The window must live on the main thread (macOS); the game gets its own.
     bool windowed = video::Initialize();
+#ifdef __ANDROID__
+    // NFSMW_GPU_SELFTEST=1 (the app's files/gpu_selftest): the renderer's own
+    // check on this GPU, before the game or its installer (gpu/renderer.cpp).
+    if (const char* v = std::getenv("NFSMW_GPU_SELFTEST"); windowed && v && v[0] == '1')
+        gpu::renderer::SelfTest();
+#endif
 #if defined(_WIN32) && defined(SB_WINDOWS_GUI)
     // The Windows-subsystem build (the download) has no console: without
     // a window there would be nothing to see at all, the game running on

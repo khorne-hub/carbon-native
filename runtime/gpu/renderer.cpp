@@ -58,6 +58,7 @@
 #endif
 #include <memory>
 #include <unordered_map>
+#include "push_fallback.h"
 
 // swapWord(v, e) in the compute shaders: a guest word in Xenos endianness e
 // (0 none, 1 8in16, 2 8in32, 3 16in32; the resolve's 4 and up: 8in32) as a
@@ -129,6 +130,9 @@ namespace gpu::renderer
         using namespace xe::gpu;
 
         const video::VulkanContext* s_vk = nullptr;
+        std::atomic<bool> s_spirv13{ false };  // Android port: shaders for a Vulkan 1.1 device
+        bool s_decodeBC = false;  // Android port: no BC textures (or NFSMW_DECODE_BC=1): DXT decoded to RGBA8
+        bool s_extraBC = false;   // NFSMW_EXTRA_BC=1: DXT5A, DXT3A and CTX1 decoded too
         VkDevice s_dev = VK_NULL_HANDLE;
         const uint32_t* s_regs = nullptr;
         PFN_vkCmdPushDescriptorSetKHR s_pushDescriptorSet = nullptr;
@@ -970,7 +974,7 @@ namespace gpu::renderer
             s_cmd = sub.cmd;
             VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
             bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            Check(vkBeginCommandBuffer(s_cmd, &bi), "vkBeginCommandBuffer");
+            Check(pushfb::BeginCommandBuffer(s_cmd, &bi), "vkBeginCommandBuffer");
             s_recording = true;
             s_stateEpoch++;
             s_recordStart = std::chrono::steady_clock::now();
@@ -1701,7 +1705,9 @@ namespace gpu::renderer
         std::vector<uint32_t> CompileGlsl(const std::string& source, glslang_stage_t stage, std::string& log,
             const std::string& shaderPreamble = {})
         {
-            const std::string preamble = s_splitMemory ? "#define SPLIT_MEMORY\n" + shaderPreamble : shaderPreamble;
+            std::string preamble = s_splitMemory ? "#define SPLIT_MEMORY\n" + shaderPreamble : shaderPreamble;
+            if (s_spirv13.load(std::memory_order_relaxed))
+                preamble = "// SPIR-V 1.3\n" + preamble;  // (its own cache entries)
             if (!s_shaderCacheEnabled)
                 return CompileGlslUncached(source, stage, log, preamble);
             std::filesystem::path file = ShaderCacheFile(source, stage, preamble);
@@ -1752,9 +1758,11 @@ namespace gpu::renderer
             input.language = GLSLANG_SOURCE_GLSL;
             input.stage = stage;
             input.client = GLSLANG_CLIENT_VULKAN;
-            input.client_version = GLSLANG_TARGET_VULKAN_1_2;
+            // (Android port: a Vulkan 1.1 device takes SPIR-V 1.3: SetShaderTarget.)
+            const bool spirv13 = s_spirv13.load(std::memory_order_relaxed);
+            input.client_version = spirv13 ? GLSLANG_TARGET_VULKAN_1_1 : GLSLANG_TARGET_VULKAN_1_2;
             input.target_language = GLSLANG_TARGET_SPV;
-            input.target_language_version = GLSLANG_TARGET_SPV_1_5;
+            input.target_language_version = spirv13 ? GLSLANG_TARGET_SPV_1_3 : GLSLANG_TARGET_SPV_1_5;
             input.code = source.c_str();
             input.default_version = 460;
             input.default_profile = GLSLANG_NO_PROFILE;
@@ -2026,7 +2034,7 @@ namespace gpu::renderer
             dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
             dslci.bindingCount = uint32_t(bindings.size());
             dslci.pBindings = bindings.data();
-            Check(vkCreateDescriptorSetLayout(s_dev, &dslci, nullptr, &slot->set), "vkCreateDescriptorSetLayout(textures)");
+            Check(pushfb::CreateDescriptorSetLayout(s_dev, &dslci, nullptr, &slot->set), "vkCreateDescriptorSetLayout(textures)");
             VkDescriptorSetLayout sets[] = { s_set0Layout, slot->set };
             VkPushConstantRange range{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(DrawConstants) };
             VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
@@ -2034,7 +2042,7 @@ namespace gpu::renderer
             plci.pSetLayouts = sets;
             plci.pushConstantRangeCount = 1;
             plci.pPushConstantRanges = &range;
-            Check(vkCreatePipelineLayout(s_dev, &plci, nullptr, &slot->pipeline), "vkCreatePipelineLayout");
+            Check(pushfb::CreatePipelineLayout(s_dev, &plci, nullptr, &slot->pipeline), "vkCreatePipelineLayout");
             return *slot;
         }
 
@@ -3713,7 +3721,36 @@ namespace gpu::renderer
             uint32_t convert;   // 0 copy; 1 565, 2 1555, 3 4444 -> RGBA8; 4 24_8 -> R32F
         };
 
+        bool GetNativeTextureFormat(uint32_t f, TextureFormatInfo& out);
+
+        // Android port: on a GPU without BC textures (s_decodeBC: Mali) the
+        // DXT formats load as RGBA8, decoded by the untile (its convert 5..8),
+        // 4-8 times the memory of the BC image. NFSMW_EXTRA_BC=1 also decodes
+        // the Xenos-only DXT5A, DXT3A and CTX1, which upstream doesn't load at
+        // all (a dummy texture): unverified until the game is here.
         bool GetTextureFormat(uint32_t f, TextureFormatInfo& out)
+        {
+            if (s_decodeBC)
+                switch (f)
+                {
+                case 18: out = { VK_FORMAT_R8G8B8A8_UNORM, 3, 4, 5 }; return true;
+                case 19: out = { VK_FORMAT_R8G8B8A8_UNORM, 4, 4, 6 }; return true;
+                case 20: out = { VK_FORMAT_R8G8B8A8_UNORM, 4, 4, 7 }; return true;
+                case 49: out = { VK_FORMAT_R8G8B8A8_UNORM, 4, 4, 8 }; return true;
+                default: break;
+                }
+            if (s_extraBC)
+                switch (f)
+                {
+                case 59: out = { VK_FORMAT_R8G8B8A8_UNORM, 3, 4, 9 }; return true;
+                case 58: out = { VK_FORMAT_R8G8B8A8_UNORM, 3, 4, 10 }; return true;
+                case 60: out = { VK_FORMAT_R8G8B8A8_UNORM, 3, 4, 11 }; return true;
+                default: break;
+                }
+            return GetNativeTextureFormat(f, out);
+        }
+
+        bool GetNativeTextureFormat(uint32_t f, TextureFormatInfo& out)
         {
             switch (f)
             {
@@ -4056,10 +4093,81 @@ uint element(uint bx, uint by)
 
 uint expand(uint v, uint bits) { uint m = (1u << bits) - 1u; return (v * 255u + m / 2u) / m; }
 
+#ifndef TO_IMAGE
+// Android port: BC (DXT) blocks decoded to RGBA8 for GPUs without BC textures
+// (Mali): convert 5 BC1/DXT1, 6 BC2/DXT2_3, 7 BC3/DXT4_5, 8 BC5/DXN, and, with
+// NFSMW_EXTRA_BC=1, 9 BC4/DXT5A, 10 DXT3A, 11 CTX1. One invocation a 4x4
+// block, its 16 texels into 4 staging rows of dstRowWords texels.
+uvec4 bcUnpack(uint c) { return uvec4(c & 255u, (c >> 8) & 255u, (c >> 16) & 255u, c >> 24); }
+uint bcPack(uvec4 v) { return v.x | (v.y << 8) | (v.z << 16) | (v.w << 24); }
+uint bcRgb565(uint c)
+{
+    return expand((c >> 11) & 31u, 5u) | (expand((c >> 5) & 63u, 6u) << 8) | (expand(c & 31u, 5u) << 16) | 0xFF000000u;
+}
+// A BC1 colour block (w0: the two 5:6:5 endpoints, w1: 2-bit indices);
+// `four`: BC2/BC3's, always four colours.
+uint bcColor(uint w0, uint w1, uint i, bool four)
+{
+    uint c0 = w0 & 0xFFFFu, c1 = w0 >> 16;
+    uint sel = (w1 >> (2u * i)) & 3u;
+    uvec4 a = bcUnpack(bcRgb565(c0)), b = bcUnpack(bcRgb565(c1));
+    if (sel == 0u) return bcPack(a);
+    if (sel == 1u) return bcPack(b);
+    if (four || c0 > c1)
+        return sel == 2u ? bcPack((2u * a + b) / 3u) : bcPack((a + 2u * b) / 3u);
+    return sel == 2u ? bcPack((a + b) / 2u) : 0u;
+}
+// A BC4 channel block (BC3's alpha, BC5's red and green).
+uint bc4(uint w0, uint w1, uint i)
+{
+    uint a0 = w0 & 255u, a1 = (w0 >> 8) & 255u;
+    uint bit = 16u + 3u * i;
+    uint sel = bit + 3u <= 32u ? (w0 >> bit) & 7u : bit >= 32u ? (w1 >> (bit - 32u)) & 7u : ((w0 >> bit) | (w1 << (32u - bit))) & 7u;
+    if (sel == 0u) return a0;
+    if (sel == 1u) return a1;
+    if (a0 > a1) return ((8u - sel) * a0 + (sel - 1u) * a1) / 7u;
+    if (sel == 6u) return 0u;
+    if (sel == 7u) return 255u;
+    return ((6u - sel) * a0 + (sel - 1u) * a1) / 5u;
+}
+uint bcAlpha4(uint w0, uint w1, uint i) { return (((i < 8u ? w0 : w1) >> (4u * (i & 7u))) & 15u) * 17u; }
+// CTX1 (Xenos): two 8:8 endpoints and 2-bit indices, four colours (unverified
+// against the game: NFSMW_EXTRA_BC only).
+uint ctx1(uint w0, uint w1, uint i)
+{
+    uvec4 a = uvec4(w0 & 255u, (w0 >> 8) & 255u, 0u, 255u), b = uvec4((w0 >> 16) & 255u, w0 >> 24, 0u, 255u);
+    uint sel = (w1 >> (2u * i)) & 3u;
+    return sel == 0u ? bcPack(a) : sel == 1u ? bcPack(b) : sel == 2u ? bcPack((2u * a + b) / 3u) : bcPack((a + 2u * b) / 3u);
+}
+void decodeBlock(uint gx, uint gy)
+{
+    if (gx >= p.width) return;
+    uint a = addr(gx, gy);
+    uint w0 = word(a), w1 = word(a + 4u), w2 = 0u, w3 = 0u;
+    if (p.bpbLog2 == 4u) { w2 = word(a + 8u); w3 = word(a + 12u); }
+    uint base = p.dstWord + gy * 4u * p.dstRowWords + gx * 4u;
+    for (uint i = 0u; i < 16u; i++)
+    {
+        uint o;
+        if (p.convert == 5u) o = bcColor(w0, w1, i, false);
+        else if (p.convert == 6u) o = (bcColor(w2, w3, i, true) & 0xFFFFFFu) | (bcAlpha4(w0, w1, i) << 24);
+        else if (p.convert == 7u) o = (bcColor(w2, w3, i, true) & 0xFFFFFFu) | (bc4(w0, w1, i) << 24);
+        else if (p.convert == 8u) o = bc4(w0, w1, i) | (bc4(w2, w3, i) << 8) | 0xFF000000u;
+        else if (p.convert == 9u) o = bc4(w0, w1, i) | 0xFF000000u;
+        else if (p.convert == 10u) o = bcAlpha4(w0, w1, i) | 0xFF000000u;
+        else o = ctx1(w0, w1, i);
+        o_mem[base + (i >> 2) * p.dstRowWords + (i & 3u)] = o;
+    }
+}
+#endif
+
 void main()
 {
     uint gx = gl_GlobalInvocationID.x, gy = gl_GlobalInvocationID.y;
     if (gy >= p.height) return;
+#ifndef TO_IMAGE
+    if (p.convert >= 5u) { decodeBlock(gx, gy); return; }
+#endif
     uint row = p.dstWord + gy * p.dstRowWords;
     if (p.convert != 0u)
     {
@@ -4910,8 +5018,16 @@ void main()
                     if (mipSize)
                         EnsureShadow(mipBase, mipSize);
                     uint32_t outBpbLog2 = fi.convert == 0 ? fi.bpbLog2 : 2;
+                    // (Android port: a decoded BC block is 4 rows of 4 RGBA8 texels.)
+                    const bool decode = fi.convert >= 5;
+                    const uint32_t outRows = decode ? 4 : 1;
                     uint32_t rowWords, rowTexels;
-                    if (fi.convert != 0 || fi.bpbLog2 >= 2)
+                    if (decode)
+                    {
+                        rowWords = bw * 4;
+                        rowTexels = bw * 4;
+                    }
+                    else if (fi.convert != 0 || fi.bpbLog2 >= 2)
                     {
                         rowWords = (bw << outBpbLog2) / 4;
                         rowTexels = bw * fi.block;
@@ -4947,7 +5063,7 @@ void main()
                             SubmitIfStarving();
                             continue;
                         }
-                        VkDeviceSize staging = RingAllocate(VkDeviceSize(rowWords) * 4 * bh);
+                        VkDeviceSize staging = RingAllocate(VkDeviceSize(rowWords) * 4 * bh * outRows);
                         if (staging == ~VkDeviceSize(0))
                         {
                             LogOnce(0x2200, "texture %ux%u format %u is too large for a staging slot", width, height, format);
@@ -4998,7 +5114,12 @@ void main()
                         uint32_t levelOffX, levelOffY;
                         mips.PackedOffset(level, levelOffX, levelOffY);
                         uint32_t levelRowWords, levelRowTexels;
-                        if (fi.convert != 0 || fi.bpbLog2 >= 2)
+                        if (decode)
+                        {
+                            levelRowWords = lbw * 4;
+                            levelRowTexels = lbw * 4;
+                        }
+                        else if (fi.convert != 0 || fi.bpbLog2 >= 2)
                         {
                             levelRowWords = (lbw << outBpbLog2) / 4;
                             levelRowTexels = lbw * fi.block;
@@ -5011,7 +5132,7 @@ void main()
                         }
                         for (uint32_t layer = 0; layer < layers; layer++)
                         {
-                            VkDeviceSize staging = RingAllocate(VkDeviceSize(levelRowWords) * 4 * lbh);
+                            VkDeviceSize staging = RingAllocate(VkDeviceSize(levelRowWords) * 4 * lbh * outRows);
                             if (staging == ~VkDeviceSize(0))
                                 break;
                             EndPass();
@@ -7646,14 +7767,14 @@ void main()
             dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
             dslci.bindingCount = bindingCount;
             dslci.pBindings = bindings;
-            Check(vkCreateDescriptorSetLayout(s_dev, &dslci, nullptr, &setLayout), "compute set layout");
+            Check(pushfb::CreateDescriptorSetLayout(s_dev, &dslci, nullptr, &setLayout), "compute set layout");
             VkPushConstantRange range{ VK_SHADER_STAGE_COMPUTE_BIT, 0, pushSize };
             VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
             plci.setLayoutCount = 1;
             plci.pSetLayouts = &setLayout;
             plci.pushConstantRangeCount = 1;
             plci.pPushConstantRanges = &range;
-            Check(vkCreatePipelineLayout(s_dev, &plci, nullptr, &layout), "compute pipeline layout");
+            Check(pushfb::CreatePipelineLayout(s_dev, &plci, nullptr, &layout), "compute pipeline layout");
             VkShaderModule module = CreateModule(spirv);
             VkComputePipelineCreateInfo cpci{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
             cpci.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
@@ -8393,14 +8514,14 @@ void main()
             dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
             dslci.bindingCount = uint32_t(bindings.size());
             dslci.pBindings = bindings.data();
-            Check(vkCreateDescriptorSetLayout(s_dev, &dslci, nullptr, &s_resolveSetLayout), "resolve set layout");
+            Check(pushfb::CreateDescriptorSetLayout(s_dev, &dslci, nullptr, &s_resolveSetLayout), "resolve set layout");
             VkPushConstantRange range{ VK_SHADER_STAGE_COMPUTE_BIT, 0, uint32_t(sizeof(ResolveConstants)) };
             VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
             plci.setLayoutCount = 1;
             plci.pSetLayouts = &s_resolveSetLayout;
             plci.pushConstantRangeCount = 1;
             plci.pPushConstantRanges = &range;
-            Check(vkCreatePipelineLayout(s_dev, &plci, nullptr, &s_resolveLayout), "resolve pipeline layout");
+            Check(pushfb::CreatePipelineLayout(s_dev, &plci, nullptr, &s_resolveLayout), "resolve pipeline layout");
             for (bool coalesced : { false, true })
                 MakeResolvePipeline(coalesced, 1, 1, coalesced ? &s_resolveCoalescedPipeline : &s_resolvePipeline);
             s_resolveDenPipelines[0][0][0] = s_resolvePipeline;
@@ -8852,7 +8973,7 @@ void main()
             VkDescriptorSetLayoutCreateInfo dslci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
             dslci.bindingCount = uint32_t(bindings.size());
             dslci.pBindings = bindings.data();
-            Check(vkCreateDescriptorSetLayout(s_dev, &dslci, nullptr, &s_set0Layout), "set 0 layout");
+            Check(pushfb::CreateDescriptorSetLayout(s_dev, &dslci, nullptr, &s_set0Layout), "set 0 layout");
             VkDescriptorPoolSize sizes[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, s_splitMemory ? 5u : 2u },
                 { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 } };
             VkDescriptorPoolCreateInfo dpci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
@@ -9281,8 +9402,23 @@ void main()
 #endif
     }
 
+    void SetShaderTarget(uint32_t apiVersion)
+    {
+        s_spirv13 = apiVersion < VK_API_VERSION_1_2;
+        if (s_spirv13)
+            fprintf(stderr, "[renderer] a Vulkan 1.1 device: shaders compiled to SPIR-V 1.3\n");
+    }
+
     bool Initialize(const uint32_t* regs)
     {
+        // (Android port: SelfTest may have started it already, before the game.)
+        static bool started = false;
+        if (started && s_vk)
+        {
+            s_regs = regs;
+            return true;
+        }
+        started = true;
         s_vk = video::GetVulkan();
         if (!s_vk)
             return false;
@@ -9311,8 +9447,24 @@ void main()
                 s_memoryBudget |= strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0;
         }
         vkGetPhysicalDeviceMemoryProperties(s_vk->physical, &s_memProps);
-        s_pushDescriptorSet = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
-            vkGetDeviceProcAddr(s_dev, "vkCmdPushDescriptorSetKHR"));
+        {
+            // Android port: DXT textures decoded where the GPU has no BC
+            // (Mali); NFSMW_DECODE_BC=1 decodes them anywhere (to check it).
+            VkPhysicalDeviceFeatures features;
+            vkGetPhysicalDeviceFeatures(s_vk->physical, &features);
+            VkFormatProperties bc1{};
+            vkGetPhysicalDeviceFormatProperties(s_vk->physical, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, &bc1);
+            const char* force = std::getenv("NFSMW_DECODE_BC");
+            const bool hasBC = features.textureCompressionBC && (bc1.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
+            s_decodeBC = !hasBC || (force && force[0] == '1');
+            const char* extra = std::getenv("NFSMW_EXTRA_BC");
+            s_extraBC = extra && extra[0] == '1';
+            if (s_decodeBC || s_extraBC)
+                fprintf(stderr, "[renderer] %s%s\n", !s_decodeBC ? "" : hasBC ? "NFSMW_DECODE_BC=1: DXT textures decoded to RGBA8 on load"
+                    : "no BC textures on this GPU: DXT textures decoded to RGBA8 on load",
+                    s_extraBC ? (s_decodeBC ? "; DXT5A, DXT3A and CTX1 too (NFSMW_EXTRA_BC)" : "DXT5A, DXT3A and CTX1 decoded (NFSMW_EXTRA_BC)") : "");
+        }
+        s_pushDescriptorSet = pushfb::Push();  // (the extension, or ordinary sets: push_fallback.h)
         if (!s_pushDescriptorSet)
         {
             fprintf(stderr, "[renderer] VK_KHR_push_descriptor is missing; rendering disabled\n");
@@ -11668,6 +11820,110 @@ void main()
         CpWaitTimer wait(CP_WAIT_FLUSH);
         std::unique_lock lock(s_submitMutex);
         s_submitCv.wait(lock, [] { return s_inFlight.empty(); });
+    }
+
+    // Android port: NFSMW_GPU_SELFTEST=1 (the app sets it when files/gpu_selftest
+    // exists). Without the game: starts the renderer (every pipeline it makes up
+    // front), then puts known BC1/BC2/BC3/BC5 blocks in guest memory, has the
+    // untile decode them on the GPU (with pushes, or the push fallback) and
+    // compares the texels with the expected ones. One [selftest] line each.
+    bool SelfTest()
+    {
+        static uint32_t regs[0x6000] = {};
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!Initialize(regs))
+        {
+            fprintf(stderr, "[selftest] the renderer didn't start\n");
+            return false;
+        }
+        fprintf(stderr, "[selftest] renderer started in %.0f ms (push descriptors %s, BC %s)\n",
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(),
+            pushfb::Emulated() ? "emulated" : "native", s_decodeBC ? "decoded to RGBA8" : "native");
+        struct Case
+        {
+            const char* name;
+            uint32_t convert, bpbLog2;
+            uint32_t words[4];
+            uint32_t texel[4];   // which texels to check
+            uint32_t expect[4];  // RGBA8 (r in the low byte)
+        };
+        auto bc4 = [](uint32_t a0, uint32_t a1, const uint32_t (&sel)[16], uint32_t& w0, uint32_t& w1) {
+            uint64_t bits = 0;
+            for (uint32_t i = 0; i < 16; i++)
+                bits |= uint64_t(sel[i]) << (3 * i);
+            w0 = a0 | (a1 << 8) | uint32_t((bits & 0xFFFF) << 16);
+            w1 = uint32_t(bits >> 16);
+        };
+        Case cases[4] = {
+            // BC1: red/green endpoints (4 colours), then texels 0..3 = 0,1,2,3.
+            { "BC1", 5, 3, { 0xF800u | (0x07E0u << 16), 0xE4u, 0, 0 }, { 0, 1, 2, 3 },
+              { 0xFF0000FFu, 0xFF00FF00u, 0xFF0055AAu, 0xFF00AA55u } },
+            // BC2: alpha 15, 8, (texel 9) 1; colour blue/red, texel 1 index 3.
+            { "BC2", 6, 4, { 15u | (8u << 4), 1u << 4, 0x001Fu | (0xF800u << 16), 3u << 2 }, { 0, 1, 9, 2 },
+              { 0xFFFF0000u, 0x885500AAu, 0x11FF0000u, 0x00FF0000u } },
+            // BC3: alpha 255/0 (8 values): texels 0,1,2,5 = 0,1,2,7 (5 straddles the words); white.
+            { "BC3", 7, 4, { 0, 0, 0xFFFFu, 0 }, { 0, 1, 2, 5 },
+              { 0xFFFFFFFFu, 0x00FFFFFFu, (218u << 24) | 0xFFFFFFu, (36u << 24) | 0xFFFFFFu } },
+            // BC5: red 0/255 (6 values) texels 0..3 = 0,6,7,2; green 200/100 = 1,0,3,7.
+            { "BC5", 8, 4, { 0, 0, 0, 0 }, { 0, 1, 2, 3 },
+              { 0xFF006400u, 0xFF00C800u, 0xFF00ABFFu, 0xFF007233u } },
+        };
+        {
+            uint32_t a[16] = { 0, 1, 2, 0, 0, 7 };
+            bc4(255, 0, a, cases[2].words[0], cases[2].words[1]);
+            uint32_t r[16] = { 0, 6, 7, 2 }, g[16] = { 1, 0, 3, 7 };
+            bc4(0, 255, r, cases[3].words[0], cases[3].words[1]);
+            bc4(200, 100, g, cases[3].words[2], cases[3].words[3]);
+        }
+        bool allOk = true;
+        const uint32_t kBase = 0x1FF00000u;  // guest physical memory nothing uses before the game
+        for (uint32_t c = 0; c < 4; c++)
+        {
+            Case& k = cases[c];
+            const uint32_t at = kBase + c * 0x100;
+            memcpy(s_sharedHost + at, k.words, 16);
+            EnsureShadow(at, 16);
+            const uint32_t rowWords = 4;
+            const VkDeviceSize staging = RingAllocate(VkDeviceSize(rowWords) * 4 * 4);
+            if (staging == ~VkDeviceSize(0))
+                return false;
+            EndPass();
+            Begin();
+            UntileConstants uc{ at, 0, 1u << k.bpbLog2, k.bpbLog2, 0, 0, 1, 1, 0, k.convert, uint32_t(staging / 4), rowWords, 0, 0 };
+            VkDescriptorBufferInfo ring{ s_ring, 0, kRingSize };
+            VkWriteDescriptorSet w[5] = {
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &s_sharedInfo[0], nullptr },
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ring, nullptr },
+            };
+            s_stateEpoch++;
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_untilePipeline);
+            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_untileLayout, 0, AddSharedParts(w, 2), w);
+            vkCmdPushConstants(s_cmd, s_untileLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uc), &uc);
+            vkCmdDispatch(s_cmd, 1, 1, 1);
+            VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+            Flush();
+            const uint32_t* out = reinterpret_cast<const uint32_t*>(s_ringHost + staging);
+            std::string got;
+            bool ok = true;
+            for (uint32_t i = 0; i < 4; i++)
+            {
+                const uint32_t t = k.texel[i];
+                const uint32_t v = out[(t >> 2) * rowWords + (t & 3)];
+                ok &= v == k.expect[i];
+                got += std::format("{}texel {} {:08X}{}", i ? ", " : "", t, v, v == k.expect[i] ? "" : std::format(" (expected {:08X})", k.expect[i]));
+            }
+            allOk &= ok;
+            fprintf(stderr, "[selftest] %s decode on the GPU: %s: %s\n", k.name, ok ? "OK" : "WRONG", got.c_str());
+        }
+        unsigned long long sets = 0;
+        unsigned pools = 0;
+        pushfb::Stats(sets, pools);
+        fprintf(stderr, "[selftest] %s (%.0f ms in all; push fallback: %llu sets from %u pools)\n", allOk ? "passed" : "FAILED",
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), sets, pools);
+        return allOk;
     }
 
     void QueueWrite(std::function<void()> write)

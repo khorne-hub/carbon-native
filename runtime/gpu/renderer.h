@@ -59,6 +59,9 @@ namespace gpu::renderer
 
     // Submit recorded work and wait until the GPU has finished everything.
     void Flush();
+    // Android port: NFSMW_GPU_SELFTEST=1: starts the renderer without the game and
+    // checks the BC decode on the GPU (renderer.cpp). True when it passed.
+    bool SelfTest();
 
     // A CPU-visible effect of the command stream (a fence or memory write, the
     // read pointer): runs on the completion thread once the GPU has finished
@@ -149,6 +152,9 @@ namespace gpu::renderer
     // GLSL to SPIR-V (glslang, through the shader disk cache): stage 0
     // vertex, 1 fragment, 2 compute. Empty on failure, with `log` set.
     std::vector<uint32_t> CompileShader(const std::string& glsl, int stage, std::string& log);
+    // Android port: the device's Vulkan version, before any shader compiles
+    // (a 1.1 device takes SPIR-V 1.3).
+    void SetShaderTarget(uint32_t apiVersion);
     // Once per swap (the command processor's swap-to-swap time, and the
     // guest vblanks since the last swap): log where the frame's time went if
     // it was late.

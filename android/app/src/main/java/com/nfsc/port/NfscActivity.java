@@ -46,6 +46,25 @@ public class NfscActivity extends SDLActivity {
             }
             Os.setenv("HOME", getFilesDir().getAbsolutePath(), true);
             Os.setenv("XDG_CACHE_HOME", getCacheDir().getAbsolutePath(), true);
+            if (ext != null) {
+                // Development: files/env.txt (KEY=VALUE lines) for the runtime's NFSMW_* switches, and
+                // files/gpu_selftest for the renderer's check on this GPU (NFSMW_GPU_SELFTEST).
+                if (new File(ext, "gpu_selftest").isFile())
+                    Os.setenv("NFSMW_GPU_SELFTEST", "1", true);
+                File env = new File(ext, "env.txt");
+                if (env.isFile()) {
+                    try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(env))) {
+                        for (String line; (line = r.readLine()) != null; ) {
+                            line = line.trim();
+                            int eq = line.indexOf('=');
+                            if (line.isEmpty() || line.startsWith("#") || eq <= 0)
+                                continue;
+                            Os.setenv(line.substring(0, eq).trim(), line.substring(eq + 1).trim(), true);
+                            Log.i(TAG, "env: " + line);
+                        }
+                    }
+                }
+            }
         } catch (Exception e) {
             Log.e(TAG, "setenv: " + e);
         }
