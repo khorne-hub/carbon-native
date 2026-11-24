@@ -74,6 +74,10 @@ namespace gpu
     // proprietary driver: the half the fix needs; off elsewhere);
     // NFSMW_SCALAR_REGS=0..3 overrides it.
     void SetScalarRegistersDefault(uint32_t stageMask);
+    // Counted loops as structured `for` loops instead of the pc state machine (Mali's compiler: the default there;
+    // NFSMW_STRUCTURED_LOOPS=0/1 overrides).
+    void SetStructuredLoopsDefault(bool on);
+    bool StructuredLoops();
     uint32_t ScalarRegisters();
 
     // `ucode` is in host byte order (swap the guest's big-endian words first).

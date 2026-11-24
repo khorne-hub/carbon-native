@@ -868,10 +868,87 @@ float xmul(float a, float b)
                     }
                 }
 
-                if (flat)
+                // Android port (Mali): counted loops nested cleanly (each LOOP_START's skip lands right after its
+                // LOOP_END, each LOOP_END jumps back right after its LOOP_START, no other jumps or calls, the
+                // program not ending inside one) as structured `for` loops instead of the pc state machine:
+                // Mali's compiler spun for minutes (or for good) on a state machine with loops, the asphalt's
+                // shader among them, and every pipeline behind it waited (StructuredLoops()).
+                bool structured = !flat && StructuredLoops();
+                if (structured)
                 {
+                    std::vector<size_t> open;
+                    for (size_t i = 0; i < cf.size() && structured; i++)
+                    {
+                        const auto& c = cf[i];
+                        switch (c.opcode())
+                        {
+                        case ControlFlowOpcode::kCondCall:
+                        case ControlFlowOpcode::kReturn:
+                        case ControlFlowOpcode::kCondJmp:
+                            structured = false;
+                            break;
+                        case ControlFlowOpcode::kLoopStart:
+                            open.push_back(i);
+                            break;
+                        case ControlFlowOpcode::kLoopEnd:
+                        {
+                            if (open.empty())
+                            {
+                                structured = false;
+                                break;
+                            }
+                            const size_t s = open.back();
+                            open.pop_back();
+                            if (cf[s].loop_start.loop_id() != c.loop_end.loop_id() || c.loop_end.address() != s + 1 ||
+                                cf[s].loop_start.address() != i + 1)
+                                structured = false;
+                            break;
+                        }
+                        case ControlFlowOpcode::kExecEnd:
+                        case ControlFlowOpcode::kCondExecEnd:
+                        case ControlFlowOpcode::kCondExecPredEnd:
+                        case ControlFlowOpcode::kCondExecPredCleanEnd:
+                            if (!open.empty())
+                                structured = false;
+                            break;
+                        default:
+                            break;
+                        }
+                    }
+                    structured = structured && open.empty();
+                }
+
+                if (flat || structured)
+                {
+                    int depth = 0;
                     for (auto& c : cf)
                     {
+                        if (c.opcode() == ControlFlowOpcode::kLoopStart)
+                        {
+                            const uint32_t lc = c.loop_start.loop_id();
+                            Line("{");
+                            indent++;
+                            Line(std::format("uint lcv{} = u.loops[{}u][{}u];", depth, lc >> 2, lc & 3));
+                            Line(std::format("int savedAl{} = aL;", depth));
+                            Line(std::format("aL = int(bitfieldExtract(lcv{}, 8, 8));", depth));
+                            Line(std::format("for (uint it{0} = 0u; it{0} < bitfieldExtract(lcv{0}, 0, 8); it{0}++) {{", depth));
+                            indent++;
+                            depth++;
+                            continue;
+                        }
+                        if (c.opcode() == ControlFlowOpcode::kLoopEnd)
+                        {
+                            depth--;
+                            Line(std::format("aL += bitfieldExtract(int(lcv{}), 16, 8);", depth));
+                            if (c.loop_end.is_predicated_break())
+                                Line(std::format("if (p0 == {}) break;", c.loop_end.condition() ? "true" : "false"));
+                            indent--;
+                            Line("}");
+                            Line(std::format("aL = savedAl{};", depth));
+                            indent--;
+                            Line("}");
+                            continue;
+                        }
                         if (!EmitFlatCf(c))
                             break;
                     }
@@ -1114,6 +1191,18 @@ vec3 cubeDirection(vec3 c)
     }
 
     static std::atomic<uint32_t> s_scalarRegistersDefault{ 0 };
+    static std::atomic<bool> s_structuredLoopsDefault{ false };
+
+    void SetStructuredLoopsDefault(bool on) { s_structuredLoopsDefault.store(on, std::memory_order_relaxed); }
+
+    bool StructuredLoops()
+    {
+        static const int forced = [] {
+            const char* v = std::getenv("NFSMW_STRUCTURED_LOOPS");
+            return v && *v ? int(v[0] == '1') : -1;
+        }();
+        return forced >= 0 ? forced != 0 : s_structuredLoopsDefault.load(std::memory_order_relaxed);
+    }
 
     void SetScalarRegistersDefault(uint32_t stageMask)
     {

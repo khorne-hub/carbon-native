@@ -8972,6 +8972,7 @@ void main()
             {
                 const char* v = std::getenv("NFSMW_SERIAL_PIPELINES");
                 s_serialPipelines = v ? v[0] == '1' : DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY;
+                gpu::SetStructuredLoopsDefault(DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY);
                 if (s_serialPipelines)
                     fprintf(stderr, "[renderer] pipelines created one at a time (%s)\n", v ? "NFSMW_SERIAL_PIPELINES" : "ARM's driver");
             }
