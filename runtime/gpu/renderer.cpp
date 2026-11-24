@@ -7096,6 +7096,18 @@ void main()
         }
 #endif
 
+        // Android port, low-end mode: the cars' reflection cube (six 256x256 faces drawn each frame into a
+        // 280-pitch target and resolved to the cube's faces) gets 6 / s_envThrottle faces a frame, in turn; the
+        // others keep last time's picture (on a Mali-G57 the six faces cost ~10 ms of a 60 ms race frame).
+        // NFSMW_ENV_THROTTLE=<1..6> (1: every face every frame).
+        constexpr uint32_t kEnvPitch = 280;
+        uint32_t s_envFace = 0;      // the faces resolved so far this frame
+        uint32_t s_envThrottle = 1;  // set at the start (InitEnvThrottle)
+        bool EnvFaceSkipped(uint32_t pitch)
+        {
+            return s_envThrottle > 1 && pitch == kEnvPitch && (s_envFace % s_envThrottle) != (uint32_t(s_frame) % s_envThrottle);
+        }
+
         void Resolve()
         {
             s_stats.resolves++;
@@ -7183,6 +7195,29 @@ void main()
                         memcpy(&f, &bits, 4);
                         fprintf(stderr, "[resolve]   v%d.%c = %.1f\n", i / 2, "xy"[i & 1], f);
                     }
+            }
+            // A car-reflection face this frame leaves as it was (EnvFaceSkipped): no copy, only its clears.
+            if (!depthSource && pitch == kEnvPitch && r.x1 - r.x0 == 256 && r.y1 - r.y0 == 256 && s_envThrottle > 1)
+            {
+                const bool skipped = EnvFaceSkipped(pitch);
+                s_envFace++;
+                if (skipped)
+                {
+                    auto [shiftX, shiftY] = TileShift();
+                    r.x0 += shiftX;
+                    r.x1 += shiftX;
+                    r.y0 += shiftY;
+                    r.y1 += shiftY;
+                    auto ci = RegAt<reg::RB_COLOR_INFO>(XE_GPU_REG_RB_COLOR_INFO);
+                    if (copyControl.color_clear_enable)
+                        ClearRect(GetTarget(ci.color_base, uint32_t(ci.color_format), false, pitch), r);
+                    if (copyControl.depth_clear_enable)
+                    {
+                        auto di = Reg<reg::RB_DEPTH_INFO>();
+                        ClearRect(GetTarget(di.depth_base, uint32_t(di.depth_format), true, pitch), r);
+                    }
+                    return;
+                }
             }
             RenderTarget* source;
             if (depthSource)
@@ -8973,6 +9008,14 @@ void main()
                 const char* v = std::getenv("NFSMW_SERIAL_PIPELINES");
                 s_serialPipelines = v ? v[0] == '1' : DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY;
                 gpu::SetStructuredLoopsDefault(DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY);
+                const char* env = std::getenv("NFSMW_ENV_THROTTLE");
+#ifdef __ANDROID__
+                s_envThrottle = env ? uint32_t(std::clamp(std::atoi(env), 1, 6)) : port::LowEndActive() ? 3u : 1u;
+#else
+                s_envThrottle = env ? uint32_t(std::clamp(std::atoi(env), 1, 6)) : 1u;
+#endif
+                if (s_envThrottle > 1)
+                    fprintf(stderr, "[renderer] the cars' reflection cube: a third of its faces a frame (%u)\n", s_envThrottle);
                 if (s_serialPipelines)
                     fprintf(stderr, "[renderer] pipelines created one at a time (%s)\n", v ? "NFSMW_SERIAL_PIPELINES" : "ARM's driver");
             }
@@ -10082,6 +10125,8 @@ void main()
         uint32_t pitch = surface.surface_pitch;
         if (pitch == 0)
             return skip(4, "zero surface pitch");
+        if (EnvFaceSkipped(pitch))
+            return;  // (a car-reflection face this frame leaves as it was: EnvFaceSkipped)
         auto [tileShiftX, tileShiftY] = TileShift();
         if (tileShiftX != 0 || tileShiftY != 0)
         {
@@ -12580,6 +12625,7 @@ void main()
             writewatch::SetWriterFrame(frame);
         }
         s_frame = frame;
+        s_envFace = 0;
         if (s_zpdOn)
             ZpdOnSwap(frame);
         if (s_logShadowMap)
