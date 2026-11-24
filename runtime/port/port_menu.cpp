@@ -317,8 +317,8 @@ namespace port
             SbRow(Id::InternalResolution);
             {
                 // The 3D resolution while racing (port_settings.h: Prefs::sceneScale; the renderer reads it at each swap).
-                static const int values[] = { 0, 100, 85, 75, 67, 60, 50 };
-                static const char* es[] = { "Auto", "100 %", "85 %", "75 %", "67 %", "60 %", "50 %" };
+                static const int values[] = { 0, 100, 75, 66, 50, 33, 25 };
+                static const char* es[] = { "Auto", "100 %", "75 %", "66 %", "50 %", "33 %", "25 %" };
                 int cur = 0;
                 for (int i = 0; i < 7; i++)
                     if (values[i] == P().sceneScale)

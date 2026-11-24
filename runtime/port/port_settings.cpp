@@ -117,7 +117,7 @@ namespace port
     int SceneScalePercent()
     {
         const int v = P().sceneScale;
-        return v <= 0 ? SceneScaleAuto() : std::clamp(v, 50, 100);
+        return v <= 0 ? SceneScaleAuto() : std::clamp(v, 25, 100);
     }
     const char* GpuName() { return s_gpu; }
 

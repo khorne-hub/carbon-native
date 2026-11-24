@@ -2502,7 +2502,7 @@ namespace gpu::renderer
         // so the game, the texture cache, the grade and the HUD drawn after it
         // see 1x as before: the HUD and text stay sharp. A downscaled axis is
         // a texel axis of den 60 (gpu/render_scale.h; 1/2 must not reduce to a
-        // block axis): 30/60 to 51/60. s_lowPhase: this frame is in that part
+        // block axis): 15/60 (25 %) to 45/60 (75 %). s_lowPhase: this frame is in that part
         // (set at each swap, cleared by the grade's draw). NFSMW_SCENE_SCALE=<%>
         // overrides the setting (measurement).
         gpu::RenderScale s_sceneScale;  // 1x: off
@@ -13010,7 +13010,7 @@ void main()
         {
             static const int fixedPct = [] {
                 const char* v = std::getenv("NFSMW_SCENE_SCALE");
-                return v ? std::clamp(std::atoi(v), 50, 100) : 0;
+                return v ? std::clamp(std::atoi(v), 25, 100) : 0;
             }();
             const int pct = fixedPct ? fixedPct : port::SceneScalePercent();
             if (pct != s_scenePercent)
@@ -13033,7 +13033,8 @@ void main()
                 for (RecentTarget& recent : s_recentTargets)
                     recent = {};
                 s_scenePercent = pct;
-                const uint32_t num = uint32_t(pct) * 60 / 100;  // (of 60: a texel axis below 1x, never reduced)
+                // (Of 60: a texel axis below 1x, never reduced; 33 and 66 % are a third and two thirds.)
+                const uint32_t num = (uint32_t(pct) * 60 + 50) / 100;
                 s_sceneScale = pct >= 100 ? gpu::RenderScale{} : gpu::RenderScale{ { num, 60 }, { num, 60 } };
                 fprintf(stderr, "[renderer] 3D resolution %d%%%s: the scene %ux%u while racing, the grade and the HUD 1x (%zu targets dropped)\n",
                     pct, fixedPct ? " (NFSMW_SCENE_SCALE)" : "", s_sceneScale.x.Size(1280), s_sceneScale.y.Size(720), dropped);

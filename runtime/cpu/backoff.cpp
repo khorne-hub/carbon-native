@@ -25,8 +25,14 @@ namespace backoff
 
         // A sleep this much later than asked is a stretched one (coalesced).
         constexpr auto kLate = std::chrono::milliseconds(2);
-        // After one, the thread yields for this long.
+        // After one, the thread yields for this long. Android: never. Its sleeps run late whenever the thread
+        // lands on a little core, and a second of yields made the waiting game threads spin: on the Moto g06 (two
+        // big cores) the game's g2 thread spun one of them at 100 % and its main thread ran on a little one.
+#ifdef __ANDROID__
+        constexpr auto kYieldAfterLate = std::chrono::seconds(0);
+#else
         constexpr auto kYieldAfterLate = std::chrono::seconds(1);
+#endif
 
         struct Counters
         {
