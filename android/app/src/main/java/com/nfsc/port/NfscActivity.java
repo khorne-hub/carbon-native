@@ -338,6 +338,17 @@ public class NfscActivity extends SDLActivity {
         });
     }
 
+    // The display's rate now (the mode our setRefreshRate asked for, once the system switched to it).
+    public float currentRefreshRate() {
+        Display d = getWindowManager().getDefaultDisplay();
+        return d != null ? d.getRefreshRate() : 0f;
+    }
+
+    public long presentationDeadline() {
+        Display d = getWindowManager().getDefaultDisplay();
+        return d != null ? d.getPresentationDeadlineNanos() : 0L;
+    }
+
     public String refreshRates() {
         StringBuilder b = new StringBuilder();
         if (Build.VERSION.SDK_INT >= 23) {

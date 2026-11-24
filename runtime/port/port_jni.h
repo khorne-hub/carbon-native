@@ -36,6 +36,11 @@ namespace port::jni
     void CancelFolderCopy();
     // The display's refresh rate for this window (0: the system's choice).
     void SetRefreshRate(float hz);
+    // The display's rate now (Display.getRefreshRate; 0 without the activity).
+    float CurrentRefreshRate();
+    // How long before a refresh a frame must be queued to be shown on it
+    // (Display.getPresentationDeadlineNanos; 0 without the activity).
+    int64_t PresentationDeadlineNs();
     // The display's modes, "60, 90, 120" (for the menu's note).
     std::string RefreshRates();
     // Android's sustained performance mode (Window.setSustainedPerformanceMode).

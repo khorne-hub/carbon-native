@@ -119,6 +119,20 @@ namespace port::jni
         WithActivity("setRefreshRate", "(F)V", [&](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m, jfloat(hz)); });
     }
 
+    float CurrentRefreshRate()
+    {
+        float hz = 0.0f;
+        WithActivity("currentRefreshRate", "()F", [&](JNIEnv* env, jobject a, jmethodID m) { hz = env->CallFloatMethod(a, m); });
+        return hz;
+    }
+
+    int64_t PresentationDeadlineNs()
+    {
+        int64_t ns = 0;
+        WithActivity("presentationDeadline", "()J", [&](JNIEnv* env, jobject a, jmethodID m) { ns = int64_t(env->CallLongMethod(a, m)); });
+        return ns;
+    }
+
     std::string RefreshRates()
     {
         std::string out;

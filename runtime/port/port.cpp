@@ -8,6 +8,7 @@
 #include "port_touch.h"
 
 #include <ui/ui.h>
+#include <video/presenter.h>
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
@@ -90,6 +91,15 @@ namespace port
         const double dt = std::min(std::chrono::duration<double>(now - s_last).count(), 0.1);
         s_last = now;
         touch::Update(dt);
+        // The display's rate, once a second: the presenter's guest vblank
+        // multiple and Smooth Motion follow it (SDL keeps the surface's first).
+        static std::chrono::steady_clock::time_point lastRate{};
+        if (now - lastRate >= std::chrono::seconds(1))
+        {
+            lastRate = now;
+            if (const float hz = jni::CurrentRefreshRate(); hz > 0.0f)
+                video::SetDisplayRate(hz, jni::PresentationDeadlineNs());
+        }
     }
 
     void Pause()

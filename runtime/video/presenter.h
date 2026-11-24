@@ -65,6 +65,15 @@ namespace video
     // their vblank's time on a 120 Hz display (video/present_schedule.h), else
     // 1 (game/hfr.h draws no in-between pictures).
     int HfrPicturesPerStep();
+#ifdef __ANDROID__
+    // Android port, main thread: the display's rate now (the app's report:
+    // SDL's mode stays the one the surface was made at), for the guest
+    // vblank's multiple and Smooth Motion (HfrOffered).
+    void SetDisplayRate(double hz, int64_t presentationDeadlineNs);
+    // NFSMW_PACING_TEST=<n> (DIAGNOSTIC): presents a step's pictures without
+    // the game, timed as the game's ([pacing] lines). Main thread, once.
+    void StartPacingTest(int pictures);
+#endif
     // Settings > Display > Smooth Motion is offered (the menu shows it): a
     // Mac's 120 Hz screen whose pictures the presenter can time
     // (VK_GOOGLE_display_timing, as ProMotion's). Not yet elsewhere: HFR is

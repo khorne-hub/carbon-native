@@ -572,6 +572,31 @@ namespace video
         // the panel).
         PFN_vkGetPastPresentationTimingGOOGLE s_pastTiming = nullptr;
         FILE* s_actualLog = nullptr;
+#ifdef __ANDROID__
+        // Android port: no VK_KHR_present_wait there, but the platform's
+        // swapchain has VK_GOOGLE_display_timing: each present carries an id,
+        // and the driver reports when each was shown (its present fence, on
+        // CLOCK_MONOTONIC: the steady clock). The main thread reads the
+        // reports after each present (the swapchain is externally
+        // synchronized with presents) and hands them to OnScreen as the
+        // present waiter would: the guest vblank locks to the display, and
+        // Smooth Motion's pictures are timed (HfrOffered). NFSMW_PRESENT_TIMING=0: off.
+        bool s_androidTiming = false;
+        uint32_t s_androidTimingId = 0;
+        PFN_vkGetRefreshCycleDurationGOOGLE s_refreshCycle = nullptr;
+        // The display's current rate from the app (SDL's mode keeps the one
+        // the surface was made at; our frame-rate request changes it later).
+        double s_androidHz = 0.0;
+        int64_t s_androidDeadlineNs = 0;       // the display's presentation deadline (the app's report; 0: not known)
+        std::atomic<uint64_t> s_androidShifted{ 0 };  // refreshes real pictures' targets were moved on for it
+        // NFSMW_PACING_LOG: on-screen gaps of the presents (in refreshes), a line every 10 s.
+        struct Pacing
+        {
+            uint64_t gaps[6] = {}, pictureGaps[6] = {}, timed = 0, between = 0, fresh = 0;
+            int64_t last = 0, first = 0, lastPicture = 0;
+            uint64_t droppedAt = 0, betweenDroppedAt = 0;
+        } s_pacing;
+#endif
 
         int64_t NowNs()
         {
@@ -859,6 +884,94 @@ namespace video
             }
         }
 
+#ifdef __ANDROID__
+        // Main thread, right after a present: the driver's reports since the
+        // last call (VK_GOOGLE_display_timing), each handed to OnScreen with
+        // the present it is for (older presents without one are forgotten).
+        void ReadAndroidTimings()
+        {
+            uint32_t count = 0;
+            if (s_pastTiming(s_device, s_swapchain, &count, nullptr) != VK_SUCCESS || !count)
+                return;
+            VkPastPresentationTimingGOOGLE past[16];
+            count = std::min<uint32_t>(count, 16);
+            if (s_pastTiming(s_device, s_swapchain, &count, past) < VK_SUCCESS)
+                return;
+            static const bool log = [] { const char* v = std::getenv("NFSMW_PACING_LOG"); return !(v && v[0] == '0'); }();
+            for (uint32_t i = 0; i < count; i++)
+            {
+                const VkPastPresentationTimingGOOGLE& e = past[i];
+                PresentTiming t{};
+                bool found = false;
+                {
+                    std::lock_guard lock(s_timingMutex);
+                    while (!s_timings.empty() && int32_t(uint32_t(s_timings.front().id) - e.presentID) < 0)
+                        s_timings.pop_front();
+                    if (!s_timings.empty() && uint32_t(s_timings.front().id) == e.presentID)
+                    {
+                        t = s_timings.front();
+                        s_timings.pop_front();
+                        found = true;
+                    }
+                }
+                if (!found || !e.actualPresentTime || t.swapchain != s_swapchainGeneration)
+                    continue;
+                const int64_t onScreen = int64_t(e.actualPresentTime);
+                OnScreen(t, onScreen, true);
+                if (!log)
+                    continue;
+                // The gaps between presents shown, in the display's refreshes.
+                Pacing& p = s_pacing;
+                const double refresh = s_androidHz > 0 ? 1e9 / s_androidHz : 1e9 / 60.0;
+                if (p.last)
+                {
+                    const int64_t gap = std::llround(double(onScreen - p.last) / refresh);
+                    p.gaps[std::clamp<int64_t>(gap, 0, 5)]++;
+                }
+                else
+                    p.first = onScreen;
+                p.last = onScreen;
+                if (t.vblank || t.between != 0.0f)
+                {
+                    if (p.lastPicture)
+                        p.pictureGaps[std::clamp<int64_t>(std::llround(double(onScreen - p.lastPicture) / refresh), 0, 5)]++;
+                    p.lastPicture = onScreen;
+                }
+                p.timed++;
+                p.between += t.between != 0.0f;
+                p.fresh += t.vblank != 0;
+                if (onScreen - p.first >= 10'000'000'000)
+                {
+                    const VblankLock::Status st = GuestVblank().GetStatus();
+                    uint64_t refreshNs = 0;
+                    if (s_refreshCycle)
+                    {
+                        VkRefreshCycleDurationGOOGLE rc{};
+                        if (s_refreshCycle(s_device, s_swapchain, &rc) == VK_SUCCESS)
+                            refreshNs = rc.refreshDuration;
+                    }
+                    fprintf(stderr, "[pacing] %llu presents shown in %.1f s (%llu new game frames, %llu in-between): gaps of 0/1/2/3/4/5+ refreshes "
+                                    "%llu/%llu/%llu/%llu/%llu/%llu at %.2f Hz (driver: %.3f ms); fit %s %.4f ms rms %.3f ms x%d; guest vblank %s, "
+                                    "%d refreshes a vblank held, latency %.2f ms, even/shorter/longer %llu/%llu/%llu; pictures' gaps %llu/%llu/%llu/%llu/%llu/%llu; "
+                                    "replaced before shown: %llu real, %llu in-between; real targets moved on %llu refreshes for the deadline\n",
+                        (unsigned long long)p.timed, double(onScreen - p.first) / 1e9, (unsigned long long)p.fresh, (unsigned long long)p.between,
+                        (unsigned long long)p.gaps[0], (unsigned long long)p.gaps[1], (unsigned long long)p.gaps[2], (unsigned long long)p.gaps[3],
+                        (unsigned long long)p.gaps[4], (unsigned long long)p.gaps[5], s_androidHz > 0 ? s_androidHz : 60.0, double(refreshNs) / 1e6,
+                        st.display.valid ? "valid" : "not yet", st.display.periodNs / 1e6, st.display.rmsNs / 1e6, st.display.multiple,
+                        st.locked ? "locked" : "free-running", GuestVblank().HoldMultiple(), st.latencyNs / 1e6, (unsigned long long)st.even,
+                        (unsigned long long)st.shorter, (unsigned long long)st.longer, (unsigned long long)p.pictureGaps[0],
+                        (unsigned long long)p.pictureGaps[1], (unsigned long long)p.pictureGaps[2], (unsigned long long)p.pictureGaps[3],
+                        (unsigned long long)p.pictureGaps[4], (unsigned long long)p.pictureGaps[5],
+                        (unsigned long long)(s_dropped.load() - p.droppedAt), (unsigned long long)(s_betweenDropped.load() - p.betweenDroppedAt),
+                        (unsigned long long)s_androidShifted.exchange(0));
+                    p = {};
+                    p.droppedAt = s_dropped.load();
+                    p.betweenDroppedAt = s_betweenDropped.load();
+                }
+            }
+        }
+#endif
+
         // The surface's extent: Vulkan's current extent, else (Wayland: the
         // swapchain decides) the window's pixels.
         bool s_identityOnTurned = false;  // Android port: see CreateSwapchain
@@ -935,7 +1048,11 @@ namespace video
 #ifdef _WIN32
             const double hz = TestDisplayHz() > 0.0f ? double(TestDisplayHz()) : mode ? double(mode->refresh_rate) : 0.0;
 #else
-            const double hz = mode ? double(mode->refresh_rate) : 0.0;
+            double hz = mode ? double(mode->refresh_rate) : 0.0;
+#endif
+#ifdef __ANDROID__
+            if (s_androidHz > 0.0)
+                hz = s_androidHz;  // the app's (SetDisplayRate): SDL's mode is the surface's first
 #endif
             const int multiple = policy.For(hz, kApple);
             s_refreshMultiple.store(multiple, std::memory_order_relaxed);
@@ -1191,6 +1308,11 @@ namespace video
             // waited behind it (on an iPhone 86% of its time, "queue lock" in
             // NFSMW_LOG_LATENCY). Linux drivers ask for 3 themselves.
             info.minImageCount = std::max(caps.minImageCount, 3u);
+#elif defined(__ANDROID__)
+            // Android: pictures wait in the compositor for their desired
+            // present times (two a step with Smooth Motion) beside the one on
+            // screen; with 3 the acquire blocked the main thread a refresh.
+            info.minImageCount = std::max(caps.minImageCount, s_androidTiming ? 4u : 2u);
 #else
             info.minImageCount = std::max(caps.minImageCount, 2u);
 #endif
@@ -4021,6 +4143,11 @@ void main()
 #endif
         if (s_displayTiming)
             devExts.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+#ifdef __ANDROID__
+        s_androidTiming = !s_presentTiming && displayTiming && !timingOff;
+        if (s_androidTiming)
+            devExts.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
+#endif
 
         float priority = 1.0f;
         VkDeviceQueueCreateInfo qci{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
@@ -4118,6 +4245,18 @@ void main()
         if (!s_pastTiming)
             s_displayTiming = false;
 #endif
+#ifdef __ANDROID__
+        if (s_androidTiming)
+        {
+            s_pastTiming = (PFN_vkGetPastPresentationTimingGOOGLE)vkGetDeviceProcAddr(s_device, "vkGetPastPresentationTimingGOOGLE");
+            s_refreshCycle = (PFN_vkGetRefreshCycleDurationGOOGLE)vkGetDeviceProcAddr(s_device, "vkGetRefreshCycleDurationGOOGLE");
+            s_androidTiming = s_pastTiming != nullptr;
+            fprintf(stderr, "[vblank] %s\n", s_androidTiming ? "presents are timed (VK_GOOGLE_display_timing, Android: the driver's reports)"
+                                                            : "VK_GOOGLE_display_timing listed but not usable");
+        }
+        else if (!s_presentTiming)
+            fprintf(stderr, "[vblank] no VK_GOOGLE_display_timing on this device%s\n", timingOff ? " (NFSMW_PRESENT_TIMING=0)" : "");
+#endif
         if (s_presentTiming)
         {
             if (const char* path = std::getenv("NFSMW_VBLANK_LOG"))
@@ -4139,6 +4278,9 @@ void main()
                     ? "on any display (NFSMW_PRESENT_AT)" : "on a 120 Hz display the vblank isn't locked to");
         else if (s_schedule.GetMode() == PresentSchedule::Mode::Auto)
             fprintf(stderr, "[vblank] new frames shown when ready: not a 120 Hz display at launch, or no VK_GOOGLE_display_timing (not used)\n");
+#endif
+#ifdef __ANDROID__
+        if (!s_androidTiming)  // (else said above: the driver's reports time them)
 #endif
         fprintf(stderr, "[vblank] %s\n", s_presentTiming ? "presents are timed (VK_KHR_present_wait)"
             : timingOff ? "presents aren't timed (NFSMW_PRESENT_TIMING=0): the guest vblank can't lock to the display"
@@ -5745,6 +5887,20 @@ void main()
             presentId.pPresentIds = &id;
             pi.pNext = &presentId;
         }
+#ifdef __ANDROID__
+        // Android: every present carries an id for the driver's report (ReadAndroidTimings).
+        VkPresentTimeGOOGLE androidTime{};
+        VkPresentTimesInfoGOOGLE androidTimes{ VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE };
+        if (s_androidTiming)
+        {
+            id = ++s_androidTimingId;
+            androidTime.presentID = uint32_t(id);
+            androidTimes.swapchainCount = 1;
+            androidTimes.pTimes = &androidTime;
+            androidTimes.pNext = pi.pNext;
+            pi.pNext = &androidTimes;
+        }
+#endif
 #if defined(__APPLE__) && !TARGET_OS_IOS
         VkPresentTimeGOOGLE presentTime{};
         VkPresentTimesInfoGOOGLE presentTimes{ VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE };
@@ -5820,6 +5976,28 @@ void main()
         // is free meanwhile.
         // (No hold of more than 100 ms: three vblanks are the most it gives.)
         int64_t at = frameVblank ? GuestVblank().PresentAt(frameVblank, frameBetween != 0.0f ? frameBetween : frameShift) : 0;
+#ifdef __ANDROID__
+        // Android: a real picture's target no sooner than the compositor can
+        // show it (presented now, plus the display's presentation deadline
+        // and a millisecond): else it and the step's in-between picture were
+        // both due at one latch, and the compositor dropped the real one
+        // (measured: only in-between pictures shown, 60 a second). Moved a
+        // refresh at a time; the in-between picture follows it (s_lastRealAt)
+        // and the lock's AdaptHold settles where none is needed.
+        static const bool androidDesired = [] { const char* v = std::getenv("NFSMW_ANDROID_DESIRED"); return !(v && v[0] == '0'); }();
+        if (s_androidTiming && androidDesired && at > 0 && frameBetween == 0.0f && GuestVblank().HoldMultiple() >= 2)
+        {
+            const double refresh = GuestVblank().PeriodNs() / double(GuestVblank().HoldMultiple());
+            const int64_t deadline = s_androidDeadlineNs > 0 ? s_androidDeadlineNs : int64_t(refresh) + 1'000'000;
+            int64_t target = at - VblankLock::kHoldAfterRefreshNs + int64_t(std::llround(refresh));
+            for (int k = 0; k < 4 && target - ready < deadline + 1'000'000; k++)
+            {
+                at += int64_t(std::llround(refresh));
+                target += int64_t(std::llround(refresh));
+                s_androidShifted++;
+            }
+        }
+#endif
         // HFR on a grid that isn't a multiple of 60 Hz: just after the refresh
         // before the picture's own, so FIFO shows it on that one (a Mac shows
         // it at its time instead: desiredPresentTime above).
@@ -5891,6 +6069,31 @@ void main()
             }
         }
 #endif
+#ifdef __ANDROID__
+        // Android: the compositor latches a buffer a fixed time before the
+        // refresh it shows it on (the display's presentation deadline: 9.3 ms
+        // on the S25 Ultra at 120 Hz, more than a refresh), so a frame held
+        // on the CPU until just after the refresh before its target (as on
+        // Linux, where the latch is within the refresh) always showed a
+        // refresh late; the lock then moved every target later, up to two
+        // vblanks, and the holds starved the presents (measured 2026-11-23:
+        // 30 pictures a second with two a step). So a held frame is presented
+        // at once with its target as its desired present time
+        // (VK_GOOGLE_display_timing): the compositor shows it on that refresh,
+        // never before, and the main thread doesn't wait.
+        // NFSMW_ANDROID_DESIRED=0: held on the CPU as elsewhere.
+        static const bool desiredTimes = [] { const char* v = std::getenv("NFSMW_ANDROID_DESIRED"); return !(v && v[0] == '0'); }();
+        if (s_androidTiming && desiredTimes && at > 0)
+        {
+            double refresh = 0;
+            int64_t g = 0;
+            if (!HfrGrid(refresh, g))
+                refresh = GuestVblank().PeriodNs() / double(std::max(1, GuestVblank().HoldMultiple()));
+            const int64_t target = at - VblankLock::kHoldAfterRefreshNs + int64_t(std::llround(refresh));
+            androidTime.desiredPresentTime = uint64_t(std::max<int64_t>(target - int64_t(std::llround(refresh / 2)), 0));
+            at = 0;
+        }
+#endif
         if (at > ready && at - ready < 100'000'000)
         {
             queueLock.unlock();
@@ -5918,6 +6121,19 @@ void main()
                 frameRefresh });
             s_timingCv.notify_one();
         }
+#ifdef __ANDROID__
+        if (s_androidTiming && (present == VK_SUCCESS || present == VK_SUBOPTIMAL_KHR))
+        {
+            {
+                std::lock_guard lock(s_timingMutex);
+                s_timings.push_back({ id, s_swapchainGeneration, presented, frameBetween != 0.0f ? 0 : frameVblank, ready, frameBetween, frameDesired,
+                    frameRefresh });
+                while (s_timings.size() > 64)  // never reported (a dropped buffer): forgotten
+                    s_timings.pop_front();
+            }
+            ReadAndroidTimings();
+        }
+#endif
         s_lastPresent = std::chrono::steady_clock::now();
         if (frameBetween != 0.0f)
         {
@@ -6232,6 +6448,12 @@ void main()
             return false;
         return s_presentTiming && RefreshMultiple::SmoothMotionRate(s_hfrModeHz.load(std::memory_order_relaxed),
                                                                     s_refreshMultiple.load(std::memory_order_relaxed));
+#elif defined(__ANDROID__)
+        // Android port: a 120 Hz mode (the guest vblank locked to every 2nd
+        // refresh) or 90 Hz (its refresh grid), timed by the driver's reports
+        // (VK_GOOGLE_display_timing), as SteamOS's rule (refresh_multiple.h).
+        return s_androidTiming && RefreshMultiple::SmoothMotionRate(s_hfrModeHz.load(std::memory_order_relaxed),
+                                                                     s_refreshMultiple.load(std::memory_order_relaxed));
 #else
         return false;
 #endif
@@ -6404,3 +6626,128 @@ namespace video
         return s_pictureCoverHits.load(std::memory_order_relaxed);
     }
 }
+
+#ifdef __ANDROID__
+namespace video
+{
+    void SetDisplayRate(double hz, int64_t deadlineNs)
+    {
+        if (!(hz > 0.0) || (std::fabs(hz - s_androidHz) < 0.01 && deadlineNs == s_androidDeadlineNs))
+            return;
+        s_androidHz = hz;
+        s_androidDeadlineNs = deadlineNs;
+        fprintf(stderr, "[vblank] the display runs at %.2f Hz now, presentation deadline %.2f ms (the app's report)\n", hz, double(deadlineNs) / 1e6);
+        if (s_window)
+            UpdateRefreshMultiple(SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(s_window)));
+    }
+
+    // NFSMW_PACING_TEST=<n> (DIAGNOSTIC, Android port): without the game, a
+    // guest vblank of its own (locked to the display as the game's is) and,
+    // after each, a step's pictures handed over as the renderer hands them:
+    // n-1 in-between pictures (0: as many as HfrPicturesPerStep says) and the
+    // real one, two small images of their own. The presenter times and holds
+    // them exactly as the game's, and [pacing] says how they reached the screen.
+    void StartPacingTest(int pictures)
+    {
+        if (!s_device || !s_window)
+            return;
+        VkImage images[2] = {};
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandPoolCreateInfo pci{ VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+        pci.queueFamilyIndex = s_queueFamily;
+        if (vkCreateCommandPool(s_device, &pci, nullptr, &pool) != VK_SUCCESS)
+            return;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkCommandBufferAllocateInfo ai{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+        ai.commandPool = pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        vkAllocateCommandBuffers(s_device, &ai, &cmd);
+        VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(cmd, &bi);
+        for (int i = 0; i < 2; i++)
+        {
+            VkImageCreateInfo ici{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+            ici.imageType = VK_IMAGE_TYPE_2D;
+            ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ici.extent = { 64, 36, 1 };
+            ici.mipLevels = 1;
+            ici.arrayLayers = 1;
+            ici.samples = VK_SAMPLE_COUNT_1_BIT;
+            ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            vkCreateImage(s_device, &ici, nullptr, &images[i]);
+            VkMemoryRequirements req;
+            vkGetImageMemoryRequirements(s_device, images[i], &req);
+            VkMemoryAllocateInfo mai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            VkDeviceMemory mem = VK_NULL_HANDLE;
+            vkAllocateMemory(s_device, &mai, nullptr, &mem);
+            vkBindImageMemory(s_device, images[i], mem, 0);
+            VkImageMemoryBarrier b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+            b.srcAccessMask = 0;
+            b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = images[i];
+            b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+            // The real picture dark blue, the in-between one dark red.
+            const VkClearColorValue color{ { i ? 0.35f : 0.02f, 0.02f, i ? 0.04f : 0.30f, 1.0f } };
+            vkCmdClearColorImage(cmd, images[i], VK_IMAGE_LAYOUT_GENERAL, &color, 1, &b.subresourceRange);
+            b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+            b.oldLayout = b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+        }
+        vkEndCommandBuffer(cmd);
+        {
+            std::lock_guard lock(s_queueMutex);
+            VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cmd;
+            vkQueueSubmit(s_queue, 1, &si, VK_NULL_HANDLE);
+            vkQueueWaitIdle(s_queue);
+        }
+        vkDestroyCommandPool(s_device, pool, nullptr);
+        fprintf(stderr, "[pacing] test (NFSMW_PACING_TEST=%d): a guest vblank of its own, %s pictures a step\n", pictures,
+            pictures > 0 ? std::to_string(pictures).c_str() : "HfrPicturesPerStep's");
+        const VkImage real = images[0], between = images[1];
+        std::thread([real, between, pictures] {
+            SetHostThreadName("nfsc-pacing");
+            VblankLock& clock = GuestVblank();
+            int64_t next = NowNs();
+            uint64_t steps = 0;
+            int lastK = -1;
+            while (true)
+            {
+                next = clock.Next(next);
+                std::this_thread::sleep_until(std::chrono::steady_clock::time_point(std::chrono::nanoseconds(next)));
+                NoteGuestVblank(NowNs());
+                // The game's frame: its steps and its pictures' work (3 ms each here).
+                const int k = std::clamp(pictures > 0 ? pictures : HfrPicturesPerStep(), 1, 4);
+                if (k != lastK)
+                {
+                    fprintf(stderr, "[pacing] test: %d picture%s a step from step %llu\n", k, k == 1 ? "" : "s", (unsigned long long)steps);
+                    lastK = k;
+                }
+                // As the game: the vblank releases the last step's real picture
+                // (its swap waited for it), then the frame draws this step's
+                // in-between pictures (their swaps immediate), 3 ms each here.
+                if (steps)
+                    SubmitFrontImage(real, 64, 36);
+                for (int i = 1; i < k; i++)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+                    SubmitFrontImage(between, 64, 36, 0, 0, float(i) / float(k));
+                }
+                steps++;
+            }
+        }).detach();
+    }
+}
+#endif

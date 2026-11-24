@@ -510,6 +510,9 @@ int main(int argc, char** argv)
     // check on this GPU, before the game or its installer (gpu/renderer.cpp).
     if (const char* v = std::getenv("NFSMW_GPU_SELFTEST"); windowed && v && v[0] == '1')
         gpu::renderer::SelfTest();
+    // NFSMW_PACING_TEST=<n>: a step's pictures presented without the game (video/presenter.h).
+    if (const char* v = std::getenv("NFSMW_PACING_TEST"); windowed && v && *v)
+        video::StartPacingTest(std::atoi(v));
 #endif
 #if defined(_WIN32) && defined(SB_WINDOWS_GUI)
     // The Windows-subsystem build (the download) has no console: without
