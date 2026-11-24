@@ -2,6 +2,7 @@
 // nfsc-android: our neon look (port_theme.h).
 #ifdef __ANDROID__
 #include "port_theme.h"
+#include "port_jni.h"
 #include "port_settings.h"
 
 #include <imgui_internal.h>
@@ -928,6 +929,19 @@ namespace port::theme
         Hud(d, ImVec2(nx, a.y + 26 * s), 13, TEXT, buf, 0.0f, 0.06f);
         snprintf(buf, sizeof(buf), "%s %.1f", L("PEOR", "WORST"), worstMs);
         Hud(d, ImVec2(a.x + 150 * s, a.y + 10 * s), 12, TEXT_DIM, buf, 0.0f, 0.08f);
+        // The battery's temperature, read every 2 s (a JNI call): warm from 42 C.
+        static float tempC = -1.0f;
+        static double tempAt = -10.0;
+        if (ImGui::GetTime() - tempAt > 2.0)
+        {
+            tempAt = ImGui::GetTime();
+            tempC = jni::BatteryTemperature();
+        }
+        if (tempC > 0.0f)
+        {
+            snprintf(buf, sizeof(buf), "%.1f\xC2\xB0" "C", tempC);
+            Hud(d, ImVec2(a.x + 176 * s, a.y + 78 * s), 12, tempC >= 42.0f ? WARM : TEXT_DIM, buf, 0.0f, 0.06f);
+        }
         snprintf(buf, sizeof(buf), "CPU %.1f  GPU %.1f", cpuMs, gpuMs);
         Hud(d, ImVec2(a.x + 12 * s, a.y + 78 * s), 12, TEXT_DIM, buf, 0.0f, 0.06f);
         snprintf(buf, sizeof(buf), "%.0f %s", draws, L("DRAWS", "DRAWS"));

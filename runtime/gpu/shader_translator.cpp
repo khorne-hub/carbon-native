@@ -321,9 +321,9 @@ float xmul(float a, float b)
                 case AluVectorOpcode::kFrc: return "fract(" + s(1) + ")";
                 case AluVectorOpcode::kTrunc: return "trunc(" + s(1) + ")";
                 case AluVectorOpcode::kFloor: return "floor(" + s(1) + ")";
-                case AluVectorOpcode::kCndEq: return "mix(" + s(3) + ", " + s(2) + ", vec4(equal(" + s(1) + ", vec4(0.0))))";
-                case AluVectorOpcode::kCndGe: return "mix(" + s(3) + ", " + s(2) + ", vec4(greaterThanEqual(" + s(1) + ", vec4(0.0))))";
-                case AluVectorOpcode::kCndGt: return "mix(" + s(3) + ", " + s(2) + ", vec4(greaterThan(" + s(1) + ", vec4(0.0))))";
+                case AluVectorOpcode::kCndEq: return "mix(" + s(3) + ", " + s(2) + ", equal(" + s(1) + ", vec4(0.0)))";
+                case AluVectorOpcode::kCndGe: return "mix(" + s(3) + ", " + s(2) + ", greaterThanEqual(" + s(1) + ", vec4(0.0)))";
+                case AluVectorOpcode::kCndGt: return "mix(" + s(3) + ", " + s(2) + ", greaterThan(" + s(1) + ", vec4(0.0)))";
                 case AluVectorOpcode::kDp4: return "vec4(dp4(" + s(1) + ", " + s(2) + "))";
                 case AluVectorOpcode::kDp3: return "vec4(dp3(" + s(1) + ", " + s(2) + "))";
                 case AluVectorOpcode::kDp2Add: return "vec4(dp2add(" + s(1) + ", " + s(2) + ", " + s(3) + "))";
@@ -1032,8 +1032,10 @@ float xmul(float a, float b)
 
         // Helper functions every shader gets (after the common declarations).
         const char* kHelpers = R"(
-vec4 vmax(vec4 a, vec4 b) { return mix(b, a, vec4(greaterThanEqual(a, b))); }
-vec4 vmin(vec4 a, vec4 b) { return mix(b, a, vec4(lessThan(a, b))); }
+// A select (bvec mix), not a lerp by 0.0/1.0: Mali computes the lerp as
+// b + t * (a - b), so an infinite operand on the side not taken gave NaN.
+vec4 vmax(vec4 a, vec4 b) { return mix(b, a, greaterThanEqual(a, b)); }
+vec4 vmin(vec4 a, vec4 b) { return mix(b, a, lessThan(a, b)); }
 float smax(float a, float b) { return a >= b ? a : b; }
 float smin(float a, float b) { return a < b ? a : b; }
 vec4 vsne(vec4 a, vec4 b) { return vec4(not(equal(a, b))); }

@@ -52,6 +52,7 @@
 #include <kernel/memory_status.h>
 #ifdef __ANDROID__
 #include <port/port_look.h>  // the Android port's picture look (colour, sharp pixels, PS1) and its preview
+#include <port/port_settings.h>  // its low-end mode
 #endif
 
 #include <SDL3/SDL.h>
@@ -4241,6 +4242,17 @@ void main()
         vkGetPhysicalDeviceProperties(s_physical, &props);
 #ifdef _WIN32
         const bool integratedGpuDefaults = IntegratedGpuDefaults(props);  // before anything reads those settings
+#endif
+#ifdef __ANDROID__
+        // The port's low-end mode (Auto: a Mali GPU; measured on a Mali-G57 MC2): anti-aliasing off and 2x
+        // anisotropic filtering by default (settings.toml wins); Internal Resolution Auto at 1x (renderer).
+        port::NoteGpu(props.deviceName);
+        if (port::LowEndActive())
+        {
+            const std::string why = std::format("the low-end mode, {}", props.deviceName);
+            settings::SetDeviceDefault(settings::Id::AntiAliasing, 0, why);
+            settings::SetDeviceDefault(settings::Id::Anisotropy, 2, why);
+        }
 #endif
 
         // The renderer needs dynamic rendering, and imports guest memory as

@@ -556,6 +556,21 @@ namespace port
             if (Toggle(L("Pantalla siempre encendida", "Keep the screen on"), &P().keepOn,
                     L("La pantalla no se apaga mientras la app está al frente.", "The screen doesn't turn off while the app is in front.")))
                 fps::Apply();
+            Section(L("GAMA BAJA", "LOW END"));
+            {
+                static const char* modes[] = { "Auto", "Sí", "No" };
+                static const char* modesEn[] = { "Auto", "On", "Off" };
+                P().lowEnd = std::clamp(P().lowEnd, 0, 2);
+                Choice(L("Modo gama baja", "Low-end mode"), &P().lowEnd, P().lang == Lang::Es ? modes : modesEn, 3,
+                    L("Auto: activo con GPU Mali. Resolución interna Auto a 720p, sin antialiasing, anisotrópico 2x y el desenfoque de "
+                      "movimiento del juego apagado (se puede volver a prender). Se aplica al reiniciar.",
+                      "Auto: on with a Mali GPU. Internal Resolution Auto at 720p, no anti-aliasing, 2x anisotropic filtering and the "
+                      "game's motion blur off (it can be turned back on). Applies at the next start."));
+                char now[160];
+                snprintf(now, sizeof(now), "%s: %s (%s)", L("Ahora", "Now"), LowEndActive() ? L("activo", "on") : L("apagado", "off"),
+                    GpuName()[0] ? GpuName() : "GPU ?");
+                Note(now);
+            }
             Section(L("MOTOR", "ENGINE"));
             SbRow(Id::AsyncShaders);
             Note(L("Mali sin texturas BC: se decodifican a RGBA8 al cargarlas (más memoria). Los Adreno las usan directo.",
@@ -565,7 +580,15 @@ namespace port
         void TabTouch()
         {
             Section(L("CONTROLES EN PANTALLA", "ON-SCREEN CONTROLS"));
-            Toggle(L("Controles táctiles", "Touch controls"), &P().touch, L("Volante, pedales y botones sobre el juego.", "Wheel, pedals and buttons over the game."));
+            Toggle(L("Controles táctiles", "Touch controls"), &P().touch, L("Dirección, pedales y botones sobre el juego.", "Steering, pedals and buttons over the game."));
+            Toggle(L("Controles estilo mando", "Controller-style controls"), &P().padStyle,
+                L("En los menús, cruceta y A/B/X/Y en pantalla. Apagado: tocá para elegir, deslizá para moverte, dos dedos para cambiar de pestaña.",
+                  "In the menus, a D-pad and A/B/X/Y on screen. Off: tap to choose, slide to move, two fingers to change tabs."));
+            Toggle(L("Cámara con el dedo", "Camera with a finger"), &P().dragCamera,
+                L("En carrera, arrastrá en la parte libre de la pantalla para mirar alrededor; soltá y vuelve.",
+                  "Racing, drag on the free part of the screen to look around; let go and it comes back."));
+            if (P().dragCamera)
+                Slider(L("Sensibilidad de la cámara", "Camera sensitivity"), &P().cameraSpeed, 0.4f, 2.5f, 0.1f, "%.1f", nullptr);
             static const char* steerEs[] = { "Volante", "Flechas", "Deslizador", "Inclinación" };
             static const char* steerEn[] = { "Wheel", "Arrows", "Slider", "Tilt" };
             int steer = int(P().steer);

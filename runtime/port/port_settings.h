@@ -28,9 +28,12 @@ namespace port
         bool sustained = false;     // Android's sustained performance mode (steady clocks, cooler)
         bool keepOn = true;         // the screen stays on while the app is in front
         bool fpsCounter = false;
+        // Low-end mode: 0 Auto (on with a Mali GPU), 1 on, 2 off (LowEndActive). At the next start.
+        int lowEnd = 0;
+        bool lowEndApplied = false; // its one-time choices (the game's motion blur off) made
         // Touch controls.
         bool touch = true;
-        Steer steer = Steer::Wheel;
+        Steer steer = Steer::Buttons;  // arrows, as mobile racing games
         float tiltRange = 30.0f;    // degrees of tilt for full lock
         float tiltDeadzone = 2.0f;  // degrees
         float tiltCenter = 0.0f;    // the calibrated rest angle (degrees)
@@ -40,6 +43,9 @@ namespace port
         bool haptics = true;
         bool hideWithPad = true;    // hide the touch controls while a controller is used
         bool analogPedals = true;   // the pedals' depth is how far up the finger is
+        bool padStyle = false;      // controller-style controls: a D-pad and A/B/X/Y in the menus (else gestures)
+        bool dragCamera = true;     // racing: a drag on the free part of the screen turns the camera
+        float cameraSpeed = 1.0f;   // how far a drag turns it
         std::string profile = "default";
         // Controller mapping: for each target button (SDL_GamepadButton), the
         // physical one that presses it.
@@ -68,6 +74,12 @@ namespace port
     };
 
     Prefs& P();
+    // Low-end mode (Prefs::lowEnd): the GPU's name, told by the video device's creation, before anything reads
+    // the settings it changes (video/presenter.cpp). Active: Internal Resolution Auto at 1x (no native rows),
+    // anti-aliasing off and anisotropic filtering 2x by default, the game's motion blur off once.
+    void NoteGpu(const char* name);
+    bool LowEndActive();
+    const char* GpuName();
     void LoadPrefs();
     bool SavePrefs();
     std::filesystem::path DataDir();   // XDG_DATA_HOME/speedbreaker-carbon

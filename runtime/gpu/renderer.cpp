@@ -136,6 +136,7 @@ namespace gpu::renderer
         std::atomic<bool> s_spirv13{ false };  // Android port: shaders for a Vulkan 1.1 device
         bool s_decodeBC = false;  // Android port: no BC textures (or NFSMW_DECODE_BC=1): DXT decoded to RGBA8
         bool s_extraBC = false;   // NFSMW_EXTRA_BC=1: DXT5A, DXT3A and CTX1 decoded too
+        bool s_noLinearFilter[64] = {};  // Android port: Xenos texture formats whose host format this GPU can't filter
         VkDevice s_dev = VK_NULL_HANDLE;
         const uint32_t* s_regs = nullptr;
         PFN_vkCmdPushDescriptorSetKHR s_pushDescriptorSet = nullptr;
@@ -788,7 +789,9 @@ namespace gpu::renderer
 
         // NFSMW_PASS_PROFILE=<frame>: time every render pass of one frame and
         // print them (targets, area, draws, GPU us). 256 passes max.
-        const int s_profileFrame = [] { const char* v = std::getenv("NFSMW_PASS_PROFILE"); return v ? std::atoi(v) : -1; }();
+        int s_profileFrame = [] { const char* v = std::getenv("NFSMW_PASS_PROFILE"); return v ? std::atoi(v) : -1; }();
+        // NFSMW_PASS_PROFILE_EVERY=<frames>: profile again that many frames after each one.
+        const int s_profileEvery = [] { const char* v = std::getenv("NFSMW_PASS_PROFILE_EVERY"); return v ? std::atoi(v) : 0; }();
         VkQueryPool s_passQueries = VK_NULL_HANDLE;
         uint64_t s_frame = 0;
         // Per profiled pass, also what was recorded in the gap before it:
@@ -1859,6 +1862,19 @@ namespace gpu::renderer
         // Saves are serialized (the background saver and the one at exit).
         std::mutex s_pipelineSaveMutex;
 
+        // Android port: Mali's driver (ARM's) left pipeline compiles blocked for good inside its compiler
+        // (cmpbe_v2_compile_multiple_shaders, a pthread mutex) with two compile threads and the cache saver:
+        // the pipelines behind them never came, and their draws were skipped every frame (the race's asphalt
+        // black, 21-48 pipelines "compiling" for minutes). There, every pipeline creation and the cache's
+        // data are taken one at a time (DriverLock). NFSMW_SERIAL_PIPELINES=0/1 overrides.
+        std::mutex s_driverCompileMutex;
+        bool s_serialPipelines = false;
+        struct DriverLock
+        {
+            std::unique_lock<std::mutex> lock;
+            DriverLock() : lock(s_driverCompileMutex, std::defer_lock) { if (s_serialPipelines) lock.lock(); }
+        };
+
         void SavePipelineCache()
         {
             if (!s_pipelineCache || !s_shaderCacheEnabled)
@@ -1869,6 +1885,7 @@ namespace gpu::renderer
             std::vector<uint8_t> data;
             for (int attempt = 0;; attempt++)
             {
+                DriverLock driver;
                 if (vkGetPipelineCacheData(s_dev, s_pipelineCache, &size, nullptr) != VK_SUCCESS || size == 0)
                     return;
                 data.resize(size);
@@ -1939,7 +1956,61 @@ namespace gpu::renderer
             if (alphaTest)
                 preamble += "#define ALPHA_TEST\n";
             std::string log;
-            auto spirv = CompileGlsl(ps.info.glsl, GLSLANG_STAGE_FRAGMENT, log, preamble);
+            // NFSMW_GLSL_DIR=<dir>: each pixel shader's GLSL there, once.
+            static const char* glslDir = std::getenv("NFSMW_GLSL_DIR");
+            if (glslDir && ps.variants.empty())
+                if (FILE* f = fopen(std::format("{}/ps_{:016x}.glsl", glslDir, ps.hash).c_str(), "w"))
+                {
+                    fputs(ps.info.glsl.c_str(), f);
+                    fclose(f);
+                }
+            // NFSMW_DEBUG_PS=<hex hash>[,...]: those pixel shaders draw a flat
+            // colour each (magenta, green, yellow, cyan, red, blue, white),
+            // finding a draw on the screen; NFSMW_DEBUG_NAN=1: every pixel
+            // shader's NaN or infinite colour drawn magenta.
+            static const std::vector<uint64_t> debugPs = [] {
+                std::vector<uint64_t> out;
+                if (const char* v = std::getenv("NFSMW_DEBUG_PS"))
+                    for (const char* p = v; *p;)
+                    {
+                        char* end = nullptr;
+                        out.push_back(std::strtoull(p, &end, 16));
+                        p = (end && *end == ',') ? end + 1 : (end && *end ? end : p + std::strlen(p));
+                    }
+                return out;
+            }();
+            static const bool debugNan = [] { const char* v = std::getenv("NFSMW_DEBUG_NAN"); return v && v[0] == '1'; }();
+            // NFSMW_DEBUG_PS_EXPR=<hex hash>=<GLSL statements>: run at the end
+            // of that pixel shader, before its outputs (probes: o_color[0] =
+            // gl_FragCoord.x < 320.0 ? ... : ...;).
+            static const std::pair<uint64_t, std::string> debugExpr = [] {
+                std::pair<uint64_t, std::string> out{ 0, {} };
+                if (const char* v = std::getenv("NFSMW_DEBUG_PS_EXPR"))
+                    if (const char* eq = std::strchr(v, '='))
+                        out = { std::strtoull(v, nullptr, 16), std::string(eq + 1) };
+                return out;
+            }();
+            std::string glsl;
+            const auto dbg = std::find(debugPs.begin(), debugPs.end(), ps.hash);
+            if (debugExpr.first == ps.hash && ps.info.glsl.rfind("#ifdef OUT0") != std::string::npos)
+            {
+                glsl = ps.info.glsl;
+                glsl.insert(glsl.rfind("#ifdef OUT0"), "    " + debugExpr.second + "\n");
+                fprintf(stderr, "[renderer] ps_%016llx: NFSMW_DEBUG_PS_EXPR %s\n", (unsigned long long)ps.hash, debugExpr.second.c_str());
+            }
+            else if ((dbg != debugPs.end() || debugNan) && ps.info.glsl.rfind("#ifdef OUT0") != std::string::npos)
+            {
+                static const char* const kColors[7] = { "1.0, 0.0, 1.0", "0.0, 1.0, 0.0", "1.0, 1.0, 0.0", "0.0, 1.0, 1.0", "1.0, 0.0, 0.0",
+                    "0.0, 0.0, 1.0", "1.0, 1.0, 1.0" };
+                std::string inject;
+                if (debugNan)
+                    inject += "    if (any(isnan(o_color[0])) || any(isinf(o_color[0]))) o_color[0] = vec4(1.0, 0.0, 1.0, 1.0);\n";
+                if (dbg != debugPs.end())
+                    inject += std::format("    o_color[0] = vec4({}, 1.0);\n", kColors[size_t(dbg - debugPs.begin()) % 7]);
+                glsl = ps.info.glsl;
+                glsl.insert(glsl.rfind("#ifdef OUT0"), inject);
+            }
+            auto spirv = CompileGlsl(glsl.empty() ? ps.info.glsl : glsl, GLSLANG_STAGE_FRAGMENT, log, preamble);
             VkShaderModule module = VK_NULL_HANDLE;
             if (spirv.empty())
                 fprintf(stderr, "[renderer] ps_%016llx (variant %x): GLSL compile failed:\n%s\n",
@@ -2268,6 +2339,13 @@ namespace gpu::renderer
                 gpu::AxisScale a = gpu::AxisFromHalves(uint32_t(std::clamp(setting, 2, 6)));
                 return s_nativeShape ? video::NativeShape(a, regionW, regionH) : gpu::RenderScale{ a, a };
             }
+#ifdef __ANDROID__
+            // The port's low-end mode (Mali): Auto is 720p, no native rows (a
+            // 4:3 screen had 1x1.333: a third more pixels than 1x, and the
+            // scaled resolves' copies; Mali-G57 MC2: ~74 ms to ~55 ms a race frame).
+            if (port::LowEndActive())
+                return gpu::RenderScale{ gpu::AxisFromHalves(2), gpu::AxisFromHalves(2) };
+#endif
             // Auto: enough host pixels to cover the screen area the frame
             // fills (video/picture_fit: 3440x1440 filled: 3x2; a 1440p 16:9
             // box: 2x2; a Steam Deck's 1280x800 filled with Vert+: 1x1),
@@ -2640,6 +2718,27 @@ namespace gpu::renderer
                 vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_passQueries, s_passInfos.back().query + 1);
             PassEndBarrier();
             SignalWrites();
+        }
+
+        // NFSMW_PASS_PROFILE: GPU work outside the passes (a resolve) timed
+        // as a line of its own. True when it is (ProfileWorkEnd closes it).
+        bool ProfileWorkBegin(const std::string& desc)
+        {
+            if (!s_profiling || s_passActive || s_passQueryNext + 2 > 512)
+                return false;
+            vkCmdResetQueryPool(s_cmd, s_passQueries, s_passQueryNext, 2);
+            vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_passQueries, s_passQueryNext);
+            GapCounters now{ s_stats.resolves, s_stats.uploads, s_stats.submits, writewatch::GetGuardStats().uploadBytes };
+            s_passInfos.push_back({ desc, 0, s_slot, s_passQueryNext, uint32_t(now.resolves - s_gapLast.resolves),
+                uint32_t(now.uploads - s_gapLast.uploads), uint32_t(now.submits - s_gapLast.submits), (now.shadowBytes - s_gapLast.shadowBytes) / 1024 });
+            s_gapLast = now;
+            s_passQueryNext += 2;
+            return true;
+        }
+        void ProfileWorkEnd(bool on)
+        {
+            if (on)
+                vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_passQueries, s_passInfos.back().query + 1);
         }
 
         // Guest rectangle [x0, x1) x [y0, y1) in host pixels at `scale`: its
@@ -3193,7 +3292,11 @@ namespace gpu::renderer
             gpci.pDynamicState = &ds;
             gpci.layout = layout;
             VkPipeline pipeline = VK_NULL_HANDLE;
-            VkResult r = vkCreateGraphicsPipelines(s_dev, s_pipelineCache, 1, &gpci, nullptr, &pipeline);
+            VkResult r;
+            {
+                DriverLock driver;
+                r = vkCreateGraphicsPipelines(s_dev, s_pipelineCache, 1, &gpci, nullptr, &pipeline);
+            }
             if (r != VK_SUCCESS)
             {
                 fprintf(stderr, "[renderer] pipeline vs %016llx ps %016llx failed: %d\n",
@@ -4608,10 +4711,13 @@ void main()
             // reads a lit outline (#70: AMD GPUs at 16x).
             if (uint32_t(f.format) == 22 || uint32_t(f.format) == 23)
                 anisotropy = settings::kAnisotropyGame;
+            // Android port: a format this GPU can't filter (Mali: 16-bit
+            // UNORM, 32-bit float) is sampled nearest; linear reads black there.
+            const bool noFilter = s_noLinearFilter[uint32_t(f.format) & 63];
             uint64_t key = uint64_t(f.clamp_x) | (uint64_t(f.clamp_y) << 3) | (uint64_t(f.clamp_z) << 6) |
                 (uint64_t(f.mag_filter) << 9) | (uint64_t(f.min_filter) << 11) | (uint64_t(f.border_color) << 13) |
                 (uint64_t(f.mip_filter) << 15) | (uint64_t(f.aniso_filter) << 17) | (uint64_t(f.mip_min_level) << 20) |
-                (uint64_t(maxLevel) << 24) | (uint64_t(uint8_t(anisotropy)) << 32);
+                (uint64_t(maxLevel) << 24) | (uint64_t(uint8_t(anisotropy)) << 32) | (uint64_t(noFilter) << 40);
             auto& slot = s_samplers[key];
             if (slot)
                 return slot;
@@ -4634,6 +4740,11 @@ void main()
             // Mips as the fetch constant says: point or linear between
             // levels, or the base level only; its level range and bias.
             sci.mipmapMode = f.mip_filter == xenos::TextureFilter::kLinear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            if (noFilter)
+            {
+                sci.magFilter = sci.minFilter = VK_FILTER_NEAREST;
+                sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            }
             bool baseOnly = maxLevel == 0 || f.mip_filter == xenos::TextureFilter::kBaseMap;
             sci.minLod = baseOnly ? 0.0f : float(std::min<uint32_t>(f.mip_min_level, maxLevel));
             sci.maxLod = baseOnly ? 0.0f : float(maxLevel);
@@ -7597,6 +7708,9 @@ void main()
                     }
                     else
                     {
+                        const bool timed = s_profiling && ProfileWorkBegin(std::format("resolve {}x{} src f{}{} p{} -> {:08X} f{}{}{}{}",
+                            rc.width, rc.height, source->format, depthSource ? " depth" : "", pitch, rc.destBase, format,
+                            scaledWrite ? " scaled" : "", coalesced ? " coalesced" : "", fused ? " +texture" : ""));
                         if (!(s_exp & 2) && !(shadowExpMap && ShadowExpOn(2)))
                             vkCmdDispatch(s_cmd, coalesced ? (rc.width + 31) / 32 : (rc.width / perWord + 7) / 8,
                                 coalesced ? (rc.height + 1) / 2 : (rc.height + 7) / 8, 1);
@@ -7604,6 +7718,7 @@ void main()
                             FullBarrier();  // (above 1x: as before)
                         else
                             ResolveBarrier(rangeBase, rangeBytes, fused ? fused->guestStart : 0);
+                        ProfileWorkEnd(timed);
                         if (defer)
                         {
                             // NFSMW_SHADOW_VERIFY: the resolve ran (guest memory and
@@ -7783,7 +7898,10 @@ void main()
             cpci.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
                 module, "main", nullptr };
             cpci.layout = layout;
-            Check(vkCreateComputePipelines(s_dev, s_pipelineCache, 1, &cpci, nullptr, &pipeline), "compute pipeline");
+            {
+                DriverLock driver;
+                Check(vkCreateComputePipelines(s_dev, s_pipelineCache, 1, &cpci, nullptr, &pipeline), "compute pipeline");
+            }
         }
 
         // Scaled memory's GPU side (see ScaledMemory): made on the first
@@ -8475,7 +8593,10 @@ void main()
             cpci.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
                 module, "main", nullptr };
             cpci.layout = s_resolveLayout;
-            Check(vkCreateComputePipelines(s_dev, s_pipelineCache, 1, &cpci, nullptr, out), "resolve pipeline");
+            {
+                DriverLock driver;
+                Check(vkCreateComputePipelines(s_dev, s_pipelineCache, 1, &cpci, nullptr, out), "resolve pipeline");
+            }
         }
 
         // The resolve pipeline for a source at `scale` (see s_resolveDenPipelines).
@@ -8848,6 +8969,12 @@ void main()
             // far verge grass, 0 and 1 (vertex shaders only) left it black, so
             // vertex shaders keep the array everywhere.
             gpu::SetScalarRegistersDefault(DriverId(props) == VK_DRIVER_ID_AMD_PROPRIETARY ? 2u : 0u);
+            {
+                const char* v = std::getenv("NFSMW_SERIAL_PIPELINES");
+                s_serialPipelines = v ? v[0] == '1' : DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY;
+                if (s_serialPipelines)
+                    fprintf(stderr, "[renderer] pipelines created one at a time (%s)\n", v ? "NFSMW_SERIAL_PIPELINES" : "ARM's driver");
+            }
             fprintf(stderr, "[renderer] shader registers: %s\n",
                 gpu::ScalarRegisters() == 3u ? "variables" : gpu::ScalarRegisters() == 0u ? "array"
                 : gpu::ScalarRegisters() == 1u ? "variables in vertex shaders" : "variables in pixel shaders");
@@ -9466,6 +9593,24 @@ void main()
                 fprintf(stderr, "[renderer] %s%s\n", !s_decodeBC ? "" : hasBC ? "NFSMW_DECODE_BC=1: DXT textures decoded to RGBA8 on load"
                     : "no BC textures on this GPU: DXT textures decoded to RGBA8 on load",
                     s_extraBC ? (s_decodeBC ? "; DXT5A, DXT3A and CTX1 too (NFSMW_EXTRA_BC)" : "DXT5A, DXT3A and CTX1 decoded (NFSMW_EXTRA_BC)") : "");
+            // Texture formats this GPU samples but can't filter linearly
+            // (Mali: 16-bit UNORM, 32-bit float): a linear sampler on them
+            // reads undefined values there (black).
+            std::string unfiltered;
+            for (uint32_t f = 0; f < 64; f++)
+            {
+                TextureFormatInfo fi;
+                if (!GetTextureFormat(f, fi))
+                    continue;
+                VkFormatProperties fp{};
+                vkGetPhysicalDeviceFormatProperties(s_vk->physical, fi.vk, &fp);
+                const bool filter = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+                s_noLinearFilter[f] = !filter;
+                if (!filter)
+                    unfiltered += std::format(" {}(vk {})", f, int(fi.vk));
+            }
+            if (!unfiltered.empty())
+                fprintf(stderr, "[renderer] texture formats without linear filtering here:%s\n", unfiltered.c_str());
         }
         s_pushDescriptorSet = pushfb::Push();  // (the extension, or ordinary sets: push_fallback.h)
         if (!s_pushDescriptorSet)
@@ -9908,6 +10053,21 @@ void main()
             return skip(1, "no shaders loaded");
         if (!s_vs->info.ok || !s_ps->info.ok)
             return skip(2, "a shader failed to translate");
+        // NFSMW_SKIP_PS=<hex hash>[,<hash>...]: leave out draws with those
+        // pixel shaders (finding which draw is which on the screen).
+        static const std::vector<uint64_t> skipPs = [] {
+            std::vector<uint64_t> out;
+            if (const char* v = std::getenv("NFSMW_SKIP_PS"))
+                for (const char* p = v; *p;)
+                {
+                    char* end = nullptr;
+                    out.push_back(std::strtoull(p, &end, 16));
+                    p = (end && *end == ',') ? end + 1 : (end && *end ? end : p + std::strlen(p));
+                }
+            return out;
+        }();
+        if (!skipPs.empty() && std::find(skipPs.begin(), skipPs.end(), s_ps->hash) != skipPs.end())
+            return;
         uint32_t count = initiator.num_indices;
         if (count == 0)
             return;
@@ -10731,6 +10891,38 @@ void main()
         // draw is not drawn and begins no pass; else the pass is begun with
         // the unclamped area (pass decisions are those of any other draw).
         VkRect2D drawScissor = scissor;
+        // Android port (tile GPUs): a draw whose viewport covers much less
+        // than its scissor (a 256x256 cube face in a 1280x896 target) is
+        // scissored to its viewport and begins its pass with that area, so
+        // the pass loads and stores the face, not the whole target (on Mali
+        // each of the six faces moved ~20 MB: ~1 ms apiece). Clipping on, the
+        // console draws nothing outside the viewport either.
+        // NFSMW_TIGHT_PASSES=0 turns it off.
+        static const bool tightPasses = [] {
+            const char* v = std::getenv("NFSMW_TIGHT_PASSES");
+#ifdef __ANDROID__
+            return !(v && v[0] == '0');
+#else
+            return v && v[0] == '1';
+#endif
+        }();
+        VkRect2D passArea = scissor;
+        if (tightPasses && !zpdCount && (vte.value & 0xF) == 0xF && !clipCntl.clip_disable && scissor.extent.width && scissor.extent.height)
+        {
+            const float fx = float(scaleX), fy = float(scaleY), ax = std::fabs(sx), ay = std::fabs(sy);
+            const float vx0 = (ox - ax) * fx, vx1 = (ox + ax) * fx, vy0 = (oy - ay) * fy, vy1 = (oy + ay) * fy;
+            const float lx = float(scissor.offset.x), hx = lx + float(scissor.extent.width);
+            const float ly = float(scissor.offset.y), hy = ly + float(scissor.extent.height);
+            auto edge = [](float v, float lo, float hi) { return int32_t(std::fmax(lo, std::fmin(std::floor(v), hi))); };
+            auto edgeUp = [](float v, float lo, float hi) { return int32_t(std::fmax(lo, std::fmin(std::ceil(v), hi))); };
+            const int32_t cx0 = edge(vx0, lx, hx), cx1 = edgeUp(vx1, lx, hx), cy0 = edge(vy0, ly, hy), cy1 = edgeUp(vy1, ly, hy);
+            if (cx1 > cx0 && cy1 > cy0 &&
+                uint64_t(cx1 - cx0) * uint64_t(cy1 - cy0) * 2 <= uint64_t(scissor.extent.width) * scissor.extent.height)
+            {
+                drawScissor = { { cx0, cy0 }, { uint32_t(cx1 - cx0), uint32_t(cy1 - cy0) } };
+                passArea = drawScissor;
+            }
+        }
         if (zpdCount)
         {
             if ((vte.value & 0xF) == 0xF && !clipCntl.clip_disable)  // (x and y scaled and offset)
@@ -10763,7 +10955,7 @@ void main()
 #ifdef SB_GAME_CARBON
         HdrGradeSnapshot();  // (the draw after the grade: its target as the grade left it)
 #endif
-        BeginPass(color, depth, scissor);
+        BeginPass(color, depth, passArea);
 #ifdef SB_GAME_CARBON
         if (s_hdrScene && s_ps->hdrGrade)
         {
@@ -11454,11 +11646,13 @@ void main()
         // scissor, textures, shaders), consecutive duplicates folded.
         if (s_logDrawsNow)
         {
-            std::string line = std::format("{}x{} vp s({:.1f},{:.1f}) o({:.1f},{:.1f}) sc({},{})-({},{}) vte{:03X} vs_{:016x} ps_{:016x} tex",
-                targetW, targetH, sx, sy, ox, oy, x0, y0, x1, y1, vte.value & 0xFFF, s_vs->hash, s_ps->hash);
+            std::string line = std::format("{}x{} vp s({:.1f},{:.1f}) o({:.1f},{:.1f}) sc({},{})-({},{}) vte{:03X} blend{:08X} mask{:X} depth{:08X} vs_{:016x} ps_{:016x} tex",
+                targetW, targetH, sx, sy, ox, oy, x0, y0, x1, y1, vte.value & 0xFFF, s_regs[XE_GPU_REG_RB_BLENDCONTROL0],
+                s_regs[XE_GPU_REG_RB_COLOR_MASK] & 0xF, s_regs[XE_GPU_REG_RB_DEPTHCONTROL], s_vs->hash, s_ps->hash);
             for (uint32_t n = 0; n < 32; n++)
                 if ((s_ps->info.texture2DMask | s_ps->info.texture3DMask | s_ps->info.textureCubeMask) & (1u << n))
-                    line += std::format(" {}:{:08X}", n, (s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6 + 1] & 0x1FFFF000u));
+                    line += std::format(" {}:{:08X}f{}", n, (s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6 + 1] & 0x1FFFF000u),
+                        s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6 + 1] & 0x3Fu);
             if (barPlan.rectCount)
                 line += std::format(" +edge {} fill x{}", barPlan.fill == gpu::bars::Fill::Backdrop ? "backdrop"
                     : barPlan.fill == gpu::bars::Fill::Blackout ? "black frame" : "bar", barPlan.rectCount);
@@ -12559,6 +12753,8 @@ void main()
                 us, pi.draws, gap, pi.resolves, pi.uploads, pi.submits, (unsigned long long)pi.shadowKB, pi.desc.c_str());
         }
         fprintf(stderr, "[profile] total %.1f us in passes, %.1f us between them\n", total, between);
+        if (s_profileEvery > 0)
+            s_profileFrame = int(frame) + s_profileEvery;
     }
 
     std::vector<uint32_t> CompileShader(const std::string& glsl, int stage, std::string& log)

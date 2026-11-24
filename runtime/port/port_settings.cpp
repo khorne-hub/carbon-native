@@ -25,6 +25,33 @@ namespace port
 
     Prefs& P() { return s_prefs; }
 
+    namespace
+    {
+        char s_gpu[256] = {};
+        int s_lowEnd = -1;  // decided once (at the device's creation): the mode holds until the next start
+        bool s_loaded = false;
+    }
+
+    void NoteGpu(const char* name)
+    {
+        if (!s_loaded)
+            LoadPrefs();  // (the device is made before port::Init)
+        snprintf(s_gpu, sizeof(s_gpu), "%s", name ? name : "");
+        const bool mali = std::strstr(s_gpu, "Mali") != nullptr;
+        s_lowEnd = P().lowEnd == 1 || (P().lowEnd == 0 && mali);
+        fprintf(stderr, "[port] low-end mode %s (%s, %s)\n", s_lowEnd ? "on" : "off", P().lowEnd == 0 ? "Auto" : "chosen", s_gpu);
+        if (s_lowEnd && !P().lowEndApplied)
+        {
+            // Once: the game's motion blur (its pass costs Mali ~10 ms a frame at speed); the player can turn it back on.
+            P().gameMotionBlur = 0;
+            P().lowEndApplied = true;
+            SavePrefs();
+        }
+    }
+
+    bool LowEndActive() { return s_lowEnd == 1; }
+    const char* GpuName() { return s_gpu; }
+
     std::filesystem::path DataDir()
     {
         const char* x = std::getenv("XDG_DATA_HOME");
@@ -39,6 +66,7 @@ namespace port
 
     void LoadPrefs()
     {
+        s_loaded = true;
         std::ifstream in(File());
         if (!in)
         {
@@ -62,6 +90,8 @@ namespace port
             if (k == "lang") p.lang = v == "en" ? Lang::En : Lang::Es;
             else if (k == "fps") p.fps = i;
             else if (k == "fps_counter") p.fpsCounter = i != 0;
+            else if (k == "low_end") p.lowEnd = i;
+            else if (k == "low_end_applied") p.lowEndApplied = i != 0;
             else if (k == "sustained") p.sustained = i != 0;
             else if (k == "keep_on") p.keepOn = i != 0;
             else if (k == "touch") p.touch = i != 0;
@@ -75,6 +105,9 @@ namespace port
             else if (k == "haptics") p.haptics = i != 0;
             else if (k == "hide_with_pad") p.hideWithPad = i != 0;
             else if (k == "analog_pedals") p.analogPedals = i != 0;
+            else if (k == "pad_style") p.padStyle = i != 0;
+            else if (k == "drag_camera") p.dragCamera = i != 0;
+            else if (k == "camera_speed") p.cameraSpeed = f;
             else if (k == "profile") p.profile = v.empty() ? "default" : v;
             else if (k == "log_cap_mb") p.logCapMb = i;
             else if (k == "logs_kept") p.logsKept = i;
@@ -116,10 +149,12 @@ namespace port
         static const char* steer[] = { "wheel", "buttons", "slider", "tilt" };
         o << "# nfsc-android: the port's options (the runtime's are in settings.toml)\n"
           << "lang=" << (p.lang == Lang::En ? "en" : "es") << "\nfps=" << p.fps << "\nfps_counter=" << p.fpsCounter << "\nsustained=" << p.sustained << "\nkeep_on=" << p.keepOn
+          << "\nlow_end=" << p.lowEnd << "\nlow_end_applied=" << p.lowEndApplied
           << "\ntouch=" << p.touch << "\nsteer=" << steer[int(p.steer)] << "\ntilt_range=" << p.tiltRange
           << "\ntilt_deadzone=" << p.tiltDeadzone << "\ntilt_center=" << p.tiltCenter << "\nsteer_smooth=" << p.steerSmooth
           << "\nsteer_speed=" << p.steerSpeed << "\nopacity=" << p.opacity << "\nhaptics=" << p.haptics
-          << "\nhide_with_pad=" << p.hideWithPad << "\nanalog_pedals=" << p.analogPedals << "\nprofile=" << p.profile
+          << "\nhide_with_pad=" << p.hideWithPad << "\nanalog_pedals=" << p.analogPedals << "\npad_style=" << p.padStyle
+          << "\ndrag_camera=" << p.dragCamera << "\ncamera_speed=" << p.cameraSpeed << "\nprofile=" << p.profile
           << "\nlog_cap_mb=" << p.logCapMb << "\nlogs_kept=" << p.logsKept << "\nui_scale=" << p.uiScale
           << "\nlook_preset=" << p.lookPreset << "\ncontrast=" << p.contrast << "\nsaturation=" << p.saturation << "\ngamma=" << p.gamma
           << "\ntemperature=" << p.temperature << "\nsharp_pixels=" << p.sharpPixels << "\nps1=" << p.ps1 << "\nps1_lines=" << p.ps1Lines
