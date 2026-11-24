@@ -161,6 +161,7 @@ namespace port
             else if (k == "fps_counter") p.fpsCounter = i != 0;
             else if (k == "low_end") p.lowEnd = i;
             else if (k == "low_end_applied") p.lowEndApplied = i != 0;
+            else if (k == "low_end_linear_applied") p.lowEndLinearApplied = i != 0;
             else if (k == "compat_renderer") p.compatRenderer = i != 0;
             else if (k == "scene_scale") p.sceneScale = i;
             else if (k == "diag_no_post") p.diagNoPost = i != 0;
@@ -227,7 +228,7 @@ namespace port
         static const char* steer[] = { "wheel", "buttons", "slider", "tilt" };
         o << "# nfsc-android: the port's options (the runtime's are in settings.toml)\n"
           << "lang=" << (p.lang == Lang::En ? "en" : "es") << "\nfps=" << p.fps << "\nfps_counter=" << p.fpsCounter << "\nsustained=" << p.sustained << "\nkeep_on=" << p.keepOn
-          << "\nlow_end=" << p.lowEnd << "\nlow_end_applied=" << p.lowEndApplied << "\ncompat_renderer=" << p.compatRenderer << "\nscene_scale=" << p.sceneScale
+          << "\nlow_end=" << p.lowEnd << "\nlow_end_applied=" << p.lowEndApplied << "\nlow_end_linear_applied=" << p.lowEndLinearApplied << "\ncompat_renderer=" << p.compatRenderer << "\nscene_scale=" << p.sceneScale
           << "\ndiag_no_post=" << p.diagNoPost << "\ndiag_no_grade=" << p.diagNoGrade << "\ndiag_no_reflect=" << p.diagNoReflect
           << "\ndiag_no_shadow=" << p.diagNoShadow << "\ndiag_skip_lost=" << p.diagSkipLost << "\ndiag_robust=" << p.diagRobust
           << "\ndiag_no_occlusion=" << p.diagNoOcclusion

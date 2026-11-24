@@ -4252,6 +4252,18 @@ void main()
             const std::string why = std::format("the low-end mode, {}", props.deviceName);
             settings::SetDeviceDefault(settings::Id::AntiAliasing, 0, why);
             settings::SetDeviceDefault(settings::Id::Anisotropy, 2, why);
+            // Bilinear scaling to the screen: bicubic's taps over a 1640x720 screen were ~9 ms of a Mali-G52's frame
+            // (NFSMW_GPU_TIMING's post-processing time, racing).
+            settings::SetDeviceDefault(settings::Id::Scaling, double(int(settings::ScalingMode::Linear)), why);
+            // Once, also where settings.toml already holds the filter (an install from before): the player can
+            // choose bicubic again.
+            if (!port::P().lowEndLinearApplied)
+            {
+                settings::Set(settings::Id::Scaling, double(int(settings::ScalingMode::Linear)));
+                port::P().lowEndLinearApplied = true;
+                port::SavePrefs();
+                fprintf(stderr, "[port] low-end mode: bilinear scaling to the screen (once)\n");
+            }
         }
 #endif
 

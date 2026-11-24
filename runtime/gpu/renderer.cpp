@@ -1486,12 +1486,23 @@ namespace gpu::renderer
 
         // Shadow mode: bring the GPU's copy of [base, base + size) up to date
         // before recording work that reads it.
+        // The highest guest physical byte the GPU has read or been written (EnsureShadow), logged as it grows past
+        // each 16 MB (how much of the 512 MB copy a game reaches: a phone's memory).
+        uint32_t s_gpuReachMax = 0;
+
         void EnsureShadow(uint32_t base, uint32_t size)
         {
             if (!s_shadowMode || size == 0)
                 return;
             base &= 0x1FFFFFFF;
             size = std::min<uint32_t>(size, uint32_t(kSharedSize) - base);
+            if (base + size > s_gpuReachMax)
+            {
+                if (((base + size) >> 24) != (s_gpuReachMax >> 24))
+                    fprintf(stderr, "[gpu] guest physical memory the GPU reaches: up to %08X (%u MB) at frame %llu\n", base + size,
+                        (base + size + 0xFFFFF) >> 20, (unsigned long long)s_frame);
+                s_gpuReachMax = base + size;
+            }
             uint64_t key = uint64_t(base) << 32 | size;
             auto it = s_shadowSynced.find(key);
             if (it != s_shadowSynced.end() && !writewatch::RangeWrittenSince(base, size, it->second))
@@ -6017,8 +6028,54 @@ shared uint g_samples[64 * 16];  // by block, then sample (up to 64 pixels' wort
 shared uint g_offsets[64];       // each block's samples in the pool; ~0u: none
 #endif
 
+#if !defined(COALESCED)
+// Flags bit 3 (the Android port, 32-bit texels not into the scaled memory): four pixels across a thread. In the
+// 32-bit tiled layout x's bits 0 and 1 are the address's bits 2 and 3 (tiled2D), so from an x that is a multiple
+// of 4 (resolves are 8-aligned) the four are consecutive words: the address once, and the thread's setup, for four
+// (Mali-G52: a 1280x720 resolve was ~5 ms, most of it arithmetic a pixel).
+void mainQuad()
+{
+    uint gx0 = gl_GlobalInvocationID.x * 4u, gy = gl_GlobalInvocationID.y;
+    if (gx0 >= p.size.x || gy >= p.size.y) return;
+    uint x0 = uint(p.origin.x) + gx0, y = uint(p.origin.y) + gy;
+    uint word0 = ((p.destBase + tiled2D(x0, y, p.destPitch, 2u)) & 0x1FFFFFFFu) >> 2;
+    bool same = p.texEndian == p.endian;
+    for (uint i = 0u; i < 4u; i++)
+    {
+        uint gx = gx0 + i;
+        if (gx >= p.size.x) break;
+        uint w = pack32(px(gx, gy));
+        uint m = swapWord(w, p.endian);
+        if ((p.flags & 4u) == 0u)
+            memStore(word0 + i, m);
+        uint x = x0 + i;
+#ifdef TEX_OFFSET
+        if (p.texWrite != 0u && x + p.texX < p.texWidth && y + p.texY < p.texHeight)
+#else
+        if (p.texWrite != 0u && x < p.texWidth && y < p.texHeight)
+#endif
+        {
+            uint v = same ? w : swapWord(m, p.texEndian);
+            uint o = p.texConvert == 4u ? floatBitsToUint(float(v >> 8) / 16777215.0) : v;
+#ifdef TEX_OFFSET
+            imageStore(t_image, ivec2(int(x + p.texX), int(y + p.texY)), uvec4(o, 0u, 0u, 0u));
+#else
+            imageStore(t_image, ivec2(int(x), int(y)), uvec4(o, 0u, 0u, 0u));
+#endif
+        }
+    }
+}
+#endif
+
 void main()
 {
+#if !defined(COALESCED)
+    if ((p.flags & 8u) != 0u)
+    {
+        mainQuad();
+        return;
+    }
+#endif
     uint bl = bppLog2(p.format);
     uint perWord = bl >= 2u ? 1u : (4u >> bl);
 #ifdef COALESCED
@@ -7359,6 +7416,27 @@ void main()
             return s_envThrottle > 1 && pitch == kEnvPitch && (s_envFace % s_envThrottle) != (uint32_t(s_frame) % s_envThrottle);
         }
 
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+        // Android port, low-end mode, racing: the rear-view mirror (a 320x240 view drawn with MSAA into a 320-pitch
+        // surface, ~150 draws) drawn every s_mirrorThrottle-th frame; between, its draws are left out and its resolve
+        // only clears (the HUD shows last time's picture). Moto g06: ~2 ms of GPU and of the command processor a
+        // frame. NFSMW_MIRROR_THROTTLE=<1..4> (1: every frame).
+        uint32_t s_mirrorThrottle = 0;  // 0: not decided yet
+        bool MirrorSkipped(uint32_t pitch)
+        {
+            if (pitch != kMirrorPitch || Reg<reg::RB_SURFACE_INFO>().msaa_samples == xenos::MsaaSamples::k1X)
+                return false;
+            if (s_mirrorThrottle == 0)
+            {
+                const char* env = std::getenv("NFSMW_MIRROR_THROTTLE");
+                s_mirrorThrottle = env ? uint32_t(std::clamp(std::atoi(env), 1, 4)) : port::LowEndActive() ? 2u : 1u;
+            }
+            return s_mirrorThrottle > 1 && uint32_t(s_frame) % s_mirrorThrottle != 0 && port::touch::RacingUnpaused();
+        }
+#else
+        bool MirrorSkipped(uint32_t) { return false; }
+#endif
+
         void Resolve()
         {
             s_stats.resolves++;
@@ -7447,11 +7525,17 @@ void main()
                         fprintf(stderr, "[resolve]   v%d.%c = %.1f\n", i / 2, "xy"[i & 1], f);
                     }
             }
-            // A car-reflection face this frame leaves as it was (EnvFaceSkipped): no copy, only its clears.
-            if (!depthSource && pitch == kEnvPitch && r.x1 - r.x0 == 256 && r.y1 - r.y0 == 256 && s_envThrottle > 1)
+            // A car-reflection face this frame leaves as it was (EnvFaceSkipped), or the mirror (MirrorSkipped): no
+            // copy, only its clears.
+            const bool mirrorSkipped = MirrorSkipped(pitch);
+            if (mirrorSkipped || (!depthSource && pitch == kEnvPitch && r.x1 - r.x0 == 256 && r.y1 - r.y0 == 256 && s_envThrottle > 1))
             {
-                const bool skipped = EnvFaceSkipped(pitch);
-                s_envFace++;
+                bool skipped = mirrorSkipped;
+                if (!mirrorSkipped)
+                {
+                    skipped = EnvFaceSkipped(pitch);
+                    s_envFace++;
+                }
                 if (skipped)
                 {
                     auto [shiftX, shiftY] = TileShift();
@@ -7983,6 +8067,16 @@ void main()
                     s_stateEpoch++;
                     bool coalesced = scaledWrite && source->scale == s_scaled.scale && s_scaled.coalesce &&
                         CoalescedFits(source->scale);  // 32x2 pixels a group
+#ifdef __ANDROID__
+                    // Four pixels across a thread (the shader's mainQuad): 32-bit, not into the scaled memory.
+                    // NFSMW_RESOLVE_QUAD=0: one a thread, as before.
+                    static const bool resolveQuad = [] { const char* v = std::getenv("NFSMW_RESOLVE_QUAD"); return !(v && v[0] == '0'); }();
+                    const bool quad = resolveQuad && bl == 2 && !scaledWrite && !coalesced && (rc.originX & 3) == 0;
+                    if (quad)
+                        rc.flags |= 8u;
+#else
+                    const bool quad = false;
+#endif
                     vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ResolvePipeline(coalesced, source->scale));
                     s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_resolveLayout, 0, AddSharedParts(w, 6), w);
                     vkCmdPushConstants(s_cmd, s_resolveLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
@@ -7998,7 +8092,7 @@ void main()
                             rc.width, rc.height, source->format, depthSource ? " depth" : "", pitch, rc.destBase, format,
                             scaledWrite ? " scaled" : "", coalesced ? " coalesced" : "", fused ? " +texture" : ""));
                         if (!(s_exp & 2) && !(shadowExpMap && ShadowExpOn(2)))
-                            vkCmdDispatch(s_cmd, coalesced ? (rc.width + 31) / 32 : (rc.width / perWord + 7) / 8,
+                            vkCmdDispatch(s_cmd, coalesced ? (rc.width + 31) / 32 : quad ? (rc.width + 31) / 32 : (rc.width / perWord + 7) / 8,
                                 coalesced ? (rc.height + 1) / 2 : (rc.height + 7) / 8, 1);
                         if (scaledWrite)
                             FullBarrier();  // (above 1x: as before)
@@ -10406,8 +10500,8 @@ void main()
         uint32_t pitch = surface.surface_pitch;
         if (pitch == 0)
             return skip(4, "zero surface pitch");
-        if (EnvFaceSkipped(pitch))
-            return;  // (a car-reflection face this frame leaves as it was: EnvFaceSkipped)
+        if (EnvFaceSkipped(pitch) || MirrorSkipped(pitch))
+            return;  // (a car-reflection face or the mirror this frame leaves as it was: EnvFaceSkipped, MirrorSkipped)
         // NFSMW_SKIP_PITCH=<p>[,<p>...]: leave out draws into surfaces of those pitches (Android's diagnostics: 280,
         // the cars' reflection cube).
         static const std::vector<uint32_t> skipPitch = [] {
@@ -10432,11 +10526,24 @@ void main()
         const bool untiledPass = s_untiled && surface.msaa_samples != xenos::MsaaSamples::k1X &&
             Reg<reg::PA_SU_SC_MODE_CNTL>().vtx_window_offset_enable;
 #if defined(__ANDROID__) && defined(SB_GAME_CARBON)
-        // The 3D resolution: the colour grade and everything after it (the HUD) at 1x.
-        if (s_lowPhase && s_ps->hash == kHdrGradeShader)
+        // The 3D resolution: the colour grade and everything after it (the HUD) at 1x. The grade is the first
+        // full-screen quad (vs_6db0be7aa1ff6019, the post chain's) into the 1280-pitch 7e3 target: its shader
+        // varies (ps_e1db6ca59e1163be in the menus' scenes and Main Street at dusk, ps_f4b951dd20d78daf in a night
+        // race); the prologue's full-screen blurs before it go into an 8-bit target.
+        if (s_lowPhase && edramMode == xenos::EdramMode::kColorDepth)
         {
-            s_lowPhase = false;
-            s_lowGradeFrames++;
+            constexpr uint64_t kPostVs = 0x6db0be7aa1ff6019ull;
+            bool grade = s_ps->hash == kHdrGradeShader;
+            if (!grade && s_vs->hash == kPostVs && pitch == 1280)
+                grade = BaseColorFormat(uint32_t(RegAt<reg::RB_COLOR_INFO>(XE_GPU_REG_RB_COLOR_INFO).color_format)) ==
+                    uint32_t(xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT);
+            if (grade)
+            {
+                s_lowPhase = false;
+                s_lowGradeFrames++;
+                LogOnce((0x36ull << 56) ^ s_ps->hash, "3D resolution: back to 1x at vs_%016llx ps_%016llx (the colour grade)",
+                    (unsigned long long)s_vs->hash, (unsigned long long)s_ps->hash);
+            }
         }
 #endif
 

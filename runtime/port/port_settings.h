@@ -31,6 +31,7 @@ namespace port
         // Low-end mode: 0 Auto (on with a Mali GPU), 1 on, 2 off (LowEndActive). At the next start.
         int lowEnd = 0;
         bool lowEndApplied = false; // its one-time choices (the game's motion blur off) made
+        bool lowEndLinearApplied = false; // its later one-time choice (bilinear scaling to the screen) made
         bool compatRenderer = false; // the renderer's compatible path (NfscActivity sets its variables at the start)
         // The 3D resolution while racing: the scene up to the colour grade drawn at this % of the internal resolution
         // (the grade, the HUD and the menus stay at 100 %, sharp). 0: Auto (low-end mode: the GPU's, SceneScaleAuto).
