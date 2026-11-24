@@ -49,6 +49,10 @@
 #include <cpu/guest_time.h>
 #include <video/presenter.h>
 #include <video/vblank_lock.h>
+#ifdef __ANDROID__
+#include <kernel/heap.h>
+#include <port/port_touch.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -521,8 +525,70 @@ namespace
     // A camera's update (hc: CAMERA_UPDATE; f1 its dt): during an in-between
     // picture the camera is put back afterwards, and it is given t of the
     // dt, so its velocity (the motion blur's) stays the step's.
+#ifdef __ANDROID__
+    // nfsc-android: the touch camera (port_touch.h CameraYaw): the player's
+    // view turned round the point it looks at (the car), about the world's up
+    // (z). The matrix Camera::SetCameraMatrix takes (r4) is world to camera
+    // with row vectors (its position is -t R^-1, as the function derives it):
+    // V' = T(-c) Rz T(c) V, written to a matrix of our own so the caller's is
+    // left as it was (its mover keeps its own state). The pivot c is the
+    // camera's target as it stands (+96: the last frame's, the car).
+    void OrbitCamera(PPCContext& ctx, uint8_t* base)
+    {
+        const float yaw = port::touch::CameraYaw();
+        if (yaw == 0.0f || !ctx.r3.u32 || !ctx.r4.u32)
+            return;
+        constexpr uint32_t kViews = 0x82FD7090, kViewBytes = 112, kViewCamera = 64, kPlayerView = 1;
+        if (ctx.r3.u32 != PPC_LOAD_U32(kViews + kViewBytes * kPlayerView + kViewCamera))
+            return;
+        static uint32_t scratch = 0;
+        if (!scratch)
+            if (void* p = g_userHeap.Alloc(64))
+                scratch = g_memory.MapVirtual(p);
+        if (!scratch)
+            return;
+        auto load = [&](uint32_t a) { const uint32_t u = PPC_LOAD_U32(a); float f; memcpy(&f, &u, 4); return f; };
+        float v[16], c[3];
+        for (int i = 0; i < 16; i++)
+            v[i] = load(ctx.r4.u32 + i * 4);
+        // The pivot: the camera's position (-R t: R the 3x3, t row 3) plus its forward axis (R's column 2, the
+        // Direction the function derives) across the ground, a chase camera's distance on. (The camera's own
+        // target, +96, lies its target distance on, far past the car: turning round it threw the view across
+        // the map.)
+        const float px = -(v[0] * v[12] + v[1] * v[13] + v[2] * v[14]);
+        const float py = -(v[4] * v[12] + v[5] * v[13] + v[6] * v[14]);
+        const float fx = v[2], fy = v[6], fl = std::sqrt(fx * fx + fy * fy);
+        if (!(fl > 1e-3f) || !std::isfinite(px + py))
+            return;
+        constexpr float kChase = 5.0f;  // metres: Carbon's chase cameras sit some 4.5-7 m behind the car
+        c[0] = px + fx / fl * kChase;
+        c[1] = py + fy / fl * kChase;
+        c[2] = 0.0f;
+        const float cs = std::cos(yaw), sn = std::sin(yaw);
+        // M (row vectors): rows (cs, sn, 0, 0), (-sn, cs, 0, 0), (0, 0, 1, 0), (c - c Rz, 1).
+        float m[16] = { cs, sn, 0, 0, -sn, cs, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+        m[12] = c[0] - (c[0] * cs - c[1] * sn);
+        m[13] = c[1] - (c[0] * sn + c[1] * cs);
+        m[14] = 0.0f;
+        float out[16];
+        for (int r = 0; r < 4; r++)
+            for (int k = 0; k < 4; k++)
+                out[r * 4 + k] = m[r * 4] * v[k] + m[r * 4 + 1] * v[4 + k] + m[r * 4 + 2] * v[8 + k] + m[r * 4 + 3] * v[12 + k];
+        for (int i = 0; i < 16; i++)
+        {
+            uint32_t u;
+            memcpy(&u, &out[i], 4);
+            PPC_STORE_U32(scratch + i * 4, u);
+        }
+        ctx.r4.u64 = scratch;
+    }
+#endif
+
     [[maybe_unused]] void CameraUpdate(PPCContext& ctx, uint8_t* base, Original original)
     {
+#ifdef __ANDROID__
+        OrbitCamera(ctx, base);
+#endif
         if (s_enabled && s_inBetween.load(std::memory_order_acquire) && ctx.r3.u32)
         {
             if (s_savedCameras.insert(ctx.r3.u32).second)

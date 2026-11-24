@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <atomic>
 #include <mutex>
 #include <sstream>
 
@@ -40,6 +41,9 @@ namespace port::touch
         // Which screen a control belongs to: the race's, the menus' (the game's front end, or its pause menu
         // during a race), or both.
         enum Layer : uint8_t { kRace = 0, kMenu = 1, kBoth = 2 };
+        // Which set a control is in: the default racing-game controls (gestures in the menus), the controller-style
+        // ones (a D-pad and A/B/X/Y in the menus: Touch > Controller-style controls), or both.
+        enum Style : uint8_t { kAnyStyle = 0, kRacingStyle = 1, kPadStyle = 2 };
 
         struct Control
         {
@@ -53,11 +57,14 @@ namespace port::touch
             bool visible = true;
             float alpha = 1.0f;
             uint8_t layer = kRace;
+            uint8_t style = kAnyStyle;  // the racing-game set, the controller-style set (Touch > style), or both
+            bool extra = false;         // the menus' "more" buttons: shown while MORE is open
             // Live.
             SDL_FingerID finger = 0;
             bool held = false;
             float value = 0;     // pedals: depth; steer: -1..1
             float startX = 0;    // the wheel: where the thumb landed
+            uint64_t downAt = 0; // when the finger landed (a quick tap is held a moment: MinHold)
         };
 
         // Defaults. The game's own controls are to be checked with it (phase 2):
@@ -70,38 +77,54 @@ namespace port::touch
                 // stick steer, B nitrous, X speedbreaker, A handbrake, Y crew member, LB look back, RB change
                 // view, Back reset car, Start pause, right stick up/down shift, D-pad up engage event / shop,
                 // D-pad left world map.
-                { "steer", Kind::Steer, "VOLANTE", "STEER", 0.16f, 0.70f, 1.0f, 0 },
-                { "brake", Kind::Brake, "FRENO", "BRAKE", 0.745f, 0.74f, 1.0f, 0 },
-                { "gas", Kind::Gas, "ACELERADOR", "GAS", 0.885f, 0.70f, 1.0f, 0 },
-                { "nitro", Kind::Button, "NITRO", "NITRO", 0.885f, 0.33f, 1.0f, kB },
-                { "speedbreaker", Kind::Button, "SPEED", "SPEED", 0.745f, 0.40f, 0.9f, kX },
-                { "handbrake", Kind::Button, "F. MANO", "E-BRAKE", 0.615f, 0.80f, 0.9f, kA },
-                { "lookback", Kind::Button, "ATRÁS", "LOOK", 0.055f, 0.34f, 0.75f, kLB },
+                // Racing: as mobile racing games lay them out. Steering on the left (arrows; the wheel, a slider
+                // or tilting in Touch > Steering), the pedals on the right with nitro above the gas, the handbrake
+                // beside the brake, Speedbreaker above it; look back, the camera and pause small along the top
+                // edge, EVENT for the career's races. The rest is in the editor, hidden.
+                { "steer", Kind::Steer, "DIRECCIÓN", "STEER", 0.155f, 0.80f, 1.0f, 0 },
+                { "brake", Kind::Brake, "FRENO", "BRAKE", 0.715f, 0.78f, 1.0f, 0 },
+                { "gas", Kind::Gas, "ACELERADOR", "GAS", 0.885f, 0.74f, 1.0f, 0 },
+                { "nitro", Kind::Button, "NITRO", "NITRO", 0.885f, 0.38f, 1.0f, kB },
+                { "speedbreaker", Kind::Button, "SPEED", "SPEED", 0.715f, 0.46f, 0.9f, kX },
+                { "handbrake", Kind::Button, "F. MANO", "E-BRAKE", 0.565f, 0.84f, 0.85f, kA },
+                { "lookback", Kind::Button, "ATRÁS", "LOOK", 0.055f, 0.48f, 0.75f, kLB },
                 { "camera", Kind::Button, "CÁMARA", "CAMERA", 0.945f, 0.10f, 0.7f, kRB },
                 { "pause", Kind::Button, "PAUSA", "PAUSE", 0.50f, 0.08f, 0.7f, kStart, false, true, 1.0f, kBoth },
-                { "crew", Kind::Button, "EQUIPO", "CREW", 0.615f, 0.22f, 0.8f, kY },
                 { "engage", Kind::Button, "EVENTO", "EVENT", 0.385f, 0.08f, 0.7f, kUp },
-                { "map", Kind::Button, "MAPA", "MAP", 0.055f, 0.10f, 0.7f, kLeft },
+                { "crew", Kind::Button, "EQUIPO", "CREW", 0.565f, 0.24f, 0.8f, kY, false, false },
+                { "map", Kind::Button, "MAPA", "MAP", 0.055f, 0.10f, 0.7f, kLeft, false, false },
                 { "reset", Kind::Button, "REINICIAR", "RESET", 0.615f, 0.08f, 0.7f, kBack, false, false },
                 { "shiftup", Kind::Button, "CAMBIO +", "SHIFT +", 0.615f, 0.58f, 0.75f, kRsUp, false, false },
                 { "shiftdown", Kind::Button, "CAMBIO -", "SHIFT -", 0.505f, 0.66f, 0.75f, kRsDown, false, false },
                 { "combo", Kind::Button, "GAS+NITRO", "GAS+NITRO", 0.80f, 0.17f, 0.8f, kB, true, false },
-                // The menus (the game's own buttons there: the D-pad to move, A accept, B back, X / Y / LB / RB /
-                // LT / RT what each screen's legend says).
-                { "up", Kind::Button, "ARRIBA", "UP", 0.13f, 0.46f, 0.85f, kUp, false, true, 1.0f, kMenu },
-                { "down", Kind::Button, "ABAJO", "DOWN", 0.13f, 0.80f, 0.85f, kDown, false, true, 1.0f, kMenu },
-                { "left", Kind::Button, "IZQUIERDA", "LEFT", 0.055f, 0.63f, 0.85f, kLeft, false, true, 1.0f, kMenu },
-                { "right", Kind::Button, "DERECHA", "RIGHT", 0.205f, 0.63f, 0.85f, kRight, false, true, 1.0f, kMenu },
-                { "a", Kind::Button, "A", "A", 0.865f, 0.80f, 0.85f, kA, false, true, 1.0f, kMenu },
-                { "b", Kind::Button, "B", "B", 0.945f, 0.63f, 0.85f, kB, false, true, 1.0f, kMenu },
-                { "x", Kind::Button, "X", "X", 0.785f, 0.63f, 0.85f, kX, false, true, 1.0f, kMenu },
-                { "y", Kind::Button, "Y", "Y", 0.865f, 0.46f, 0.85f, kY, false, true, 1.0f, kMenu },
-                { "lt", Kind::Button, "LT", "LT", 0.055f, 0.10f, 0.7f, 0, false, true, 1.0f, kMenu },
-                { "lb", Kind::Button, "LB", "LB", 0.165f, 0.10f, 0.7f, kLB, false, true, 1.0f, kMenu },
-                { "rb", Kind::Button, "RB", "RB", 0.835f, 0.10f, 0.7f, kRB, false, true, 1.0f, kMenu },
-                { "rt", Kind::Button, "RT", "RT", 0.945f, 0.10f, 0.7f, 0, false, true, 1.0f, kMenu },
-                // Back to the race's controls (when the pause menu was closed with its own Resume).
-                { "torace", Kind::Button, "A LA CARRERA", "TO THE RACE", 0.62f, 0.08f, 0.7f, 0, false, true, 1.0f, kMenu },
+                // The menus, racing style: tap to choose, slide to move, two fingers sideways to change tabs
+                // (gestures, see Gesture*), BACK; MORE opens the few buttons some screens ask for.
+                { "back", Kind::Button, "VOLVER", "BACK", 0.06f, 0.30f, 0.8f, kB, false, true, 1.0f, kMenu, kRacingStyle },
+                { "more", Kind::Button, "MÁS", "MORE", 0.94f, 0.10f, 0.7f, 0, false, true, 1.0f, kMenu, kRacingStyle },
+                { "mx", Kind::Button, "X", "X", 0.835f, 0.25f, 0.62f, kX, false, true, 1.0f, kMenu, kRacingStyle, true },
+                { "my", Kind::Button, "Y", "Y", 0.94f, 0.25f, 0.62f, kY, false, true, 1.0f, kMenu, kRacingStyle, true },
+                { "mlb", Kind::Button, "LB", "LB", 0.835f, 0.39f, 0.62f, kLB, false, true, 1.0f, kMenu, kRacingStyle, true },
+                { "mrb", Kind::Button, "RB", "RB", 0.94f, 0.39f, 0.62f, kRB, false, true, 1.0f, kMenu, kRacingStyle, true },
+                { "mlt", Kind::Button, "LT", "LT", 0.835f, 0.53f, 0.62f, 0, false, true, 1.0f, kMenu, kRacingStyle, true },
+                { "mrt", Kind::Button, "RT", "RT", 0.94f, 0.53f, 0.62f, 0, false, true, 1.0f, kMenu, kRacingStyle, true },
+                { "mstart", Kind::Button, "START", "START", 0.8875f, 0.67f, 0.62f, kStart, false, true, 1.0f, kMenu, kRacingStyle, true },
+                // The menus, controller style (Touch > Controller-style controls): the D-pad, A accept, B back,
+                // X / Y / LB / RB / LT / RT what each screen's legend says.
+                { "up", Kind::Button, "ARRIBA", "UP", 0.13f, 0.46f, 0.85f, kUp, false, true, 1.0f, kMenu, kPadStyle },
+                { "down", Kind::Button, "ABAJO", "DOWN", 0.13f, 0.80f, 0.85f, kDown, false, true, 1.0f, kMenu, kPadStyle },
+                { "left", Kind::Button, "IZQUIERDA", "LEFT", 0.055f, 0.63f, 0.85f, kLeft, false, true, 1.0f, kMenu, kPadStyle },
+                { "right", Kind::Button, "DERECHA", "RIGHT", 0.205f, 0.63f, 0.85f, kRight, false, true, 1.0f, kMenu, kPadStyle },
+                { "a", Kind::Button, "A", "A", 0.865f, 0.80f, 0.85f, kA, false, true, 1.0f, kMenu, kPadStyle },
+                { "b", Kind::Button, "B", "B", 0.945f, 0.63f, 0.85f, kB, false, true, 1.0f, kMenu, kPadStyle },
+                { "x", Kind::Button, "X", "X", 0.785f, 0.63f, 0.85f, kX, false, true, 1.0f, kMenu, kPadStyle },
+                { "y", Kind::Button, "Y", "Y", 0.865f, 0.46f, 0.85f, kY, false, true, 1.0f, kMenu, kPadStyle },
+                { "lt", Kind::Button, "LT", "LT", 0.055f, 0.10f, 0.7f, 0, false, true, 1.0f, kMenu, kPadStyle },
+                { "lb", Kind::Button, "LB", "LB", 0.165f, 0.10f, 0.7f, kLB, false, true, 1.0f, kMenu, kPadStyle },
+                { "rb", Kind::Button, "RB", "RB", 0.835f, 0.10f, 0.7f, kRB, false, true, 1.0f, kMenu, kPadStyle },
+                { "rt", Kind::Button, "RT", "RT", 0.945f, 0.10f, 0.7f, 0, false, true, 1.0f, kMenu, kPadStyle },
+                // Back to the race's controls (when the pause menu was closed with its own Resume and the game
+                // didn't say so).
+                { "torace", Kind::Button, "A LA CARRERA", "TO THE RACE", 0.62f, 0.08f, 0.7f, 0, false, true, 1.0f, kMenu, kPadStyle },
             };
         }
 
@@ -137,6 +160,34 @@ namespace port::touch
         bool s_wasRacing = false;
         int s_editLayer = kRace;      // the layer the editor shows
         bool s_editing = false;
+        bool s_moreOpen = false;      // the menus' MORE buttons shown
+
+        // Gestures on the free part of the screen. Menus (racing style): a tap is A, a slide steps the D-pad
+        // (again every so far the finger goes on), two fingers sideways are LB / RB. Racing: a drag turns the
+        // camera (the right stick across), let go and it comes back.
+        struct Gesture
+        {
+            SDL_FingerID finger = 0, second = 0;
+            float x0 = 0, y0 = 0;     // where it landed
+            float ax = 0, ay = 0;     // the last step's anchor
+            float sx0 = 0;            // the second finger's start (x)
+            uint64_t t0 = 0, lastStep = 0;
+            bool moved = false, two = false, camera = false;
+            float camX = 0;           // the camera: -1..1
+        } s_g;
+        // Pulses: a button pressed for a moment (the game reads the pad once a frame: at 10 fps a press must last
+        // 100+ ms), queued so the same button twice is two presses.
+        struct Pulse { uint16_t bits; float gas, brake; uint64_t from, to; };
+        std::vector<Pulse> s_pulses;
+        uint16_t s_pulseBits = 0;
+        float s_pulseGas = 0, s_pulseBrake = 0;
+        // What a gesture did, for its trace on the screen.
+        struct Mark { float x, y; int dir; uint64_t at; };  // dir: -1 tap, 0..3 up/down/left/right, 4/5 LB/RB
+        std::vector<Mark> s_marks;
+        uint64_t s_layerSince = 0;    // the menus' hint shows for a while after they come up
+        int s_lastLayer = -1;
+        float s_camOut = 0;           // the camera's turn, -1..1, eased
+        std::atomic<float> s_camYaw{ 0.0f };  // radians, for the game's camera hook (CameraYaw)
 
         bool Racing()
         {
@@ -146,14 +197,38 @@ namespace port::touch
             memcpy(&v, g_memory.base + kGameFlowState, 4);
             return __builtin_bswap32(v) == 6;
         }
-        int ActiveLayer() { return s_editing ? s_editLayer : (Racing() && !s_pauseMenu) ? kRace : kMenu; }
+        // The game paused (its pause menu, the world map, anything that stops the race): the game's pause count,
+        // 0x82C6432C (raised by 0x821FCED0, lowered by 0x821FCF28, read as "paused" by 0x821FCEB0: > 0). Found
+        // by dumping the game's data racing and paused (memdump_now): 0 in every race dump and 1 in every paused
+        // one, in two sessions. 0 here would fall back to the PAUSA button's own toggle (s_pauseMenu).
+        constexpr uint32_t kPausedFlag = 0x82C6432C;
+        bool GameKnowsPause() { return kPausedFlag != 0; }
+        bool GamePaused()
+        {
+            if (!kPausedFlag || !g_memory.base)
+                return false;
+            uint32_t v;
+            memcpy(&v, g_memory.base + kPausedFlag, 4);
+            return int32_t(__builtin_bswap32(v)) > 0;
+        }
+        int ActiveLayer() { return s_editing ? s_editLayer : (Racing() && !s_pauseMenu && !GamePaused()) ? kRace : kMenu; }
+        bool PadStyle() { return P().padStyle; }
         bool OnLayer(const Control& c)
         {
             const int l = ActiveLayer();
             if (c.layer != kBoth && c.layer != l)
                 return false;
+            if (c.style == kRacingStyle && PadStyle())
+                return false;
+            if (c.style == kPadStyle && !PadStyle())
+                return false;
+            if (c.extra && !s_moreOpen && !s_editing)
+                return false;
             if (!std::strcmp(c.id, "torace"))
                 return s_editing || Racing();
+            // Pause in the front end: only controller style (racing style has START under MORE).
+            if (!std::strcmp(c.id, "pause") && l == kMenu && !PadStyle() && !s_editing)
+                return Racing();
             return true;
         }
 
@@ -241,22 +316,150 @@ namespace port::touch
                 else if (c.kind == Kind::Button)
                 {
                     buttons |= c.bits;
-                    if (c.gasToo || !std::strcmp(c.id, "rt"))
+                    if (c.gasToo || !std::strcmp(c.id, "rt") || !std::strcmp(c.id, "mrt"))
                         gas = 1.0f;
-                    if (!std::strcmp(c.id, "lt"))
+                    if (!std::strcmp(c.id, "lt") || !std::strcmp(c.id, "mlt"))
                         brake = 1.0f;
                 }
             }
-            s_buttons = buttons;
-            s_gas = gas;
-            s_brake = brake;
-            s_any = any || s_steerHeld || P().steer == Steer::Tilt;
+            s_buttons = buttons | s_pulseBits;
+            s_gas = std::max(gas, s_pulseGas);
+            s_brake = std::max(brake, s_pulseBrake);
+            s_any = any || s_steerHeld || P().steer == Steer::Tilt || s_pulseBits || s_g.camera;
+        }
+
+        uint64_t NowMs() { return SDL_GetTicks(); }
+
+        // A press for a moment, after the same button's last one and a gap (two presses, not one long one).
+        void QueuePulse(uint16_t bits, float gas = 0, float brake = 0)  // s_mutex held
+        {
+            uint64_t from = NowMs();
+            for (const Pulse& p : s_pulses)
+                if ((p.bits & bits) || (gas > 0 && p.gas > 0) || (brake > 0 && p.brake > 0))
+                    from = std::max(from, p.to + 90);
+            if (s_pulses.size() < 16)
+                s_pulses.push_back({ bits, gas, brake, from, from + 130 });
+            if (P().haptics)
+                jni::Vibrate(8);
+        }
+
+        void StepPulses()  // s_mutex held
+        {
+            const uint64_t now = NowMs();
+            uint16_t bits = 0;
+            float gas = 0, brake = 0;
+            std::erase_if(s_pulses, [&](const Pulse& p) { return p.to <= now; });
+            for (const Pulse& p : s_pulses)
+                if (p.from <= now)
+                {
+                    bits |= p.bits;
+                    gas = std::max(gas, p.gas);
+                    brake = std::max(brake, p.brake);
+                }
+            s_pulseBits = bits;
+            s_pulseGas = gas;
+            s_pulseBrake = brake;
+        }
+
+        void AddMark(float x, float y, int dir)
+        {
+            if (s_marks.size() > 24)
+                s_marks.erase(s_marks.begin());
+            s_marks.push_back({ x, y, dir, NowMs() });
+        }
+
+        // --- Gestures on the free part of the screen ------------------------
+        float StepDistance() { return 0.07f * std::min(W(), H()); }  // a slide this long is one step
+
+        void GestureDown(SDL_FingerID f, float px, float py)  // s_mutex held
+        {
+            if (s_g.finger && !s_g.second && ActiveLayer() == kMenu)
+            {
+                s_g.second = f;  // two fingers: tabs
+                s_g.two = true;
+                s_g.sx0 = px;
+                return;
+            }
+            if (s_g.finger)
+                return;
+            s_g = {};
+            s_g.finger = f;
+            s_g.x0 = s_g.ax = px;
+            s_g.y0 = s_g.ay = py;
+            s_g.t0 = NowMs();
+            s_g.camera = ActiveLayer() == kRace && P().dragCamera;
+        }
+
+        void GestureMove(SDL_FingerID f, float px, float py)  // s_mutex held
+        {
+            if (f == s_g.second && s_g.two)
+            {
+                const float dx = px - s_g.sx0;
+                if (std::fabs(dx) >= StepDistance() * 1.2f)
+                {
+                    QueuePulse(dx > 0 ? kRB : kLB);  // the fingers go right: the next tab
+                    AddMark(px, py, dx > 0 ? 5 : 4);
+                    s_g.sx0 = px;
+                    s_g.moved = true;
+                }
+                return;
+            }
+            if (f != s_g.finger)
+                return;
+            if (s_g.camera)
+            {
+                // Across: the camera turns with the finger (a quarter of the screen: all the way).
+                s_g.camX = std::clamp((px - s_g.x0) / (0.25f * W()) * P().cameraSpeed, -1.0f, 1.0f);
+                s_g.moved = s_g.moved || std::fabs(px - s_g.x0) > 0.02f * W();
+                return;
+            }
+            if (s_g.two)
+                return;
+            const float dx = px - s_g.ax, dy = py - s_g.ay;
+            // The first step at a short slide; another only after twice that much more and 300 ms (a flick is
+            // one step, a finger kept moving steps on).
+            const bool first = !s_g.moved;
+            const float step = first ? StepDistance() : StepDistance() * 2.0f;
+            if (std::max(std::fabs(dx), std::fabs(dy)) < step || (!first && NowMs() - s_g.lastStep < 300))
+                return;
+            s_g.lastStep = NowMs();
+            int dir;
+            if (std::fabs(dx) > std::fabs(dy))
+                dir = dx > 0 ? 3 : 2;
+            else
+                dir = dy > 0 ? 1 : 0;
+            static const uint16_t kDirBits[4] = { kUp, kDown, kLeft, kRight };
+            QueuePulse(kDirBits[dir]);
+            AddMark(px, py, dir);
+            s_g.ax = px;
+            s_g.ay = py;
+            s_g.moved = true;
+        }
+
+        void GestureUp(SDL_FingerID f, float px, float py)  // s_mutex held
+        {
+            if (f == s_g.second)
+            {
+                s_g.second = 0;
+                return;
+            }
+            if (f != s_g.finger)
+                return;
+            const bool tap = !s_g.moved && !s_g.two && NowMs() - s_g.t0 < 450 &&
+                std::hypot(px - s_g.x0, py - s_g.y0) < StepDistance() * 0.6f;
+            if (tap && ActiveLayer() == kMenu && !PadStyle())
+            {
+                QueuePulse(kA);
+                AddMark(px, py, -1);
+            }
+            s_g = {};
         }
 
         void Press(Control& c, SDL_FingerID f, float px, float py)
         {
             c.finger = f;
             c.held = true;
+            c.downAt = SDL_GetTicks();
             if (c.kind == Kind::Gas || c.kind == Kind::Brake)
                 c.value = PedalDepth(c, py);
             else if (c.kind == Kind::Steer)
@@ -268,8 +471,10 @@ namespace port::touch
                 jni::Vibrate(12);
             if (!std::strcmp(c.id, "torace"))
                 s_pauseMenu = false;
-            else if (!std::strcmp(c.id, "pause") && Racing())
+            else if (!std::strcmp(c.id, "pause") && Racing() && !GameKnowsPause())
                 s_pauseMenu = !s_pauseMenu;  // Start pauses; again (the pause menu's own resume) gives the race back
+            else if (!std::strcmp(c.id, "more"))
+                s_moreOpen = !s_moreOpen;
         }
 
         void SteerFrom(Control& c, float px, SDL_FingerID f)  // s_mutex held
@@ -299,7 +504,7 @@ namespace port::touch
                 if (inBar)
                     return false;  // the toolbar is ImGui's
                 for (int i = int(s_controls.size()) - 1; i >= 0; i--)
-                    if (Hit(s_controls[i], px, py, 0.1f))
+                    if (OnLayer(s_controls[i]) && Hit(s_controls[i], px, py, 0.1f))
                     {
                         s_selected = i;
                         s_dragFinger = e.tfinger.fingerID;
@@ -529,6 +734,24 @@ namespace port::touch
                 pen.Line({ ImVec2(-0.80f, -0.05f), ImVec2(-0.45f, -0.40f), ImVec2(-0.10f, -0.05f) });
                 pen.Line({ ImVec2(-0.80f, 0.35f), ImVec2(-0.45f, 0.00f), ImVec2(-0.10f, 0.35f) });
                 pen.Line({ ImVec2(0.50f, -0.70f), ImVec2(0.18f, 0.06f), ImVec2(0.52f, 0.06f), ImVec2(0.22f, 0.74f) });
+            }
+            else if (id == "back")
+            {
+                // An arrow back: a chevron and its tail bent down, as a return key.
+                pen.Line({ ImVec2(-0.28f, -0.62f), ImVec2(-0.70f, -0.22f), ImVec2(-0.28f, 0.18f) });
+                pen.Line({ ImVec2(-0.68f, -0.22f), ImVec2(0.30f, -0.22f), ImVec2(0.62f, 0.06f), ImVec2(0.62f, 0.40f), ImVec2(0.34f, 0.66f), ImVec2(-0.10f, 0.66f) });
+            }
+            else if (id == "more")
+            {
+                // Three dots in a row; open: a cross.
+                if (s_moreOpen)
+                {
+                    pen.Line({ ImVec2(-0.42f, -0.42f), ImVec2(0.42f, 0.42f) });
+                    pen.Line({ ImVec2(-0.42f, 0.42f), ImVec2(0.42f, -0.42f) });
+                }
+                else
+                    for (int k = -1; k <= 1; k++)
+                        pen.Circle(float(k) * 0.52f, 0.0f, 0.13f);
             }
             else
             {
@@ -776,6 +999,66 @@ namespace port::touch
             }
         }
 
+        // What the gestures did (a ring for a tap, chevrons for a step, a double chevron for a tab), the camera's
+        // drag, and in the menus a hint along the bottom for a few seconds after they come up.
+        void DrawGestures(ImDrawList* d)  // s_mutex held
+        {
+            const float s = S();
+            const uint64_t now = NowMs();
+            std::erase_if(s_marks, [&](const Mark& m) { return now - m.at > 420; });
+            for (const Mark& m : s_marks)
+            {
+                const float t = float(now - m.at) / 420.0f, a = (1.0f - t) * P().opacity;
+                const ImVec2 o(m.x, m.y);
+                if (m.dir < 0)
+                {
+                    NeonCircle(d, o, (14.0f + 34.0f * t) * s, pal::NEON, 2.4f * s, a, true);
+                    d->AddCircleFilled(o, 9.0f * s * (1.0f - t), pal::Alpha(pal::NEON_CORE, 0.6f * a), 24);
+                    continue;
+                }
+                // Chevrons pointing the step's way (two for a tab).
+                static const float kDx[6] = { 0, 0, -1, 1, -1, 1 }, kDy[6] = { -1, 1, 0, 0, 0, 0 };
+                const float dx = kDx[m.dir], dy = kDy[m.dir], h = 16.0f * s, push = 26.0f * s * t;
+                const int n = m.dir >= 4 ? 2 : 1;
+                for (int k = 0; k < n; k++)
+                {
+                    const ImVec2 c(o.x + dx * (push + float(k) * 14.0f * s), o.y + dy * (push + float(k) * 14.0f * s));
+                    const ImVec2 p[3] = { ImVec2(c.x - dx * h * 0.6f - dy * h, c.y - dy * h * 0.6f - dx * h), ImVec2(c.x, c.y),
+                        ImVec2(c.x - dx * h * 0.6f + dy * h, c.y - dy * h * 0.6f + dx * h) };
+                    NeonPolyline(d, p, 3, false, pal::NEON, 3.0f * s, a, true);
+                }
+            }
+            if (s_g.camera && s_g.moved)
+            {
+                // The camera's drag: a short bar from where it landed, its amount lit.
+                const ImVec2 o(s_g.x0, s_g.y0);
+                const float len = 0.12f * W();
+                d->AddLine(ImVec2(o.x - len, o.y), ImVec2(o.x + len, o.y), pal::Alpha(pal::HALO, 0.5f * P().opacity), 5.0f * s);
+                NeonLine(d, o, ImVec2(o.x + s_camOut * len, o.y), pal::NEON, 3.0f * s, P().opacity, true);
+                NeonCircle(d, ImVec2(o.x + s_camOut * len, o.y), 7.0f * s, pal::NEON, 2.0f * s, P().opacity, true);
+                Icon(d, Control{ "camera", Kind::Button, "", "", 0, 0, 1, 0 }, ImVec2(o.x, o.y - 34.0f * s), 22.0f * s, pal::NEON, 0.8f * P().opacity);
+            }
+            const int layer = ActiveLayer();
+            if (layer != s_lastLayer)
+            {
+                s_lastLayer = layer;
+                s_layerSince = now;
+                s_moreOpen = false;
+            }
+            if (layer == kMenu && !PadStyle() && now - s_layerSince < 6000)
+            {
+                const float age = float(now - s_layerSince) / 1000.0f;
+                const float a = std::clamp(std::min(age * 3.0f, (6.0f - age) * 1.5f), 0.0f, 1.0f);
+                const char* t = L("TOCÁ: ELEGIR   ·   DESLIZÁ: MOVER   ·   DOS DEDOS: PESTAÑA", "TAP: CHOOSE   ·   SLIDE: MOVE   ·   TWO FINGERS: TAB");
+                const ImVec2 te = HudExtent(15, t, 0.14f);
+                const ImVec2 p(std::round((W() - te.x) * 0.5f), std::round(H() - te.y - 16.0f * s));
+                const ImVec2 a0(p.x - 18.0f * s, p.y - 8.0f * s), a1(p.x + te.x + 18.0f * s, p.y + te.y + 8.0f * s);
+                d->AddRectFilled(a0, a1, pal::Alpha(pal::VOID_, 0.72f * a));
+                NeonLine(d, ImVec2(a0.x, a0.y), ImVec2(a1.x, a0.y), pal::NEON, 1.6f * s, a, true);
+                Hud(d, p, 15, pal::Alpha(pal::TEXT, a), t, 0.0f, 0.14f);
+            }
+        }
+
         void DrawEditor()
         {
             ImDrawList* d = ImGui::GetBackgroundDrawList();
@@ -1011,6 +1294,11 @@ namespace port::touch
         s_leftFinger = s_rightFinger = 0;
         s_steerHeld = false;
         s_steerTarget = 0;
+        s_g = {};
+        s_pulses.clear();
+        s_pulseBits = 0;
+        s_pulseGas = s_pulseBrake = 0;
+        s_camOut = 0;
         Recompute();
     }
 
@@ -1058,7 +1346,24 @@ namespace port::touch
                     Recompute();
                     return true;
                 }
+            // The free part of the screen: gestures (menus in racing style: tap, slide, two fingers; racing:
+            // the camera).
+            if ((ActiveLayer() == kMenu && !PadStyle()) || (ActiveLayer() == kRace && P().dragCamera))
+            {
+                GestureDown(f, px, py);
+                Recompute();
+                return true;
+            }
             return false;
+        }
+        if (f == s_g.finger || f == s_g.second)
+        {
+            if (e.type == SDL_EVENT_FINGER_MOTION)
+                GestureMove(f, px, py);
+            else
+                GestureUp(f, px, py);
+            Recompute();
+            return true;
         }
         for (Control& c : s_controls)
         {
@@ -1083,6 +1388,12 @@ namespace port::touch
             }
             else
             {
+                // A tap shorter than a game frame or two (10-20 fps on a Mali) would be missed: a button let go
+                // sooner than kMinHoldMs stays pressed until then.
+                constexpr uint64_t kMinHoldMs = 160;
+                const uint64_t now = SDL_GetTicks();
+                if (c.kind == Kind::Button && (c.bits || c.gasToo) && now - c.downAt < kMinHoldMs && s_pulses.size() < 16)
+                    s_pulses.push_back({ c.bits, c.gasToo ? 1.0f : 0.0f, 0.0f, now, c.downAt + kMinHoldMs });
                 c.held = false;
                 c.finger = 0;
                 c.value = 0;
@@ -1102,6 +1413,29 @@ namespace port::touch
 
     void Update(double dt)
     {
+        // Development: <data>/memdump_now holding a tag saves the game's data
+        // (0x82A00000-0x830D0000) as memdump_<tag>.bin (finding its flags).
+        static double sinceCheck = 0;
+        if ((sinceCheck += dt) > 1.0)
+        {
+            sinceCheck = 0;
+            const std::string trigger = (DataDir() / "memdump_now").string();
+            if (FILE* t = fopen(trigger.c_str(), "r"))
+            {
+                char tag[32] = {};
+                if (fscanf(t, "%31s", tag) != 1)
+                    strcpy(tag, "x");
+                fclose(t);
+                std::remove(trigger.c_str());
+                if (g_memory.base)
+                    if (FILE* o = fopen((DataDir() / (std::string("memdump_") + tag + ".bin")).string().c_str(), "wb"))
+                    {
+                        fwrite(g_memory.base + 0x82A00000u, 1, 0x830D0000u - 0x82A00000u, o);
+                        fclose(o);
+                        fprintf(stderr, "[port] memdump %s (racing %d)\n", tag, int(Racing()));
+                    }
+            }
+        }
         // Tilt from the accelerometer: gravity's angle in the screen's plane.
         if (P().touch && P().steer == Steer::Tilt && TiltAvailable())
         {
@@ -1141,6 +1475,14 @@ namespace port::touch
         s_steerOut += (s_steerTarget - s_steerOut) * (1.0f - std::exp(-float(dt) * k));
         if (std::fabs(s_steerOut) < 0.002f && s_steerTarget == 0.0f)
             s_steerOut = 0.0f;
+        // The camera follows the finger quickly and comes back when it lets go.
+        const float camGoal = s_g.camera ? s_g.camX : 0.0f;
+        s_camOut += (camGoal - s_camOut) * (1.0f - std::exp(-float(dt) * (s_g.camera ? 25.0f : 10.0f)));
+        if (std::fabs(s_camOut) < 0.002f && camGoal == 0.0f)
+            s_camOut = 0.0f;
+        // Full drag: nearly round to the car's front.
+        s_camYaw.store(ActiveLayer() == kRace ? -s_camOut * 2.8f : 0.0f, std::memory_order_relaxed);
+        StepPulses();
         Recompute();
     }
 
@@ -1165,7 +1507,10 @@ namespace port::touch
         for (const Control& c : s_controls)
             if (c.visible && OnLayer(c))
                 DrawControl(d, c, P().opacity * c.alpha);
+        DrawGestures(d);
     }
+
+    float CameraYaw() { return s_camYaw.load(std::memory_order_relaxed); }
 
     void Merge(uint16_t& buttons, float& lx, float&, float&, float& ry, float& lt, float& rt)
     {

@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // nfsc-android: the touch controls for racing and their editor.
 //
-// Controls (each can be moved, scaled, faded, hidden and saved in profiles):
-//   steering: a wheel to turn with a thumb, two arrows, a slider, or tilting
-//     the phone (the accelerometer; calibrated rest angle, range, deadzone);
-//   gas and brake: analog pedals (how far up the pedal the finger is), or
-//     digital; nitro, Speedbreaker, handbrake, camera, look back, pause (Start)
-//     and the shift paddles, plus a combo button (gas + nitro);
-// What each one presses is a pad button or trigger (the game's own controls:
-// verify the defaults with the game, phase 2). The touch state is merged into
-// player 1's pad by hid/input.cpp (MergeTouch), as the keyboard's is.
+// Racing (as mobile racing games): steering on the left (arrows by default; a
+// wheel, a slider or tilting the phone), gas and brake pedals on the right
+// (analog: how far up the pedal the finger is), nitro, handbrake,
+// Speedbreaker, look back, change view, pause and EVENT; crew, map, reset,
+// the shift paddles and a gas + nitro combo are in the editor, hidden. A drag
+// on the free part of the screen turns the camera round the car.
+// Menus (the game's front end and its pause menu, found from the game's state
+// on its own): tap to choose (A), slide to move (the D-pad), two fingers
+// sideways for tabs (LB / RB), BACK, and MORE for X / Y / LB / RB / LT / RT /
+// START; or, with Touch > Controller-style controls, a D-pad and A/B/X/Y.
+// Each control can be moved, scaled, faded, hidden and saved in profiles. The
+// touch state is merged into player 1's pad by hid/input.cpp (MergeTouch), as
+// the keyboard's is.
 #pragma once
 #include <SDL3/SDL_events.h>
 #include <cstdint>
@@ -46,4 +50,8 @@ namespace port::touch
     // hid/input.cpp, player 1: OR the touch buttons in (XInput bits) and take
     // the touch axes where a control is held.
     void Merge(uint16_t& buttons, float& lx, float& ly, float& rx, float& ry, float& lt, float& rt);
+    // The touch camera (a drag on the free part of the screen while racing): radians to turn the player's view
+    // round the car (game/carbon/hfr.cpp, the camera hook), 0 when none. The game has no free look of its own
+    // (its camera actions are look back, pull back and change view).
+    float CameraYaw();
 }
