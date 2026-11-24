@@ -442,9 +442,11 @@ namespace port
                 static const char* noYes[] = { "No", "Sí" };
                 static const char* noYesEn[] = { "No", "Yes" };
                 int wob = P().ps1Wobble ? 1 : 0, aff = P().ps1Affine ? 1 : 0;
-                if (PendingChoice(L("Temblor de vértices", "Vertex wobble"), &wob, P().lang == Lang::Es ? noYes : noYesEn, 2,
-                        L("Los vértices pegados a la grilla de la PS1 (los polígonos tiemblan). Va en los shaders del juego: se conecta con el disco.",
-                          "Vertices snapped to the PS1's grid (polygons wobble). It goes in the game's shaders: connected with the disc.")))
+                if (Choice(L("Temblor de vértices", "Vertex wobble"), &wob, P().lang == Lang::Es ? noYes : noYesEn, 2,
+                        L("Los vértices del mundo y los autos pegados a una grilla de 320x240, como en la PS1: los polígonos tiemblan al moverse. "
+                          "El HUD y los menús no.",
+                          "The world's and the cars' vertices snapped to a 320x240 grid, as on the PS1: polygons wobble as they move. Not the HUD "
+                          "or the menus.")))
                     P().ps1Wobble = wob != 0;
                 if (PendingChoice(L("Texturas sin perspectiva", "Affine textures"), &aff, P().lang == Lang::Es ? noYes : noYesEn, 2,
                         L("Texturas sin corrección de perspectiva (se deforman de cerca). Va en los shaders del juego: se conecta con el disco.",
@@ -474,7 +476,9 @@ namespace port
                 P().gameParticles = std::clamp(P().gameParticles, 0, 2);
                 PendingChoice(L("Sombras", "Shadows"), &P().gameShadows, es ? shadows : shadowsEn, 4, help);
                 PendingChoice(L("Reflejos", "Reflections"), &P().gameReflections, es ? quality : qualityEn, 4, help);
-                PendingChoice(L("Desenfoque de movimiento", "Motion blur"), &P().gameMotionBlur, es ? onOff : onOffEn, 2, help);
+                Choice(L("Desenfoque de movimiento", "Motion blur"), &P().gameMotionBlur, es ? onOff : onOffEn, 2,
+                    L("El desenfoque del propio juego a alta velocidad. Se aplica al instante.",
+                      "The game's own blur at speed. Applies at once."));
                 PendingChoice(L("Resplandor (bloom)", "Bloom"), &P().gameBloom, es ? onOff : onOffEn, 2, help);
                 PendingChoice(L("Partículas", "Particles"), &P().gameParticles, es ? amount : amountEn, 3, help);
             }

@@ -36,6 +36,9 @@
 #include <game/cover_callers.h>
 #include <game/split_screen.h>
 #include <game/ultrawide.h>
+#ifdef __ANDROID__
+#include <port/port_settings.h>  // the PS1 look's wobble
+#endif
 
 #include <glslang/Include/glslang_c_interface.h>
 #include <glslang/Public/resource_limits_c.h>
@@ -10783,6 +10786,10 @@ void main()
 #ifdef SB_GAME_CARBON
         if (hdrGrade)
             pc.flags |= kHdrGradeFlag;
+#endif
+#ifdef __ANDROID__
+        if (port::P().ps1 && port::P().ps1Wobble)
+            pc.flags |= 0x40000000u;  // the shader translator's PS1 wobble
 #endif
         // Ultrawide (game/ultrawide): the 16:9 guest frame is stretched to the
         // screen and the front-end (HUD and menu) matrix is narrowed by s to

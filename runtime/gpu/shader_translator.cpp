@@ -1336,6 +1336,15 @@ void main()
         // -> render target pixels -> host NDC over the whole target.
         pos.xy = pos.xy * pc.posScale.xy + pc.posScale.zw * pos.w;
     }
+    // The PS1 look's wobble (Android, port/port_settings.h ps1Wobble): the
+    // perspective draws' vertices snapped to a 320x240 grid on the screen, as
+    // the PlayStation's integer rasteriser did. Flat ones (w = 1: the HUD,
+    // the menus, full-screen passes) are left alone.
+    if ((pc.flags & 0x40000000u) != 0u && pos.w > 0.0 && abs(pos.w - 1.0) > 1e-4)
+    {
+        const vec2 grid = vec2(160.0, 120.0);
+        pos.xy = floor(pos.xy / pos.w * grid + 0.5) / grid * pos.w;
+    }
     gl_Position = pos;
     gl_PointSize = 1.0;
 }
