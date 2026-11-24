@@ -201,8 +201,18 @@ namespace
             PPC_STORE_U8(a, 0);
             mask |= 1u << v;
         };
+        // The cube's first frames whole (a race or the garage that has just turned it on): no face shows what it
+        // held before.
+        static bool envWas = false;
+        static int envWhole = 0;
+        const bool envOn = PPC_LOAD_U8(View(kEnvFirst) + 0x0C) != 0;
+        if (envOn && !envWas)
+            envWhole = 3;
+        envWas = envOn;
         const int env = std::clamp(p.gameCarReflections, 0, 3);
-        if (env < 3)
+        if (envWhole > 0)
+            envWhole--;
+        else if (env < 3)
             for (uint32_t f = 0; f < 6; f++)
                 if (!EnvFaceThisFrame(f, env))
                     leaveOut(kEnvFirst + f);
