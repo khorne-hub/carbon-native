@@ -65,6 +65,7 @@ namespace port::touch
             float value = 0;     // pedals: depth; steer: -1..1
             float startX = 0;    // the wheel: where the thumb landed
             uint64_t downAt = 0; // when the finger landed (a quick tap is held a moment: MinHold)
+            uint16_t pressBits = 0;  // what it presses, decided as the finger lands (Bits)
         };
 
         // Defaults. The game's own controls are to be checked with it (phase 2):
@@ -185,6 +186,7 @@ namespace port::touch
         struct Mark { float x, y; int dir; uint64_t at; };  // dir: -1 tap, 0..3 up/down/left/right, 4/5 LB/RB
         std::vector<Mark> s_marks;
         uint64_t s_layerSince = 0;    // the menus' hint shows for a while after they come up
+        bool s_hintAgain = false;     // show it again from now (the session's first tap in the menus)
         int s_lastLayer = -1;
         float s_camOut = 0;           // the camera's turn, -1..1, eased
         std::atomic<float> s_camYaw{ 0.0f };  // radians, for the game's camera hook (CameraYaw)
@@ -299,6 +301,15 @@ namespace port::touch
             return std::clamp(0.2f + t * 0.95f, 0.0f, 1.0f);
         }
 
+        // What a button presses now: PAUSA in the game's pause menu is its Back (the menu takes B to resume, not
+        // START), so the same button pauses and resumes.
+        uint16_t Bits(const Control& c)
+        {
+            if (c.bits == kStart && !std::strcmp(c.id, "pause") && Racing() && GamePaused())
+                return kB;
+            return c.bits;
+        }
+
         void Recompute()  // s_mutex held
         {
             uint16_t buttons = 0;
@@ -315,7 +326,7 @@ namespace port::touch
                     brake = std::max(brake, c.value);
                 else if (c.kind == Kind::Button)
                 {
-                    buttons |= c.bits;
+                    buttons |= c.pressBits;
                     if (c.gasToo || !std::strcmp(c.id, "rt") || !std::strcmp(c.id, "mrt"))
                         gas = 1.0f;
                     if (!std::strcmp(c.id, "lt") || !std::strcmp(c.id, "mlt"))
@@ -459,6 +470,14 @@ namespace port::touch
             {
                 QueuePulse(kA);
                 AddMark(px, py, -1);
+                // The first tap of the session (it skips the movies or takes PRESS START): the gestures' hint
+                // again, for the screens that come next (the alias, the first menus).
+                static bool firstTap = true;
+                if (firstTap)
+                {
+                    firstTap = false;
+                    s_hintAgain = true;
+                }
             }
             s_g = {};
         }
@@ -468,6 +487,7 @@ namespace port::touch
             c.finger = f;
             c.held = true;
             c.downAt = SDL_GetTicks();
+            c.pressBits = Bits(c);
             if (c.kind == Kind::Gas || c.kind == Kind::Brake)
                 c.value = PedalDepth(c, py);
             else if (c.kind == Kind::Steer)
@@ -1053,7 +1073,12 @@ namespace port::touch
                 s_layerSince = now;
                 s_moreOpen = false;
             }
-            if (layer == kMenu && !PadStyle() && now - s_layerSince < 6000)
+            if (s_hintAgain)
+            {
+                s_hintAgain = false;
+                s_layerSince = now + 1500;  // after the screen the tap leads to has come up
+            }
+            if (layer == kMenu && !PadStyle() && now >= s_layerSince && now - s_layerSince < 6000)
             {
                 const float age = float(now - s_layerSince) / 1000.0f;
                 const float a = std::clamp(std::min(age * 3.0f, (6.0f - age) * 1.5f), 0.0f, 1.0f);
@@ -1315,11 +1340,17 @@ namespace port::touch
         switch (e.type)
         {
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+            if (s_lastPad <= s_lastTouch && P().hideWithPad)
+                fprintf(stderr, "[touch] hidden: a controller's button %d\n", int(e.gbutton.button));
             s_lastPad = SDL_GetTicks() + 1;
             return false;
         case SDL_EVENT_GAMEPAD_AXIS_MOTION:
             if (std::abs(int(e.gaxis.value)) > 16000)
+            {
+                if (s_lastPad <= s_lastTouch && P().hideWithPad)
+                    fprintf(stderr, "[touch] hidden: a controller's axis %d at %d\n", int(e.gaxis.axis), int(e.gaxis.value));
                 s_lastPad = SDL_GetTicks() + 1;
+            }
             return false;
         case SDL_EVENT_FINGER_DOWN:
         case SDL_EVENT_FINGER_MOTION:
@@ -1401,10 +1432,12 @@ namespace port::touch
                 const uint64_t kMinHoldMs = PressMs(160);
                 const uint64_t now = SDL_GetTicks();
                 if (c.kind == Kind::Button && (c.bits || c.gasToo) && now - c.downAt < kMinHoldMs && s_pulses.size() < 16)
-                    s_pulses.push_back({ c.bits, c.gasToo ? 1.0f : 0.0f, 0.0f, now, c.downAt + kMinHoldMs });
+                    s_pulses.push_back({ c.pressBits, c.gasToo ? 1.0f : 0.0f, 0.0f, now, c.downAt + kMinHoldMs });
                 c.held = false;
                 c.finger = 0;
                 c.value = 0;
+                if (c.extra && !s_editing)
+                    s_moreOpen = false;  // one of MORE's buttons pressed: they fold away again
                 if (c.kind == Kind::Steer)
                 {
                     s_steerHeld = false;

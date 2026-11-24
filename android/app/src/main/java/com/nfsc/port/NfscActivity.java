@@ -332,6 +332,24 @@ public class NfscActivity extends SDLActivity {
             });
         }
         boolean warning = (flags & 0x30) != 0;  // SDL_MESSAGEBOX_ERROR, _WARNING
+        if (warning) {
+            // An error: its log to share, then as the main button (the runtime waits for an answer).
+            int mainId = buttonIds[0];
+            for (int i = 0; i < texts.length; i++)
+                if ((buttonFlags[i] & 0x1) != 0)
+                    mainId = buttonIds[i];
+            final int answer = mainId;
+            Look.Choice[] more = new Look.Choice[choices.length + 1];
+            more[0] = new Look.Choice(Look.L("Compartir registro", "Share the log"), false, () -> {
+                shareFile(newestNativeLog(), "text/plain");
+                synchronized (messageboxSelection) {
+                    messageboxSelection[0] = answer;
+                    messageboxSelection.notify();
+                }
+            });
+            System.arraycopy(choices, 0, more, 1, choices.length);
+            choices = more;
+        }
         String title = args.getString("title");
         Look.notice(this, title != null ? title : "NFS Carbon", args.getString("message"), warning, choices);
     }
