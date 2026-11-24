@@ -1389,19 +1389,21 @@ void main()
     // runVertex() has ONE call site: compilers inline every call, and the
     // rectangle's synthesised corner used to add three more copies of the
     // whole shader (RADV took ~10x longer to compile every vertex shader).
-    uint first = vid, count = 1u;
-    if (mode == 1u)
+    uint first = vid;
+    if (mode == 2u)
     {
-        // Rectangle: v0 v1 v2 given, v3 = v1 + v2 - v0. Triangles (0,1,2) (1,3,2).
+        uint quad = vid / 6u, k = vid % 6u;
+        first = quad * 4u + (k == 0u ? 0u : k == 1u ? 1u : k == 2u ? 2u : k == 3u ? 0u : k == 4u ? 2u : 3u);
+    }
+#ifdef RECT_LIST
+    // Rectangle lists only (the renderer compiles this variant for them): v0 v1 v2 given, v3 = v1 + v2 - v0.
+    // Triangles (0,1,2) (1,3,2).
+    uint count = 1u;
+    {
         uint rect = vid / 6u, k = vid % 6u;
         uint corner = k == 0u ? 0u : k == 1u ? 1u : k == 2u ? 2u : k == 3u ? 1u : k == 4u ? 3u : 2u;
         first = rect * 3u + (corner < 3u ? corner : 0u);
         count = corner < 3u ? 1u : 3u;
-    }
-    else if (mode == 2u)
-    {
-        uint quad = vid / 6u, k = vid % 6u;
-        first = quad * 4u + (k == 0u ? 0u : k == 1u ? 1u : k == 2u ? 2u : k == 3u ? 0u : k == 4u ? 2u : 3u);
     }
     vec4 pos = vec4(0.0), pos0 = vec4(0.0);
     vec4 it[16], it0[16];
@@ -1423,7 +1425,15 @@ void main()
             for (int i = 0; i < 16; i++) it[i] = it[i] + o_interpT[i] - it0[i];
         }
     }
-@@VS_OUTPUTS@@    // PA_CL_VTE_CNTL formats (as Xenia): bit 1 W is not 1/W, bit 2 XY were
+@@VS_OUTPUTS_RECT@@#else
+    // Every other draw: the body once, no loop around it. Adreno 830 (driver 0800.64.8) hung the GPU on the
+    // loop form whenever a render pass had two or more draws with such a vertex shader (the cars in the
+    // menu's garage: VK_ERROR_DEVICE_LOST in the first frames; the shader's private memory, the snapshot
+    // showed). The same result: count was 1 here.
+    runVertex(first);
+    vec4 pos = o_position;
+@@VS_OUTPUTS@@#endif
+    // PA_CL_VTE_CNTL formats (as Xenia): bit 1 W is not 1/W, bit 2 XY were
     // already divided by W, bit 3 Z was.
     if ((pc.flags & 2u) == 0u) pos.w = 1.0 / pos.w;
     if ((pc.flags & 4u) != 0u) pos.xy *= pos.w;
@@ -1485,11 +1495,16 @@ void main()
         }
         if (stage == ShaderStage::Vertex)
         {
-            std::string outs;
+            std::string outs, outsRect;
             for (uint32_t i = 0; i < 16; i++)
                 if (result.interpolatorMask & (1u << i))
-                    outs += std::format("    o_i{0} = it[{0}];\n", i);
-            size_t at = g.find("@@VS_OUTPUTS@@");
+                {
+                    outs += std::format("    o_i{0} = o_interpT[{0}];\n", i);
+                    outsRect += std::format("    o_i{0} = it[{0}];\n", i);
+                }
+            size_t at = g.find("@@VS_OUTPUTS_RECT@@");
+            g.replace(at, strlen("@@VS_OUTPUTS_RECT@@"), outsRect);
+            at = g.find("@@VS_OUTPUTS@@");
             g.replace(at, strlen("@@VS_OUTPUTS@@"), outs);
         }
         // Issue #67: one variable per register (see ScalarRegisters()).
