@@ -50,6 +50,9 @@
 #include <platform/timer.h>
 #endif
 #include <kernel/memory_status.h>
+#ifdef __ANDROID__
+#include <port/port_look.h>  // the Android port's picture look (colour, sharp pixels, PS1) and its preview
+#endif
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
@@ -2969,6 +2972,131 @@ void main()
             return true;
         }
 
+#ifdef __ANDROID__
+        // ---------------------------------------------------------------
+        // The Android port's look (runtime/port/port_look.h): colour, sharp
+        // pixels and the PS1 mode, in the pass that draws the picture. Its own
+        // variants of the scale shader and of RCAS: main renamed scaleMain,
+        // the `uv` input renamed (the look moves the sample), the push
+        // constants grown by look0..look3 (at 48 / 64), the tone table always
+        // bound (the picture itself while the tone is off). Off, nothing here
+        // runs and the passes draw as before.
+        struct LookState
+        {
+            bool tried = false, ready = false, rcasTried = false;
+            VkDescriptorSetLayout set = VK_NULL_HANDLE;
+            VkPipelineLayout scaleLayout = VK_NULL_HANDLE, rcasLayout = VK_NULL_HANDLE;
+            VkShaderModule scaleFs = VK_NULL_HANDLE, rcasFs = VK_NULL_HANDLE;
+            VkPipeline scale = VK_NULL_HANDLE, rcas = VK_NULL_HANDLE;
+            VkFormat scaleFormat = VK_FORMAT_UNDEFINED, rcasFormat = VK_FORMAT_UNDEFINED;
+            bool active = false;  // this frame's picture takes the look
+            port::look::Params params;
+            uint64_t frames = 0;
+        } s_look;
+        std::atomic<bool> s_clearPortPicture{ false };  // ClearPortPicture: the preview's picture goes
+
+        std::string LookVariant(const char* glsl, bool scale)
+        {
+            std::string g = glsl;
+            const std::string_view kMain = "void main()", kUv = "layout(location = 0) in vec2 uv;", kP = "uint bandOn; } p;";
+            const size_t m = g.find(kMain);
+            if (m == std::string::npos || g.find(kMain, m + 1) != std::string::npos || g.find(kUv) == std::string::npos ||
+                g.find(kP) == std::string::npos || g.find('\n') == std::string::npos)
+                return {};
+            g.replace(m, kMain.size(), "void scaleMain()");
+            g.replace(g.find(kP), kP.size(), "uint bandOn; vec4 look0; vec4 look1; vec4 look2; vec4 look3; } p;");
+            g.replace(g.find(kUv), kUv.size(), "layout(location = 0) in vec2 uvIn;\nvec2 uv;");
+            if (scale)
+                g.insert(g.find('\n') + 1, "#define LOOK_SCALE 1\n");
+            return g + port::look::Glsl();
+        }
+
+        bool EnsureLook()
+        {
+            if (!s_look.tried)
+            {
+                s_look.tried = true;
+                const std::string glsl = LookVariant(s_fastScale ? kScaleFastFs : kScaleFs, true);
+                VkDescriptorSetLayoutBinding bindings[2] = {
+                    { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+                    { 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+                };
+                VkDescriptorSetLayoutCreateInfo dslci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+                dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+                dslci.bindingCount = 2;
+                dslci.pBindings = bindings;
+                if (glsl.empty() || !Check(pushfb::CreateDescriptorSetLayout(s_device, &dslci, nullptr, &s_look.set), "look set layout"))
+                {
+                    fprintf(stderr, "[video] look: the scale shader can't take it; colour, sharp pixels and PS1 are off\n");
+                    return false;
+                }
+                VkPushConstantRange scaleRange{ VK_SHADER_STAGE_FRAGMENT_BIT, 0, 112 }, rcasRange{ VK_SHADER_STAGE_FRAGMENT_BIT, 0, 128 };
+                VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+                plci.setLayoutCount = 1;
+                plci.pSetLayouts = &s_look.set;
+                plci.pushConstantRangeCount = 1;
+                plci.pPushConstantRanges = &scaleRange;
+                if (!Check(pushfb::CreatePipelineLayout(s_device, &plci, nullptr, &s_look.scaleLayout), "look pipeline layout"))
+                    return false;
+                plci.pPushConstantRanges = &rcasRange;
+                if (!Check(pushfb::CreatePipelineLayout(s_device, &plci, nullptr, &s_look.rcasLayout), "look RCAS pipeline layout"))
+                    return false;
+                s_look.scaleFs = PostModule(glsl.c_str(), 1);
+                if (!s_look.scaleFs)
+                    return false;
+                s_look.ready = true;
+                fprintf(stderr, "[video] look: its scale shader is ready (colour, sharp pixels, PS1)\n");
+            }
+            if (!s_look.ready)
+                return false;
+            if (s_look.scale && s_look.scaleFormat == TargetFormat())
+                return true;
+            if (s_look.scale)
+                vkDestroyPipeline(s_device, s_look.scale, nullptr);
+            s_look.scale = MakeScalePipeline(s_look.scaleFs, s_look.scaleLayout);
+            s_look.scaleFormat = s_look.scale ? TargetFormat() : VK_FORMAT_UNDEFINED;
+            return s_look.scale != VK_NULL_HANDLE;
+        }
+
+        // RCAS with the look (colour only), for FSR 1; VK_NULL_HANDLE: the frame takes bicubic.
+        VkPipeline LookRcasPipeline()
+        {
+            if (!s_look.rcasTried)
+            {
+                s_look.rcasTried = true;
+                const std::string glsl = LookVariant(fsr1::RcasGlsl().c_str(), false);
+                s_look.rcasFs = glsl.empty() ? VK_NULL_HANDLE : PostModule(glsl.c_str(), 1);
+                if (!s_look.rcasFs)
+                    fprintf(stderr, "[video] look: RCAS can't take it; bicubic while the look is on\n");
+            }
+            if (!s_look.rcasFs)
+                return VK_NULL_HANDLE;
+            if (s_look.rcas && s_look.rcasFormat == TargetFormat())
+                return s_look.rcas;
+            if (s_look.rcas)
+                vkDestroyPipeline(s_device, s_look.rcas, nullptr);
+            s_look.rcas = MakeScalePipeline(s_look.rcasFs, s_look.rcasLayout);
+            s_look.rcasFormat = s_look.rcas ? TargetFormat() : VK_FORMAT_UNDEFINED;
+            return s_look.rcas;
+        }
+
+        // Before the pass is chosen: whether this frame's picture takes the look.
+        void PrepareLook()
+        {
+            static bool lastActive = false;
+            static port::look::Params last;
+            s_look.params = port::look::Current();
+            s_look.active = s_look.params.active && EnsureLook();
+            const port::look::Params& l = s_look.params;
+            if (s_look.active != lastActive || l.ps1 != last.ps1 || l.sharp != last.sharp || l.ps1Lines != last.ps1Lines || l.ps1Levels != last.ps1Levels)
+                fprintf(stderr, "[video] look: %s (contrast %.2f, saturation %.2f, gamma %.2f, temperature %+.2f%s%s)\n", s_look.active ? "on" : "off",
+                    l.contrast, l.saturation, l.gamma, l.temperature, l.sharp ? ", sharp pixels" : "",
+                    l.ps1 ? std::format(", PS1 {:.0f} rows, {:.0f} levels, dither {:.2f}, scanlines {:.2f}", l.ps1Lines, l.ps1Levels + 1, l.ps1Dither, l.ps1Scan).c_str() : "");
+            lastActive = s_look.active;
+            last = l;
+        }
+#endif
+
         // ---------------------------------------------------------------
         // Settings > Graphics > Upscaling's FSR 1 (video/fsr1.h; when it is
         // used: video/upscale.h): EASU (compute) from the anti-aliased frame
@@ -3173,6 +3301,65 @@ void main()
                 VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
         }
 
+#ifdef __ANDROID__
+        // DrawPicture with the port's look: its pipeline, the picture and the
+        // tone table (or the picture again), the pass's constants then look0..look3.
+        void DrawLookPicture(VkCommandBuffer cmd, bool fsr, bool bicubic, bool tone, VkImageView scaleInput, uint32_t w, uint32_t h,
+            const video::FrameBand& band, bool bandOn, int32_t dx, int32_t dy, int32_t dw, int32_t dh, float sharpen)
+        {
+            const VkPipelineLayout layout = fsr ? s_look.rcasLayout : s_look.scaleLayout;
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fsr ? s_look.rcas : s_look.scale);
+            VkDescriptorImageInfo in{ s_post.sampler, fsr ? s_fsr.view : scaleInput, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo table = tone ? VkDescriptorImageInfo{ s_post.sampler, s_tone.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } : in;
+            VkWriteDescriptorSet writes[2] = {
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &in, nullptr, nullptr },
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &table, nullptr, nullptr },
+            };
+            s_post.pushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, writes);
+            uint8_t bytes[128] = {};
+            float look[16];
+            port::look::Pack(s_look.params, look, w, h, dw, dh, tone, s_look.frames++);
+            uint32_t size = 0;
+            if (fsr)
+            {
+                RcasPush pc{};
+                const std::array<uint32_t, 4> con = fsr1::RcasConstants(upscale::RcasStops(sharpen));
+                std::copy(con.begin(), con.end(), pc.con);
+                pc.band[0] = band.x0;
+                pc.band[1] = band.x1;
+                pc.band[2] = band.y0;
+                pc.band[3] = band.y1;
+                pc.originX = dx;
+                pc.originY = dy;
+                pc.outW = dw;
+                pc.outH = dh;
+                pc.srcW = int32_t(w);
+                pc.srcH = int32_t(h);
+                pc.bandOn = bandOn ? 1u : 0u;
+                memcpy(bytes, &pc, sizeof(pc));
+                memcpy(bytes + 64, look, sizeof(look));
+                size = 128;
+            }
+            else
+            {
+                struct
+                {
+                    float width, height, sharpen;
+                    uint32_t bicubic;
+                    float band[4];
+                    uint32_t bandOn;
+                } pc = { float(w), float(h), sharpen, bicubic ? 1u : 0u, { float(band.x0), float(band.x1), float(band.y0), float(band.y1) },
+                    bandOn ? 1u : 0u };
+                static_assert(sizeof(pc) == 36);
+                memcpy(bytes, &pc, sizeof(pc));
+                memcpy(bytes + 48, look, sizeof(look));
+                size = 112;
+            }
+            vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, size, bytes);
+            vkCmdDraw(cmd, 3, 1, 0, 0);
+        }
+#endif
+
         // Inside a rendering pass on the swapchain image (or a capture's
         // image of its format): the picture at dx, dy, dw x dh, by `pass`
         // (FSR 1: RCAS over RecordEasu's image, with `rcas` its pipeline),
@@ -3185,6 +3372,13 @@ void main()
             vkCmdSetViewport(cmd, 0, 1, &viewport);
             vkCmdSetScissor(cmd, 0, 1, &scissor);
             const bool fsr = pass == upscale::Pass::Fsr1;
+#ifdef __ANDROID__
+            if (s_look.active)
+            {
+                DrawLookPicture(cmd, fsr, pass == upscale::Pass::Bicubic, tone, scaleInput, w, h, band, bandOn, dx, dy, dw, dh, sharpen);
+                return;
+            }
+#endif
             const VkPipelineLayout layout = fsr ? s_fsr.rcasLayout : tone ? s_tone.layout : s_post.scaleLayout;
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fsr ? rcas : tone ? s_tone.pipeline : s_post.scale);
             VkDescriptorImageInfo in{ s_post.sampler, fsr ? s_fsr.view : scaleInput, VK_IMAGE_LAYOUT_GENERAL };
@@ -4464,6 +4658,25 @@ void main()
         }
     }
 
+#ifdef __ANDROID__
+    // port_look.h: the preview's test picture, as a front buffer would be.
+    void SubmitPortPicture(std::vector<uint32_t> bgra, uint32_t width, uint32_t height)
+    {
+        if (!s_window || bgra.size() < size_t(width) * height)
+            return;
+        std::lock_guard lock(s_pendingMutex);
+        s_pendingSeq = ++s_submitSeq;
+        s_pending = std::move(bgra);
+        s_pendingWidth = width;
+        s_pendingHeight = height;
+        s_pendingAspectW = s_pendingAspectH = 0;
+        s_pendingNew = true;
+        s_pendingVblank = s_guestVblank.load(std::memory_order_relaxed);
+    }
+
+    void ClearPortPicture() { s_clearPortPicture = true; }
+#endif
+
     void SubmitFrontBuffer(const uint32_t fetch[6], uint32_t width, uint32_t height)
     {
         static bool logged = false;
@@ -5245,6 +5458,13 @@ void main()
                 SDL_Delay(1);
                 return true;
             }
+#ifdef __ANDROID__
+            if (s_clearPortPicture.exchange(false))
+            {
+                s_lastImage = VK_NULL_HANDLE;  // the port's preview picture taken away
+                s_lastWidth = s_lastHeight = 0;
+            }
+#endif
             gpuImage = s_lastImage;
             floatFrame = s_lastFloat;
             w = s_lastWidth;
@@ -5591,6 +5811,18 @@ void main()
             // EASU first, outside the swapchain image's pass.
             VkPipeline rcas = VK_NULL_HANDLE;
             upscale::Pass pass = scaleInput ? ChoosePass(tone, w, h, dw, dh, rcas) : upscale::Pass::Bicubic;
+#ifdef __ANDROID__
+            // The port's look: sharp pixels and PS1 pick their own taps
+            // (bilinear, at the place they choose); FSR 1 needs the look's
+            // RCAS, or the frame takes bicubic.
+            s_look.active = false;
+            if (scaleInput)
+                PrepareLook();
+            if (s_look.active && (s_look.params.ps1 || s_look.params.sharp))
+                pass = upscale::Pass::Linear;
+            else if (s_look.active && pass == upscale::Pass::Fsr1 && !LookRcasPipeline())
+                pass = upscale::Pass::Bicubic;
+#endif
             static uint64_t abCount = 0;
             if (s_upscaleAb && pass == upscale::Pass::Fsr1 && (abCount++ & 1))
                 pass = upscale::Pass::Bicubic;

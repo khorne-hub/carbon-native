@@ -79,6 +79,24 @@ namespace port
             else if (k == "log_cap_mb") p.logCapMb = i;
             else if (k == "logs_kept") p.logsKept = i;
             else if (k == "ui_scale") p.uiScale = uint32_t(i);
+            else if (k == "look_preset") p.lookPreset = i;
+            else if (k == "contrast") p.contrast = f;
+            else if (k == "saturation") p.saturation = f;
+            else if (k == "gamma") p.gamma = f;
+            else if (k == "temperature") p.temperature = f;
+            else if (k == "sharp_pixels") p.sharpPixels = i != 0;
+            else if (k == "ps1") p.ps1 = i != 0;
+            else if (k == "ps1_lines") p.ps1Lines = i;
+            else if (k == "ps1_bits") p.ps1Bits = i;
+            else if (k == "ps1_dither") p.ps1Dither = f;
+            else if (k == "ps1_scan") p.ps1Scan = f;
+            else if (k == "ps1_wobble") p.ps1Wobble = i != 0;
+            else if (k == "ps1_affine") p.ps1Affine = i != 0;
+            else if (k == "game_shadows") p.gameShadows = i;
+            else if (k == "game_reflections") p.gameReflections = i;
+            else if (k == "game_motion_blur") p.gameMotionBlur = i;
+            else if (k == "game_bloom") p.gameBloom = i;
+            else if (k == "game_particles") p.gameParticles = i;
             else if (k.rfind("pad_", 0) == 0)
             {
                 const int target = std::atoi(k.c_str() + 4);
@@ -102,7 +120,12 @@ namespace port
           << "\ntilt_deadzone=" << p.tiltDeadzone << "\ntilt_center=" << p.tiltCenter << "\nsteer_smooth=" << p.steerSmooth
           << "\nsteer_speed=" << p.steerSpeed << "\nopacity=" << p.opacity << "\nhaptics=" << p.haptics
           << "\nhide_with_pad=" << p.hideWithPad << "\nanalog_pedals=" << p.analogPedals << "\nprofile=" << p.profile
-          << "\nlog_cap_mb=" << p.logCapMb << "\nlogs_kept=" << p.logsKept << "\nui_scale=" << p.uiScale << "\n";
+          << "\nlog_cap_mb=" << p.logCapMb << "\nlogs_kept=" << p.logsKept << "\nui_scale=" << p.uiScale
+          << "\nlook_preset=" << p.lookPreset << "\ncontrast=" << p.contrast << "\nsaturation=" << p.saturation << "\ngamma=" << p.gamma
+          << "\ntemperature=" << p.temperature << "\nsharp_pixels=" << p.sharpPixels << "\nps1=" << p.ps1 << "\nps1_lines=" << p.ps1Lines
+          << "\nps1_bits=" << p.ps1Bits << "\nps1_dither=" << p.ps1Dither << "\nps1_scan=" << p.ps1Scan << "\nps1_wobble=" << p.ps1Wobble
+          << "\nps1_affine=" << p.ps1Affine << "\ngame_shadows=" << p.gameShadows << "\ngame_reflections=" << p.gameReflections
+          << "\ngame_motion_blur=" << p.gameMotionBlur << "\ngame_bloom=" << p.gameBloom << "\ngame_particles=" << p.gameParticles << "\n";
         for (int t = 0; t < kPadButtons; t++)
             if (p.padMap[t] != t)
                 o << "pad_" << t << "=" << int(p.padMap[t]) << "\n";

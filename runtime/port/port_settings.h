@@ -44,6 +44,23 @@ namespace port
         // Controller mapping: for each target button (SDL_GamepadButton), the
         // physical one that presses it.
         std::array<int8_t, kPadButtons> padMap{};
+        // Graphics: the picture's look in the presenter's last pass (port_look.h).
+        int lookPreset = 0;         // 0 original, 1 vivid, 2 cinema, 3 neon night, 4 warm, 5 black and white, 6 custom
+        float contrast = 1.0f;      // 0.5..1.5
+        float saturation = 1.0f;    // 0..2
+        float gamma = 1.0f;         // 0.6..1.6 (above 1: lighter mid-tones)
+        float temperature = 0.0f;   // -1 cool .. +1 warm
+        bool sharpPixels = false;   // Filter: each of the picture's pixels a crisp square
+        bool ps1 = false;           // the PS1 mode
+        int ps1Lines = 240;         // its grid's rows
+        int ps1Bits = 5;            // bits a channel: 5 (15-bit colour), 4, 3
+        float ps1Dither = 1.0f;     // the ordered dither's strength
+        float ps1Scan = 0.3f;       // scanlines
+        bool ps1Wobble = false;     // vertices snapped to the grid (the renderer's part: with the game)
+        bool ps1Affine = false;     // textures without perspective correction (with the game)
+        // The game's own options, chosen now and honoured once they are
+        // connected with the game's code (phase 2): indexes into the menu's lists.
+        int gameShadows = 2, gameReflections = 2, gameMotionBlur = 1, gameBloom = 1, gameParticles = 2;
         // System.
         int logCapMb = 8;           // the log is cut at this size
         int logsKept = 10;          // older sessions' logs deleted
