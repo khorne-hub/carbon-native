@@ -7,8 +7,16 @@
 #include <jni.h>
 
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <mutex>
+#include <string>
+#include <unistd.h>
+
+namespace port
+{
+    std::string InstallFromLauncher(int fd, const std::string& name, const std::function<void(float, const std::string&)>& sink);
+}
 
 namespace port::jni
 {
@@ -126,6 +134,13 @@ namespace port::jni
         return hz;
     }
 
+    float BatteryTemperature()
+    {
+        float c = -1.0f;
+        WithActivity("batteryTemperature", "()F", [&](JNIEnv* env, jobject a, jmethodID m) { c = env->CallFloatMethod(a, m); });
+        return c;
+    }
+
     int64_t PresentationDeadlineNs()
     {
         int64_t ns = 0;
@@ -179,5 +194,35 @@ extern "C" JNIEXPORT void JNICALL Java_com_nfsc_port_NfscActivity_nativeCopyProg
     port::jni::s_copy.done = uint64_t(done);
     port::jni::s_copy.total = uint64_t(total);
     port::jni::s_copy.file = port::jni::Str(env, file);
+}
+// The launcher's one-screen import (NfscActivity.nativeInstall, on its own thread, before the runtime starts):
+// an image through its descriptor (closed here), or fd < 0 the game folder verified. Progress through the
+// activity's static installProgress(float, String); returns "" or the error.
+extern "C" JNIEXPORT jstring JNICALL Java_com_nfsc_port_NfscActivity_nativeInstall(JNIEnv* env, jclass cls, jint fd, jstring name)
+{
+    std::string n;
+    if (name)
+    {
+        const char* c = env->GetStringUTFChars(name, nullptr);
+        n = c ? c : "";
+        if (c)
+            env->ReleaseStringUTFChars(name, c);
+    }
+    jmethodID m = env->GetStaticMethodID(cls, "installProgress", "(FLjava/lang/String;)V");
+    if (!m)
+        env->ExceptionClear();
+    auto sink = [&](float f, const std::string& line) {
+        if (!m)
+            return;
+        jstring s = env->NewStringUTF(line.c_str());
+        env->CallStaticVoidMethod(cls, m, jfloat(f), s);
+        if (env->ExceptionCheck())
+            env->ExceptionClear();
+        env->DeleteLocalRef(s);
+    };
+    const std::string error = port::InstallFromLauncher(int(fd), n, sink);
+    if (fd >= 0)
+        close(fd);
+    return env->NewStringUTF(error.c_str());
 }
 #endif

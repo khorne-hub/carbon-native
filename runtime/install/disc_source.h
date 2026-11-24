@@ -81,6 +81,9 @@ namespace install
         // uses it to show the image as incomplete rather than hide it); files
         // past the end fail to read.
         bool allowTruncated = false;
+        // An image already open (Android: a descriptor from the system's file picker, which can't be opened
+        // again by its /proc/self/fd path on every phone): read through a duplicate of it, `path` only names it.
+        int fd = -1;
     };
 
     // Opens `path`: a disc image (XDVDFS game partition at offset 0, 0xFB20,

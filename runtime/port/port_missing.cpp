@@ -25,6 +25,9 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <functional>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <format>
 #include <mutex>
@@ -75,16 +78,65 @@ namespace port
             s_work.running = false;
         }
 
+        // The launcher's import (InstallFromLauncher): each progress line to the Java page as well.
+        std::function<void(float, const std::string&)> s_progressSink;
+
         install::ProgressCallback Progress()
         {
             return [](const install::Progress& p) {
+                // The time left, from this phase's pace so far (each phase starts its own clock).
+                static install::Progress::Phase phase{};
+                static std::chrono::steady_clock::time_point since;
+                static uint64_t fromBytes = 0;
+                const auto now = std::chrono::steady_clock::now();
+                if (p.phase != phase || p.bytesDone < fromBytes)
+                {
+                    phase = p.phase;
+                    since = now;
+                    fromBytes = p.bytesDone;
+                }
                 if (p.bytesTotal)
                     s_work.fraction = float(double(p.bytesDone) / double(p.bytesTotal));
-                SetLine(std::format("{} {}/{} · {} / {} · {}",
+                const double secs = std::chrono::duration<double>(now - since).count();
+                std::string eta;
+                if (secs > 2.0 && p.bytesDone > fromBytes && p.bytesTotal > p.bytesDone)
+                {
+                    const double left = double(p.bytesTotal - p.bytesDone) / (double(p.bytesDone - fromBytes) / secs);
+                    eta = left < 60 ? std::format(" · {} {:.0f} s", L("faltan", "left"), left)
+                                    : std::format(" · {} {:.0f} min", L("faltan", "left"), std::ceil(left / 60.0));
+                }
+                std::string line = std::format("{} {}/{} · {} / {}{} · {}",
                     p.phase == install::Progress::Phase::Copying ? L("Copiando", "Copying") : p.phase == install::Progress::Phase::Verifying ? L("Verificando", "Verifying")
                         : p.phase == install::Progress::Phase::Finalizing ? L("Terminando", "Finishing") : L("Revisando", "Checking"),
-                    p.filesDone, p.filesTotal, install::FormatSize(p.bytesDone), install::FormatSize(p.bytesTotal), std::string(p.currentFile)));
+                    p.filesDone, p.filesTotal, install::FormatSize(p.bytesDone), install::FormatSize(p.bytesTotal), eta, std::string(p.currentFile));
+                // In the log at each tenth of each phase (a report shows how far it got).
+                static int logged = -1;
+                const int tenth = int(p.phase) * 100 + (p.bytesTotal ? int(10.0 * double(p.bytesDone) / double(p.bytesTotal)) : 0);
+                if (tenth != logged)
+                {
+                    logged = tenth;
+                    fprintf(stderr, "[port] %s\n", line.c_str());
+                }
+                if (s_progressSink)
+                    s_progressSink(s_work.fraction.load(), line);
+                SetLine(std::move(line));
             };
+        }
+
+        void ShareLatestLog()
+        {
+            fflush(stderr);
+            std::filesystem::path best;
+            std::filesystem::file_time_type when{};
+            std::error_code ec;
+            for (const auto& e : std::filesystem::directory_iterator(DataDir() / "logs", ec))
+                if (e.path().extension() == ".log" && (best.empty() || e.last_write_time(ec) > when))
+                {
+                    best = e.path();
+                    when = e.last_write_time(ec);
+                }
+            if (!best.empty())
+                jni::ShareFile(best.string(), "text/plain");
         }
 
         void Start(std::function<void()> job)
@@ -103,16 +155,36 @@ namespace port
         {
             Start([fd, name] {
                 const std::string path = "/proc/self/fd/" + std::to_string(fd);
-                SetLine(std::format("{} {}", L("Abriendo", "Opening"), name));
+                const off_t bytes = lseek(fd, 0, SEEK_END);
+                lseek(fd, 0, SEEK_SET);
+                fprintf(stderr, "[port] import image %s: fd %d, %lld bytes\n", name.c_str(), fd, (long long)bytes);
+                SetLine(std::format("{} {} ({})", L("Abriendo", "Opening"), name, install::FormatSize(uint64_t(bytes > 0 ? bytes : 0))));
                 std::unique_ptr<install::DiscSource> source;
-                install::Result r = install::OpenDiscSource(path, source);
+                // Through the picker's descriptor itself: reopening /proc/self/fd/N is refused on newer Android
+                // (a Galaxy on Android 17: "permission denied").
+                install::OpenOptions options;
+                options.fd = fd;
+                install::Result r = install::OpenDiscSource(name, source, options);
+                fprintf(stderr, "[port] import image: opened: %s\n", r.Ok() ? "ok" : r.message.c_str());
                 if (r.Ok())
+                {
+                    SetLine(L("Revisando default.xex (la edición del juego)", "Checking default.xex (the game's edition)"));
                     r = install::CheckGameVersion(*source);
+                    fprintf(stderr, "[port] import image: default.xex: %s\n", r.Ok() ? "the Collector's Edition (USA)" : r.message.c_str());
+                }
                 if (r.Ok())
+                {
+                    SetLine(L("Revisando la lista de archivos", "Checking the list of files"));
                     r = install::CheckSource(*source);
+                    fprintf(stderr, "[port] import image: files: %s\n", r.Ok() ? "all 78" : r.message.c_str());
+                }
                 if (r.Ok())
                     r = install::Install(*source, GameDir(), Progress(), &s_work.cancel);
                 close(fd);
+                // The installer names the file by its path, here the descriptor's ("97 is not..."): the picked name.
+                for (const std::string& p : { path, std::to_string(fd) })
+                    if (const size_t at = r.message.find(p); at != std::string::npos && (p == path || at == 0))
+                        r.message.replace(at, p.size(), name);
                 Finish(r, L("Importar imagen", "Import image"), true);
             });
         }
@@ -365,8 +437,12 @@ namespace port
             if (Button(L("PROBAR CONTROLES", "TRY THE CONTROLS"), bs))
                 s_preview = true;
             ImGui::Dummy(ImVec2(1, 14 * s));
-            if (Button(L("SALIR", "QUIT"), ImVec2(bs.x * 0.5f, bs.y)))
+            if (Button(L("SALIR", "QUIT"), ImVec2(bs.x * 0.5f - 3 * s, bs.y)))
                 quit = true;
+            ImGui::SameLine(0, 6 * s);
+            // The log, from here too (an import that fails can be reported at once; the app's Java side adds its own).
+            if (Button(L("COMPARTIR REGISTRO", "SHARE THE LOG"), ImVec2(bs.x * 0.5f - 3 * s, bs.y), !result.empty() && !ok))
+                ShareLatestLog();
             ImGui::EndGroup();
             ImGui::End();
             ImGui::PopStyleVar();
@@ -506,6 +582,52 @@ namespace port
             }
             DrawPage(quit);
         }
+    }
+
+    // The launcher's one-screen import (NfscActivity, before the runtime starts): an image read through its
+    // descriptor (fd >= 0) copied into the game folder and verified, or (fd < 0) the game folder verified (an
+    // extracted disc the launcher copied). Each step's line goes to `sink`; "" when it worked, else the error.
+    std::string InstallFromLauncher(int fd, const std::string& name, const std::function<void(float, const std::string&)>& sink)
+    {
+        s_progressSink = sink;
+        install::Result r;
+        std::unique_ptr<install::DiscSource> source;
+        if (fd >= 0)
+        {
+            const std::string path = "/proc/self/fd/" + std::to_string(fd);
+            sink(0.0f, std::format("{} {}", L("Abriendo", "Opening"), name));
+            install::OpenOptions options;
+            options.fd = fd;
+            r = install::OpenDiscSource(name, source, options);
+            if (r.Ok())
+            {
+                sink(0.0f, L("Revisando default.xex (la edición del juego)", "Checking default.xex (the game's edition)"));
+                r = install::CheckGameVersion(*source);
+            }
+            if (r.Ok())
+            {
+                sink(0.0f, L("Revisando la lista de archivos", "Checking the list of files"));
+                r = install::CheckSource(*source);
+            }
+            if (r.Ok())
+                r = install::Install(*source, GameDir(), Progress(), nullptr);
+            for (const std::string& p : { path, std::to_string(fd) })
+                if (const size_t at = r.message.find(p); at != std::string::npos && (p == path || at == 0))
+                    r.message.replace(at, p.size(), name);
+        }
+        else
+        {
+            sink(0.0f, L("Abriendo la carpeta del juego", "Opening the game folder"));
+            r = install::OpenDiscSource(GameDir(), source);
+            if (r.Ok())
+                r = install::CheckGameVersion(*source);
+            if (r.Ok())
+                r = install::Verify(*source, Progress(), nullptr);
+        }
+        s_progressSink = nullptr;
+        if (r.Ok())
+            return {};
+        return std::format("{} ({})", r.message, install::ErrorName(r.error));
     }
 }
 #endif

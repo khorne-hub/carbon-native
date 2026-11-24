@@ -55,9 +55,56 @@ public class NfscActivity extends SDLActivity {
         return new File(getFilesDir(), GAME_LIB);
     }
 
+    /** The phase-1 test runtime (no game in it) is ~8 MB; the real code is ~53 MB. A library this small is not the game. */
+    static final long MIN_GAME_LIB = 20L << 20;
+
+    /** The app's own log (data/speedbreaker-carbon/logs/java.txt), from the first line of onCreate: what the Java side
+     *  did (folders, the game's code, picked files, errors), even when the native side never starts. Shared with
+     *  the native log (shareFile) and from the missing-code page. */
+    static File jlogFile;
+
+    static void jlog(String s) {
+        Log.i(TAG, s);
+        File f = jlogFile;
+        if (f == null)
+            return;
+        synchronized (NfscActivity.class) {
+            try (java.io.FileWriter w = new java.io.FileWriter(f, true)) {
+                w.write(new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(new java.util.Date()) + " " + s + "\n");
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    void startJavaLog(File ext) {
+        try {
+            File logs = new File(ext, "data/speedbreaker-carbon/logs");
+            logs.mkdirs();
+            File f = new File(logs, "java.txt");
+            if (f.length() > (512 << 10)) {
+                File old = new File(logs, "java-old.txt");
+                old.delete();
+                f.renameTo(old);
+            }
+            jlogFile = f;
+            String version = "?";
+            try {
+                version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            } catch (Exception ignored) {
+            }
+            android.os.StatFs st = new android.os.StatFs(ext.getAbsolutePath());
+            jlog("---- start: app " + version + ", " + Build.MANUFACTURER + " " + Build.MODEL + ", Android " + Build.VERSION.RELEASE
+                + " (API " + Build.VERSION.SDK_INT + "), " + ext + ", " + (st.getAvailableBytes() >> 20) + " MB free");
+        } catch (Exception e) {
+            Log.e(TAG, "java log: " + e);
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         File ext = getExternalFilesDir(null);
+        if (ext != null)
+            startJavaLog(ext);
         try {
             if (ext != null) {
                 File game = new File(ext, "game/files");
@@ -101,13 +148,13 @@ public class NfscActivity extends SDLActivity {
                             if (line.isEmpty() || line.startsWith("#") || eq <= 0)
                                 continue;
                             Os.setenv(line.substring(0, eq).trim(), line.substring(eq + 1).trim(), true);
-                            Log.i(TAG, "env: " + line);
+                            jlog("env: " + line);
                         }
                     }
                 }
             }
         } catch (Exception e) {
-            Log.e(TAG, "setenv: " + e);
+            jlog("setenv: " + e);
         }
         if (ext != null)
             importGameLib(new File(ext, GAME_LIB));
@@ -115,12 +162,20 @@ public class NfscActivity extends SDLActivity {
         // The game's library is loaded by the JVM too (SDL then dlopens the same one), so its JNI methods
         // (nativePicked, nativeCopyProgress) resolve.
         File lib = gameLib();
-        if (lib.isFile()) {
+        jlog("game's code: " + (lib.isFile() ? lib.length() + " bytes, " + new java.util.Date(lib.lastModified()) : "none"));
+        if (lib.isFile() && lib.length() < MIN_GAME_LIB) {
+            // The test runtime (no game): the missing-code page, to import the real one.
+            jlog("game's code: " + lib.length() + " bytes is the test runtime, not the game: the missing-code page");
+            testRuntime = lib.length();
+        } else if (lib.isFile() && !gameFilesInstalled()) {
+            jlog("the game's files aren't in the game folder yet: the import page");
+        } else if (lib.isFile()) {
             try {
                 System.load(lib.getAbsolutePath());
+                libLoaded = true;
                 hasGame = true;
             } catch (Throwable t) {
-                Log.e(TAG, "System.load " + lib + ": " + t);
+                jlog("System.load " + lib + ": " + t);
             }
         }
         fullscreen();
@@ -129,20 +184,38 @@ public class NfscActivity extends SDLActivity {
     }
 
     boolean hasGame;
+    long testRuntime;  // the size of a test runtime found instead of the game's code, else 0
     MissingPage missingPage;
 
     /** No game code on the phone: our page over SDL's surface (the launcher only reports and waits). */
     void showMissingPage() {
-        missingPage = new MissingPage(this, () -> {
-            // Look again: the app starts over in a new process, which takes a copied libspeedbreaker.so.
-            Intent i = getPackageManager().getLaunchIntentForPackage(getPackageName());
-            if (i != null) {
-                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
-                startActivity(i);
-            }
-            Runtime.getRuntime().exit(0);
-        }, this::finish, this::pickGameLib);
+        current = this;
+        missingPage = new MissingPage(this, this::restartApp, this::finish, this::pickImportFolder, this::pickGameLib, this::pickImage,
+            () -> shareFile(newestNativeLog(), "text/plain"));
         addContentView(missingPage, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        if (codeReady())
+            missingPage.codeStatus(1, String.format(Locale.US, Look.L("Código del juego: listo (%.1f MB)", "The game's code: ready (%.1f MB)"),
+                gameLib().length() / 1048576.0));
+        if (gameFilesInstalled())
+            missingPage.filesStatus(1, Look.L("Archivos del juego: están", "The game's files: there"));
+        if (codeReady() && gameFilesInstalled())
+            missingPage.ready();
+        if (testRuntime > 0)
+            missingPage.codeStatus(-1, String.format(Locale.US, Look.L("Hay un código de prueba (%.1f MB) que no trae el juego: importá tu libspeedbreaker.so",
+                "There is a test runtime (%.1f MB) without the game: import your libspeedbreaker.so"), testRuntime / 1048576.0));
+        jlog("missing-code page shown" + (testRuntime > 0 ? " (a test runtime is there)" : ""));
+    }
+
+    /** The newest native session log (data/speedbreaker-carbon/logs/*.log), or null. */
+    String newestNativeLog() {
+        File ext = getExternalFilesDir(null);
+        File[] logs = ext != null ? new File(ext, "data/speedbreaker-carbon/logs").listFiles((d, n) -> n.endsWith(".log")) : null;
+        File best = null;
+        if (logs != null)
+            for (File f : logs)
+                if (best == null || f.lastModified() > best.lastModified())
+                    best = f;
+        return best != null ? best.getAbsolutePath() : null;
     }
 
     /** The launcher (libnfsc_launcher.so, its thread): the GPU's line and whether default.xex is there; true: our page shows them. */
@@ -261,12 +334,22 @@ public class NfscActivity extends SDLActivity {
     /** A copy of the file (the log) in the cache, handed out by LogProvider. */
     public void shareFile(String path, String mime) {
         File dst = LogProvider.report(this);
-        try (InputStream in = new FileInputStream(path); OutputStream out = new FileOutputStream(dst)) {
+        try (OutputStream out = new FileOutputStream(dst)) {
             byte[] buf = new byte[1 << 16];
-            for (int n; (n = in.read(buf)) > 0; )
-                out.write(buf, 0, n);
+            if (path != null && new File(path).isFile())
+                try (InputStream in = new FileInputStream(path)) {
+                    for (int n; (n = in.read(buf)) > 0; )
+                        out.write(buf, 0, n);
+                }
+            if (jlogFile != null && jlogFile.isFile()) {
+                out.write(("\n==== java.txt (the app's side) ====\n").getBytes("UTF-8"));
+                try (InputStream in = new FileInputStream(jlogFile)) {
+                    for (int n; (n = in.read(buf)) > 0; )
+                        out.write(buf, 0, n);
+                }
+            }
         } catch (Exception e) {
-            Log.e(TAG, "share " + path + ": " + e);
+            jlog("share " + path + ": " + e);
             return;
         }
         runOnUiThread(() -> {
@@ -295,91 +378,267 @@ public class NfscActivity extends SDLActivity {
 
     public void cancelCopy() { cancelCopy = true; }
 
-    static final int REQ_GAME_LIB = 0x4E80;
+    static final int REQ_GAME_LIB = 0x4E80, REQ_FOLDER = 0x4E81, REQ_IMAGE = 0x4E82;
+    static final long XEX_SIZE = 4866048L;  // the Collector's Edition's default.xex (the runtime's own check)
 
-    /** The missing page's IMPORTAR CÓDIGO DEL JUEGO: libspeedbreaker.so picked with SAF (any type: Downloads, Drive...),
-     *  for phones where Android/data can't be reached. */
-    void pickGameLib() {
-        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+    /** The game's 78 files are in the game folder (its default.xex at the size the runtime checks). */
+    boolean gameFilesInstalled() {
+        File ext = getExternalFilesDir(null);
+        return ext != null && new File(ext, "game/files/default.xex").length() == XEX_SIZE;
+    }
+
+    /** The game's code in the private folder (the real one, not the test runtime). */
+    boolean codeReady() {
+        File lib = gameLib();
+        return lib.isFile() && lib.length() >= MIN_GAME_LIB;
+    }
+
+    void pickWith(Intent i, int request) {
         try {
-            startActivityForResult(i, REQ_GAME_LIB);
+            startActivityForResult(i, request);
+            jlog("picker opened (" + Integer.toHexString(request) + ")");
         } catch (Exception e) {
+            jlog("picker: " + e);
             if (missingPage != null)
-                missingPage.codeStatus(-1, Look.L("No hay selector de archivos: ", "No file picker: ") + e.getMessage());
+                missingPage.progress(false, -1, Look.L("No hay selector de archivos: ", "No file picker: ") + e.getMessage(), true);
         }
     }
 
-    /** The picked file, on a thread: copied to the private folder as libspeedbreaker.so if it is an ELF for arm64
-     *  (64-bit, little-endian, e_machine 183); its size and date on the page. */
-    void importPickedLib(Uri uri) {
-        String name = displayName(uri);
-        long size = -1, modified = 0;
-        try (Cursor c = getContentResolver().query(uri, new String[] {OpenableColumns.SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED},
-                null, null, null)) {
-            if (c != null && c.moveToFirst()) {
-                if (!c.isNull(0)) size = c.getLong(0);
-                if (c.getColumnCount() > 1 && !c.isNull(1)) modified = c.getLong(1);
-            }
-        } catch (Exception ignored) {
+    /** IMPORTAR CARPETA: the one flow (a folder with the image and the code, or the extracted disc). */
+    void pickImportFolder() { pickWith(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_FOLDER); }
+    /** The single-file alternatives. */
+    void pickGameLib() { pickWith(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_GAME_LIB); }
+    void pickImage() { pickWith(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_IMAGE); }
+
+    static native String nativeInstall(int fd, String name);
+    static NfscActivity current;
+    static int loggedTenth = -1;
+
+    /** The native installer's progress (nativeInstall's thread): the page's bar and line, the log at each tenth. */
+    static void installProgress(float fraction, String line) {
+        int tenth = (int) (fraction * 10);
+        if (tenth != loggedTenth || fraction <= 0) {
+            loggedTenth = tenth;
+            jlog("import: " + line);
         }
-        final long knownSize = size, date = modified;
-        missingPage.codeStatus(0, Look.L("Copiando ", "Copying ") + name + "…");
-        new Thread(() -> {
-            File dst = gameLib(), tmp = new File(getFilesDir(), GAME_LIB + ".new");
-            String error = null;
-            long copied = 0;
-            try (InputStream in = getContentResolver().openInputStream(uri); OutputStream out = new FileOutputStream(tmp)) {
-                byte[] buf = new byte[1 << 20];
-                byte[] head = new byte[20];
-                int got = 0;
-                for (int n; (n = in.read(buf)) > 0; ) {
-                    if (got < 20) {
-                        int k = Math.min(20 - got, n);
-                        System.arraycopy(buf, 0, head, got, k);
-                        got += k;
-                    }
-                    out.write(buf, 0, n);
-                    copied += n;
-                }
-                boolean elf = got >= 20 && head[0] == 0x7F && head[1] == 'E' && head[2] == 'L' && head[3] == 'F';
-                int machine = (head[18] & 0xFF) | ((head[19] & 0xFF) << 8);
-                if (!elf)
-                    error = Look.L("no es una biblioteca de Android (ELF)", "not an Android library (ELF)");
-                else if (head[4] != 2 || head[5] != 1 || machine != 183)
-                    error = Look.L("es un ELF, pero no para arm64 (aarch64)", "an ELF, but not for arm64 (aarch64)");
-                else if (copied < (1 << 20))
-                    error = Look.L("demasiado chico para ser el código del juego", "too small to be the game's code");
-            } catch (Exception e) {
-                error = e.toString();
-            }
-            if (error == null && !tmp.renameTo(dst))
-                error = Look.L("no se pudo guardar en la carpeta de la app", "couldn't save it in the app's folder");
-            if (error != null)
-                tmp.delete();
-            final String err = error;
-            final long bytes = copied;
-            runOnUiThread(() -> {
-                if (missingPage == null)
-                    return;
-                if (err != null) {
-                    missingPage.codeStatus(-1, name + ": " + err);
-                    return;
-                }
-                String when = date > 0 ? " · " + new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new java.util.Date(date)) : "";
-                missingPage.codeStatus(1, Look.L("Código del juego: listo (", "The game's code: ready (") + name + ", "
-                    + String.format(Locale.US, "%.1f MB", bytes / 1048576.0) + when + ")");
-                Log.i(TAG, "imported " + dst + " from " + uri + " (" + bytes + " bytes" + (knownSize >= 0 ? ", " + knownSize + " announced" : "") + ")");
+        NfscActivity a = current;
+        if (a != null)
+            a.runOnUiThread(() -> {
+                if (a.missingPage != null)
+                    a.missingPage.progress(true, fraction, line, false);
             });
-        }, "nfsc-import-lib").start();
+    }
+
+    void ui(Runnable r) { runOnUiThread(() -> { if (missingPage != null) r.run(); }); }
+
+    /** The code picked or found: copied to the private folder as libspeedbreaker.so if it is an ELF for arm64
+     *  (64-bit, little-endian, e_machine 183). Null when it worked, else the error. */
+    String copyGameLib(Uri uri, String name) {
+        File dst = gameLib(), tmp = new File(getFilesDir(), GAME_LIB + ".new");
+        String error = null;
+        long copied = 0;
+        ui(() -> missingPage.codeStatus(0, Look.L("Copiando ", "Copying ") + name + "…"));
+        try (InputStream in = getContentResolver().openInputStream(uri); OutputStream out = new FileOutputStream(tmp)) {
+            byte[] buf = new byte[1 << 20];
+            byte[] head = new byte[20];
+            int got = 0;
+            for (int n; (n = in.read(buf)) > 0; ) {
+                if (got < 20) {
+                    int k = Math.min(20 - got, n);
+                    System.arraycopy(buf, 0, head, got, k);
+                    got += k;
+                }
+                out.write(buf, 0, n);
+                copied += n;
+            }
+            boolean elf = got >= 20 && head[0] == 0x7F && head[1] == 'E' && head[2] == 'L' && head[3] == 'F';
+            int machine = (head[18] & 0xFF) | ((head[19] & 0xFF) << 8);
+            if (!elf)
+                error = Look.L("no es una biblioteca de Android (ELF)", "not an Android library (ELF)");
+            else if (head[4] != 2 || head[5] != 1 || machine != 183)
+                error = Look.L("es un ELF, pero no para arm64 (aarch64)", "an ELF, but not for arm64 (aarch64)");
+            else if (copied < MIN_GAME_LIB)
+                error = Look.L("es un código de prueba, no el del juego", "a test runtime, not the game's code");
+        } catch (Exception e) {
+            error = e.toString();
+        }
+        if (error == null && !tmp.renameTo(dst))
+            error = Look.L("no se pudo guardar en la carpeta de la app", "couldn't save it in the app's folder");
+        if (error != null)
+            tmp.delete();
+        final long bytes = copied;
+        jlog("game's code from " + uri + ": " + (error != null ? error : bytes + " bytes"));
+        if (error != null) {
+            final String err = name + ": " + error;
+            ui(() -> missingPage.codeStatus(-1, err));
+            return err;
+        }
+        ui(() -> missingPage.codeStatus(1, Look.L("Código del juego: listo (", "The game's code: ready (") + name + ", "
+            + String.format(Locale.US, "%.1f MB", bytes / 1048576.0) + ")"));
+        return null;
+    }
+
+    static boolean libLoaded;
+
+    /** The one flow, on its own thread: what the folder (or the single pick) holds, then the code, then the game's
+     *  files (an image through the runtime's installer, or an extracted disc copied and verified), then the game. */
+    void runImport(Uri tree, Uri libUri, Uri imageUri) {
+        current = this;
+        ui(() -> missingPage.progress(true, 0, Look.L("Buscando en la carpeta…", "Looking in the folder…"), false));
+        new Thread(() -> {
+            Uri lib = libUri, image = imageUri;
+            String libName = lib != null ? displayName(lib) : null, imageName = image != null ? displayName(image) : null;
+            String discRoot = null;
+            List<String[]> discFiles = new ArrayList<>();
+            try {
+                if (tree != null) {
+                    List<String[]> files = new ArrayList<>();  // {document id, relative path, size}
+                    list(tree, DocumentsContract.getTreeDocumentId(tree), "", files, 0);
+                    long bestSo = -1, bestIso = -1;
+                    for (String[] f : files) {
+                        String path = f[1], low = path.toLowerCase(Locale.US);
+                        long size = Long.parseLong(f[2]);
+                        String base = low.substring(low.lastIndexOf('/') + 1);
+                        if (low.endsWith(".so") && size > bestSo) {
+                            bestSo = size;
+                            lib = DocumentsContract.buildDocumentUriUsingTree(tree, f[0]);
+                            libName = path;
+                        } else if ((low.endsWith(".iso") || low.endsWith(".xiso")) && size > bestIso) {
+                            bestIso = size;
+                            image = DocumentsContract.buildDocumentUriUsingTree(tree, f[0]);
+                            imageName = path;
+                        } else if (base.equals("default.xex") && size == XEX_SIZE && discRoot == null)
+                            discRoot = path.contains("/") ? path.substring(0, path.lastIndexOf('/') + 1) : "";
+                    }
+                    if (discRoot != null)
+                        for (String[] f : files)
+                            if (f[1].startsWith(discRoot) && !f[1].toLowerCase(Locale.US).endsWith(".so")
+                                    && !f[1].toLowerCase(Locale.US).endsWith(".iso") && !f[1].toLowerCase(Locale.US).endsWith(".xiso"))
+                                discFiles.add(f);
+                    jlog("folder: " + files.size() + " files; code " + libName + ", image " + imageName + ", extracted disc "
+                        + (discRoot != null ? "'" + discRoot + "' (" + discFiles.size() + " files)" : "no"));
+                    if (lib == null && image == null && discRoot == null) {
+                        fail(Look.L("En la carpeta no hay una imagen del juego (.iso / .xiso), ni el disco extraído (default.xex), "
+                            + "ni el código (libspeedbreaker.so).", "The folder holds no game image (.iso / .xiso), no extracted disc "
+                            + "(default.xex) and no game's code (libspeedbreaker.so)."));
+                        return;
+                    }
+                }
+                if (lib != null && copyGameLib(lib, libName) != null) {
+                    fail(Look.L("El código del juego no sirve (arriba, en rojo).", "The game's code is no good (above, in red)."));
+                    return;
+                }
+                if (!codeReady()) {
+                    fail(Look.L("Falta el código del juego (libspeedbreaker.so): ponelo en la carpeta.",
+                        "The game's code (libspeedbreaker.so) is missing: put it in the folder."));
+                    return;
+                }
+                if (image == null && discRoot == null) {
+                    if (gameFilesInstalled()) {
+                        done();
+                        return;
+                    }
+                    ui(() -> missingPage.progress(false, -1, Look.L("Código listo. Falta la imagen del juego (.iso): importá la carpeta con ella.",
+                        "The code is ready. The game image (.iso) is missing: import the folder with it."), true));
+                    return;
+                }
+                if (!libLoaded) {
+                    System.load(gameLib().getAbsolutePath());
+                    libLoaded = true;
+                }
+                loggedTenth = -1;
+                String error;
+                if (image != null) {
+                    ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(image, "r");
+                    jlog("image " + imageName + ": " + pfd.getStatSize() + " bytes");
+                    error = nativeInstall(pfd.detachFd(), imageName);
+                } else {
+                    error = copyDisc(tree, discRoot, discFiles);
+                    if (error == null)
+                        error = nativeInstall(-1, "");
+                }
+                jlog("import result: " + (error == null || error.isEmpty() ? "ok" : error));
+                if (error != null && !error.isEmpty()) {
+                    final String err = error;
+                    ui(() -> missingPage.filesStatus(-1, Look.L("Archivos del juego: ", "The game's files: ") + err));
+                    fail(Look.L("No se pudo importar el juego: ", "The game couldn't be imported: ") + err);
+                    return;
+                }
+                done();
+            } catch (Throwable t) {
+                jlog("import: " + t);
+                fail(t.toString());
+            }
+        }, "nfsc-import").start();
+    }
+
+    void fail(String message) {
+        jlog("import failed: " + message);
+        ui(() -> missingPage.progress(false, -1, message, true));
+    }
+
+    /** Both there: the page says so and the game starts (a new process loads the code as the game). */
+    void done() {
+        jlog("import: the game is ready; starting it");
+        ui(() -> {
+            missingPage.filesStatus(1, Look.L("Archivos del juego: copiados y verificados", "The game's files: copied and verified"));
+            missingPage.progress(false, -1, Look.L("Listo: arrancando el juego…", "Done: starting the game…"), false);
+            missingPage.ready();
+        });
+        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(this::restartApp, 1500);
+    }
+
+    void restartApp() {
+        Intent i = getPackageManager().getLaunchIntentForPackage(getPackageName());
+        if (i != null) {
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+            startActivity(i);
+        }
+        Runtime.getRuntime().exit(0);
+    }
+
+    /** An extracted disc in the picked folder: its files copied into the game folder, the bar on the page. */
+    String copyDisc(Uri tree, String root, List<String[]> files) {
+        File dst = new File(getExternalFilesDir(null), "game/files");
+        long total = 0, done = 0;
+        for (String[] f : files)
+            total += Long.parseLong(f[2]);
+        byte[] buf = new byte[1 << 20];
+        long lastUi = 0;
+        try {
+            for (String[] f : files) {
+                String rel = f[1].substring(root.length());
+                File out = new File(dst, rel);
+                out.getParentFile().mkdirs();
+                Uri doc = DocumentsContract.buildDocumentUriUsingTree(tree, f[0]);
+                try (InputStream in = getContentResolver().openInputStream(doc); OutputStream o = new FileOutputStream(out)) {
+                    for (int n; (n = in.read(buf)) > 0; ) {
+                        o.write(buf, 0, n);
+                        done += n;
+                        long now = System.currentTimeMillis();
+                        if (now - lastUi > 200) {
+                            lastUi = now;
+                            final float fr = total > 0 ? (float) ((double) done / total) : 0;
+                            final String line = String.format(Locale.US, "%s %s · %d / %d MB", Look.L("Copiando", "Copying"), rel, done >> 20, total >> 20);
+                            installProgress(fr, line);
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            return e.toString();
+        }
+        return null;
     }
 
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request == REQ_GAME_LIB) {
+        if (request == REQ_GAME_LIB || request == REQ_FOLDER || request == REQ_IMAGE) {
             Uri uri = data != null ? data.getData() : null;
+            jlog("picked (" + Integer.toHexString(request) + "): " + (result == RESULT_OK && uri != null ? uri.toString() : "cancelled"));
             if (result == RESULT_OK && uri != null && missingPage != null)
-                importPickedLib(uri);
+                runImport(request == REQ_FOLDER ? uri : null, request == REQ_GAME_LIB ? uri : null, request == REQ_IMAGE ? uri : null);
             return;
         }
         int kind = request - 0x4E00;
@@ -391,6 +650,7 @@ public class NfscActivity extends SDLActivity {
             return;
         }
         String name = displayName(uri);
+        jlog("picked (kind " + kind + "): " + name + " " + uri);
         try {
             if (kind == PICK_ISO) {
                 ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r");
@@ -405,7 +665,8 @@ public class NfscActivity extends SDLActivity {
                 }
             } else
                 copyTree(uri);
-        } catch (Exception e) {
+        } catch (Throwable e) {
+            jlog("picked " + name + ": " + e);
             nativePicked(kind, -1, name, "", "", e.toString());
         }
     }
@@ -498,11 +759,22 @@ public class NfscActivity extends SDLActivity {
             }
             lp.preferredRefreshRate = hz > 0 ? Math.min(hz, 1000f) : 0;
             getWindow().setAttributes(lp);
-            Log.i(TAG, "refresh rate asked: " + hz + " Hz (mode " + best + ")");
+            jlog("refresh rate asked: " + hz + " Hz (mode " + best + ")");
         });
     }
 
     // The display's rate now (the mode our setRefreshRate asked for, once the system switched to it).
+    /** The battery's temperature (degrees C, the sticky battery broadcast), for the FPS counter; -1 unknown. */
+    public float batteryTemperature() {
+        try {
+            Intent b = registerReceiver(null, new android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            int t = b != null ? b.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, Integer.MIN_VALUE) : Integer.MIN_VALUE;
+            return t == Integer.MIN_VALUE ? -1f : t / 10f;
+        } catch (Exception e) {
+            return -1f;
+        }
+    }
+
     public float currentRefreshRate() {
         Display d = getWindowManager().getDefaultDisplay();
         return d != null ? d.getRefreshRate() : 0f;
@@ -557,18 +829,26 @@ public class NfscActivity extends SDLActivity {
         if (!pushed.isFile())
             return;
         File dst = gameLib(), tmp = new File(getFilesDir(), GAME_LIB + ".new");
+        // One already in the private folder that is newer (an IMPORTAR CODIGO import), or a full one when this is
+        // the test runtime, stays: the pushed file is old, and goes.
+        if (dst.isFile() && (dst.lastModified() > pushed.lastModified() || (pushed.length() < MIN_GAME_LIB && dst.length() >= MIN_GAME_LIB))) {
+            jlog("pushed " + pushed + " (" + pushed.length() + " bytes, " + new java.util.Date(pushed.lastModified())
+                + ") left out: the app's own is newer or the real one (" + dst.length() + " bytes)");
+            pushed.delete();
+            return;
+        }
         try (InputStream in = new FileInputStream(pushed); OutputStream out = new FileOutputStream(tmp)) {
             byte[] buf = new byte[1 << 20];
             for (int n; (n = in.read(buf)) > 0; )
                 out.write(buf, 0, n);
         } catch (Exception e) {
-            Log.e(TAG, "import " + pushed + ": " + e);
+            jlog("import " + pushed + ": " + e);
             tmp.delete();
             return;
         }
         if (tmp.renameTo(dst)) {
             pushed.delete();
-            Log.i(TAG, "imported " + dst + " (" + dst.length() + " bytes)");
+            jlog("imported " + dst + " (" + dst.length() + " bytes)");
         } else
             tmp.delete();
     }
@@ -581,11 +861,11 @@ public class NfscActivity extends SDLActivity {
     @Override
     protected String getMainSharedObject() {
         File lib = gameLib();
-        if (lib.isFile()) {
-            Log.i(TAG, "game: " + lib);
+        if (lib.isFile() && lib.length() >= MIN_GAME_LIB && gameFilesInstalled()) {
+            jlog("game: " + lib);
             return lib.getAbsolutePath();
         }
-        Log.i(TAG, "no " + GAME_LIB + ": the launcher");
+        jlog("no " + GAME_LIB + ": the launcher");
         return getApplicationInfo().nativeLibraryDir + "/libnfsc_launcher.so";
     }
 }

@@ -400,7 +400,11 @@ namespace install
         Result OpenImage(const fs::path& path, std::unique_ptr<DiscSource>& source, const OpenOptions& options)
         {
             auto image = std::make_shared<ImageFile>();
+#ifndef _WIN32
+            image->fd = options.fd >= 0 ? fcntl(options.fd, F_DUPFD_CLOEXEC, 0) : platform::OpenFile(path, kReadOnce);
+#else
             image->fd = platform::OpenFile(path, kReadOnce);
+#endif
             if (image->fd < 0)
                 return Fail(Error::NotFound, std::format("Cannot open {}: {}.", path.string(), strerror(errno)), path.string());
             platform::FileInfo st;
@@ -647,6 +651,8 @@ namespace install
     Result OpenDiscSource(const std::filesystem::path& path, std::unique_ptr<DiscSource>& source, const OpenOptions& options)
     {
         source.reset();
+        if (options.fd >= 0)
+            return OpenImage(path, source, options);  // (an open descriptor: an image, never a folder)
         std::error_code ec;
         fs::file_status status = fs::status(path, ec);
         if (status.type() == fs::file_type::not_found)

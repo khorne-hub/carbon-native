@@ -38,6 +38,8 @@ namespace port::jni
     void SetRefreshRate(float hz);
     // The display's rate now (Display.getRefreshRate; 0 without the activity).
     float CurrentRefreshRate();
+    // The battery's temperature in degrees C (Android's battery broadcast), or a negative value when unknown.
+    float BatteryTemperature();
     // How long before a refresh a frame must be queued to be shown on it
     // (Display.getPresentationDeadlineNanos; 0 without the activity).
     int64_t PresentationDeadlineNs();

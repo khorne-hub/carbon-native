@@ -23,9 +23,6 @@ import android.widget.TextView;
  * neon; Back or SALIR closes the app.
  */
 final class MissingPage extends FrameLayout {
-    final TextView gpu, xex, code;
-    final Light xexLight, codeLight;
-    final Button again, importLib;
 
     /** The carbon backdrop: a horizon of turquoise haze, a track's grid, streaks. */
     static final class Backdrop extends View {
@@ -110,7 +107,35 @@ final class MissingPage extends FrameLayout {
         return l;
     }
 
-    MissingPage(Activity a, Runnable retry, Runnable quit, Runnable pickLib) {
+    /** The import's bar: segments lit from the left, the tip glowing (Look's neon). */
+    static final class Bar extends View {
+        final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        float fraction = -1f;
+        Bar(Context c) { super(c); }
+        void set(float f) { fraction = f; invalidate(); }
+        @Override protected void onDraw(Canvas k) {
+            if (fraction < 0)
+                return;
+            int seg = 30;
+            float w = getWidth(), h = getHeight(), gap = Look.pt(getContext(), 3), sw = w / seg;
+            for (int i = 0; i < seg; i++) {
+                boolean lit = (i + 0.5f) / seg <= fraction;
+                p.setColor(lit ? Look.NEON : Look.alpha(Look.NEON, 0.14f));
+                p.setShadowLayer(lit ? h * 0.6f : 0, 0, 0, Look.NEON);
+                Path q = new Path();
+                float x0 = i * sw, x1 = x0 + sw - gap, sl = h * 0.35f;
+                q.moveTo(x0 + sl, 0); q.lineTo(x1 + sl, 0); q.lineTo(x1, h); q.lineTo(x0, h); q.close();
+                k.drawPath(q, p);
+            }
+        }
+    }
+
+    final TextView gpu, xex, code, line;
+    final Light xexLight, codeLight;
+    final Button folder, importLib, importIso, play;
+    final Bar bar;
+
+    MissingPage(Activity a, Runnable play, Runnable quit, Runnable pickFolder, Runnable pickLib, Runnable pickIso, Runnable shareLog) {
         super(a);
         setClickable(true);  // the surface under it gets no touches
         addView(new Backdrop(a), new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
@@ -124,7 +149,7 @@ final class MissingPage extends FrameLayout {
         head.addView(new Chevrons(a), new LinearLayout.LayoutParams(Look.pti(a, 46), Look.pti(a, 34)));
         LinearLayout titles = new LinearLayout(a);
         titles.setOrientation(LinearLayout.VERTICAL);
-        titles.addView(Look.hud(a, Look.L("Falta el código del juego", "The game's code is missing"), 32, Look.TEXT, true));
+        titles.addView(Look.hud(a, Look.L("Importá tu juego", "Import your game"), 32, Look.TEXT, true));
         titles.addView(Look.hud(a, Look.L("NFS Carbon · port Android · la app no trae nada del juego", "NFS Carbon · Android port · the app carries nothing of the game"),
                 13, Look.TEXT_DIM, false));
         head.addView(titles, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
@@ -136,7 +161,7 @@ final class MissingPage extends FrameLayout {
         body.setPadding(0, Look.pti(a, 14), 0, 0);
         page.addView(body, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
 
-        // Left: the steps and what is there.
+        // Left: the steps, what is there, the import's progress.
         ScrollView scroll = new ScrollView(a);
         scroll.setBackground(new Look.PlateDrawable(a, false));
         scroll.setPadding(Look.pti(a, 22), Look.pti(a, 14), Look.pti(a, 22), Look.pti(a, 14));
@@ -145,28 +170,27 @@ final class MissingPage extends FrameLayout {
         scroll.addView(steps);
         body.addView(scroll, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.35f));
         String[][] s = {
-            {"01", Look.L("En la PC", "On a PC"), Look.L("Armá el código del juego (libspeedbreaker.so) desde el default.xex de TU disco: Need for Speed: Carbon "
-                + "Collector's Edition de Xbox 360, USA. La herramienta: tools/build_game_code.sh <tu disco> --push.",
-                "Build the game's code (libspeedbreaker.so) from YOUR disc's default.xex: Need for Speed: Carbon Collector's Edition for "
-                + "Xbox 360, USA. The tool: tools/build_game_code.sh <your disc> --push.")},
-            {"02", Look.L("Al teléfono", "To the phone"), Look.L("Pasalo al teléfono (Descargas, Drive, un cable) y tocá IMPORTAR CÓDIGO DEL JUEGO: la app lo "
-                + "copia a su carpeta privada. También sirve copiarlo a Android/data/com.nfsc.native/files/ desde la PC.",
-                "Put it on the phone (Downloads, Drive, a cable) and tap IMPORT THE GAME'S CODE: the app copies it to its private folder. "
-                + "Copying it to Android/data/com.nfsc.native/files/ from a PC works too.")},
-            {"03", Look.L("Los archivos del disco", "The disc's files"), Look.L("Los 78 archivos extraídos van en .../files/game/files/, o importalos desde la app "
-                + "(ISO / XISO o carpeta) una vez que esté el código.",
-                "The 78 extracted files go in .../files/game/files/, or import them from the app (ISO / XISO or a folder) once the code is there.")},
+            {"01", Look.L("Una carpeta", "One folder"), Look.L("Poné en una carpeta del teléfono tu imagen del juego (.iso / .xiso, o el disco extraído) y el "
+                + "código del juego (libspeedbreaker.so, armado en la PC desde TU disco: Need for Speed: Carbon Collector's Edition, USA).",
+                "Put in a folder on the phone your game image (.iso / .xiso, or the extracted disc) and the game's code "
+                + "(libspeedbreaker.so, built on a PC from YOUR disc: Need for Speed: Carbon Collector's Edition, USA).")},
+            {"02", Look.L("Importar carpeta", "Import folder"), Look.L("Elegí esa carpeta: la app encuentra lo que hay, copia el código, copia y verifica los "
+                + "78 archivos del juego (unos 6 GB, varios minutos: mirá la barra).",
+                "Pick that folder: the app finds what is there, copies the code, copies and verifies the game's 78 files "
+                + "(about 6 GB, several minutes: watch the bar).")},
+            {"03", Look.L("A jugar", "Play"), Look.L("Al terminar, el juego arranca solo. Después podés borrar la carpeta: el juego ya no la usa.",
+                "When it's done, the game starts by itself. Then you can delete the folder: the game no longer uses it.")},
         };
         for (String[] st : s) {
             LinearLayout r = row(a);
             r.setGravity(Gravity.TOP);
-            r.setPadding(0, 0, 0, Look.pti(a, 12));
+            r.setPadding(0, 0, 0, Look.pti(a, 10));
             TextView n = Look.hud(a, st[0], 26, Look.NEON, true);
             r.addView(n, new LinearLayout.LayoutParams(Look.pti(a, 44), LinearLayout.LayoutParams.WRAP_CONTENT));
             LinearLayout t = new LinearLayout(a);
             t.setOrientation(LinearLayout.VERTICAL);
             t.addView(Look.hud(a, st[1], 15, Look.NEON, false));
-            t.addView(Look.text(a, st[2], 16, Look.TEXT));
+            t.addView(Look.text(a, st[2], 15, Look.TEXT));
             r.addView(t, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
             steps.addView(r);
         }
@@ -175,67 +199,101 @@ final class MissingPage extends FrameLayout {
         codeLight = new Light(a);
         codeLight.set(Look.WARM);
         l1.addView(codeLight, light(a));
-        code = Look.text(a, Look.L("Código del juego (libspeedbreaker.so): no está", "The game's code (libspeedbreaker.so): missing"), 16, Look.WARM_SOFT);
+        code = Look.text(a, Look.L("Código del juego (libspeedbreaker.so): no está", "The game's code (libspeedbreaker.so): missing"), 15, Look.WARM_SOFT);
         l1.addView(code, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         steps.addView(l1);
         LinearLayout l2 = row(a);
         xexLight = new Light(a);
+        xexLight.set(Look.AMBER);
         l2.addView(xexLight, light(a));
-        xex = Look.text(a, "default.xex: …", 16, Look.TEXT_DIM);
-        l2.addView(xex);
+        xex = Look.text(a, Look.L("Archivos del juego: todavía no están", "The game's files: not there yet"), 15, Look.TEXT_DIM);
+        l2.addView(xex, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         steps.addView(l2);
         LinearLayout l3 = row(a);
         Light gpuLight = new Light(a);
         gpuLight.set(Look.NEON);
         l3.addView(gpuLight, light(a));
-        gpu = Look.text(a, "GPU: …", 16, Look.TEXT_DIM);
+        gpu = Look.text(a, "GPU: …", 15, Look.TEXT_DIM);
         l3.addView(gpu);
         steps.addView(l3);
+        line = Look.text(a, "", 15, Look.NEON);
+        line.setPadding(0, Look.pti(a, 10), 0, Look.pti(a, 6));
+        steps.addView(line);
+        bar = new Bar(a);
+        steps.addView(bar, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 16)));
 
         // Right: the buttons.
         LinearLayout side = new LinearLayout(a);
         side.setOrientation(LinearLayout.VERTICAL);
         side.setPadding(Look.pti(a, 18), 0, 0, 0);
         body.addView(side, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
-        importLib = Look.button(a, Look.L("Importar código del juego (.so)", "Import the game's code (.so)"), true, false);
-        importLib.setOnClickListener(v -> pickLib.run());
-        side.addView(importLib, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 54)));
-        View gap = new View(a);
-        side.addView(gap, new LinearLayout.LayoutParams(1, Look.pti(a, 10)));
-        again = Look.button(a, Look.L("Volver a buscar", "Look again"), false, false);
-        again.setOnClickListener(v -> retry.run());
-        side.addView(again, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 50)));
-        TextView hint = Look.text(a, Look.L("Elegí libspeedbreaker.so donde lo hayas guardado (Descargas, Drive…). Copiado a mano: la app lo toma al abrirse otra vez.",
-                "Pick libspeedbreaker.so wherever you saved it (Downloads, Drive…). Copied by hand: the app takes it when it opens again."), 13, Look.TEXT_DIM);
-        hint.setPadding(Look.pti(a, 6), Look.pti(a, 8), 0, Look.pti(a, 18));
+        folder = Look.button(a, Look.L("Importar carpeta", "Import folder"), true, false);
+        folder.setOnClickListener(v -> pickFolder.run());
+        side.addView(folder, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 58)));
+        TextView hint = Look.text(a, Look.L("La carpeta con la imagen (.iso) y libspeedbreaker.so. O por separado:",
+                "The folder with the image (.iso) and libspeedbreaker.so. Or one at a time:"), 13, Look.TEXT_DIM);
+        hint.setPadding(Look.pti(a, 6), Look.pti(a, 8), 0, Look.pti(a, 8));
         side.addView(hint);
+        importLib = Look.button(a, Look.L("Solo el código (.so)", "Just the code (.so)"), false, false);
+        importLib.setOnClickListener(v -> pickLib.run());
+        side.addView(importLib, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 44)));
+        View gap = new View(a);
+        side.addView(gap, new LinearLayout.LayoutParams(1, Look.pti(a, 8)));
+        importIso = Look.button(a, Look.L("Solo la imagen (.iso)", "Just the image (.iso)"), false, false);
+        importIso.setOnClickListener(v -> pickIso.run());
+        side.addView(importIso, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 44)));
         View fill = new View(a);
         side.addView(fill, new LinearLayout.LayoutParams(1, 0, 1));
+        this.play = Look.button(a, Look.L("Jugar", "Play"), true, false);
+        this.play.setOnClickListener(v -> play.run());
+        this.play.setVisibility(View.GONE);
+        side.addView(this.play, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 54)));
+        View gap3 = new View(a);
+        side.addView(gap3, new LinearLayout.LayoutParams(1, Look.pti(a, 8)));
+        Button share = Look.button(a, Look.L("Compartir registro", "Share the log"), false, false);
+        share.setOnClickListener(v -> shareLog.run());
+        side.addView(share, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 46)));
+        View gap2 = new View(a);
+        side.addView(gap2, new LinearLayout.LayoutParams(1, Look.pti(a, 8)));
         Button exit = Look.button(a, Look.L("Salir", "Quit"), false, false);
         exit.setOnClickListener(v -> quit.run());
-        side.addView(exit, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 50)));
-        importLib.requestFocus();
+        side.addView(exit, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 46)));
+        folder.requestFocus();
     }
 
-    /** The import's state: copying (dim), ready (lit, the play button), or an error (warm). */
+    /** The code's light: copying (amber), ready (lit), or an error (warm). */
     void codeStatus(int state, String text) {
         code.setText(text);
         code.setTextColor(state == 1 ? Look.TEXT : state < 0 ? Look.WARM_SOFT : Look.TEXT_DIM);
         codeLight.set(state == 1 ? Look.NEON : state < 0 ? Look.WARM : Look.AMBER);
-        importLib.setEnabled(state != 0);
-        if (state == 1) {
-            again.setText(Look.L("JUGAR", "PLAY"));
-            again.requestFocus();
-        }
     }
 
-    /** The launcher's report: the GPU line, and whether default.xex is in the game folder. */
+    /** The game files' light. */
+    void filesStatus(int state, String text) {
+        xex.setText(text);
+        xex.setTextColor(state == 1 ? Look.TEXT : state < 0 ? Look.WARM_SOFT : Look.TEXT_DIM);
+        xexLight.set(state == 1 ? Look.NEON : state < 0 ? Look.WARM : Look.AMBER);
+    }
+
+    /** The import running (buttons off, the bar shown) or not; `text` the step (warm when `error`). */
+    void progress(boolean running, float fraction, String text, boolean error) {
+        folder.setEnabled(!running);
+        importLib.setEnabled(!running);
+        importIso.setEnabled(!running);
+        line.setText(text);
+        line.setTextColor(error ? Look.WARM_SOFT : Look.NEON);
+        bar.set(running ? Math.max(0f, fraction) : -1f);
+    }
+
+    /** Both there: PLAY (the game also starts by itself after an import). */
+    void ready() {
+        play.setVisibility(View.VISIBLE);
+        play.requestFocus();
+    }
+
+    /** The launcher's report: the GPU line. */
     void report(String gpuLine, boolean haveXex) {
         gpu.setText(gpuLine.replace("BC textures: NO", Look.L("texturas BC: no (se decodifican en la GPU)", "BC textures: no (decoded on the GPU)"))
                 .replace("BC textures: yes", Look.L("texturas BC: sí", "BC textures: yes")));
-        xex.setText(haveXex ? Look.L("default.xex: está en la carpeta del juego", "default.xex: in the game folder")
-                : Look.L("default.xex: todavía no está en la carpeta del juego", "default.xex: not in the game folder yet"));
-        xex.setTextColor(haveXex ? Look.TEXT : Look.TEXT_DIM);
-        xexLight.set(haveXex ? Look.NEON : Look.AMBER);
     }
 }
