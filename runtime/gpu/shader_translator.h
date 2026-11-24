@@ -78,6 +78,12 @@ namespace gpu
     // NFSMW_STRUCTURED_LOOPS=0/1 overrides).
     void SetStructuredLoopsDefault(bool on);
     bool StructuredLoops();
+    // Texture lookups kept finite (Adreno's default, NFSMW_SAFE_SAMPLING=0/1 overrides): a cube direction with an
+    // infinite or NaN component becomes +Z, a 3D coordinate's NaN 0, a LOD or bias NaN 0 and within +-32.
+    void SetSafeSamplingDefault(bool on);
+    // SM3 multiplies: 0 exact, 1 nan, 2 dot, 3 ieee (NFSMW_XMUL=exact|nan|dot|ieee overrides; see shader_translator.cpp).
+    void SetXmulDefault(int mode);
+    bool SafeSampling();
     uint32_t ScalarRegisters();
 
     // `ucode` is in host byte order (swap the guest's big-endian words first).

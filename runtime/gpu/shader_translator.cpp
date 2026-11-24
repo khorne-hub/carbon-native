@@ -13,6 +13,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <format>
 #include <set>
 
@@ -748,6 +749,8 @@ float xmul(float a, float b)
                     lod = "texLod + " + lod;
                 if (op.lod_bias() != 0.0f)
                     lod += std::format(" + {}", op.lod_bias());
+                if (SafeSampling())
+                    lod = "safeLod(" + lod + ")";
                 auto sample = [&](const std::string& texture, const std::string& coords) {
                     return computedLod ? std::format("texture({}, {}, {})", texture, coords, lod)
                                        : std::format("textureLod({}, {}, {})", texture, coords, lod);
@@ -778,6 +781,8 @@ float xmul(float a, float b)
                 {
                     out.texture3DMask |= 1u << slot;
                     std::string uvw = "vec3(" + coord(0) + ", " + coord(1) + ", " + coord(2) + ")";
+                    if (SafeSampling())
+                        uvw = "safeCoord3(" + uvw + ")";
                     value = sample(std::format("t3d_{}", slot), uvw);
                     break;
                 }
@@ -1202,6 +1207,21 @@ vec3 cubeDirection(vec3 c)
 
     void SetStructuredLoopsDefault(bool on) { s_structuredLoopsDefault.store(on, std::memory_order_relaxed); }
 
+    // Adreno (the Galaxy's 830) lost the device on the first frame of the garage, the car paint's pixel shader
+    // (ps_0ea0a34832cf8dac) among the hung draws and the only one whose skipping let it through: its environment
+    // cube lookup takes a direction built from 1/|2ma| (cubeop), infinite or NaN where the reflection vector is
+    // zero, and its 3D lookup a register LOD. Mali samples such lookups (some texel); kept finite there.
+    static std::atomic<bool> s_safeSamplingDefault{ false };
+    void SetSafeSamplingDefault(bool on) { s_safeSamplingDefault.store(on, std::memory_order_relaxed); }
+    bool SafeSampling()
+    {
+        static const int forced = [] {
+            const char* v = std::getenv("NFSMW_SAFE_SAMPLING");
+            return v && *v ? int(v[0] == '1') : -1;
+        }();
+        return forced >= 0 ? forced != 0 : s_safeSamplingDefault.load(std::memory_order_relaxed);
+    }
+
     bool StructuredLoops()
     {
         static const int forced = [] {
@@ -1265,6 +1285,103 @@ vec3 cubeDirection(vec3 c)
         return out;
     }
 
+    static std::atomic<int> s_xmulDefault{ 0 };
+    void SetXmulDefault(int mode) { s_xmulDefault.store(mode, std::memory_order_relaxed); }
+
+    namespace
+    {
+        // Android port (Mali): cheaper forms of the common code, chosen at start.
+        // NFSMW_XMUL: how Shader Model 3's multiply (0 * anything = +0) is kept.
+        //   exact (the default but on Mali, SetXmulDefault): both operands compared with zero, a select per product.
+        //   nan: the product, and 0 where it is NaN (0 * inf or a NaN operand): one compare a product.
+        //     Differs from exact only in a zero's sign (-0 for +0) and in NaN operands (0, not NaN).
+        //   dot (Mali's default): nan's for single products; dp4/dp3 as one dot() and only where that sum
+        //     is NaN the exact terms again (any 0 * inf inside it makes the dot NaN). Moto g06, a race at
+        //     25 %: the main pass ~19.9 -> 16.9 ms with the constants at fixed offsets.
+        //   ieee: plain products (measurement only: 0 * inf is NaN).
+        // NFSMW_VMEM_FLAG=0: vertex words check the draw's four snapshot ranges always, as before
+        //   (else only when the draw has snapshots, push constant flag 0x10).
+        int XmulMode()
+        {
+            static const int mode = [] {
+                const char* v = std::getenv("NFSMW_XMUL");
+                int m = s_xmulDefault.load(std::memory_order_relaxed);
+                if (v)
+                    m = std::strcmp(v, "nan") == 0 ? 1 : std::strcmp(v, "dot") == 0 ? 2 : std::strcmp(v, "ieee") == 0 ? 3 : 0;
+                if (m)
+                    fprintf(stderr, "[shaders] SM3 multiply: %s\n", m == 1 ? "nan" : m == 2 ? "dot" : "ieee");
+                return m;
+            }();
+            return mode;
+        }
+        bool VmemFlag()
+        {
+            static const bool on = [] { const char* v = std::getenv("NFSMW_VMEM_FLAG"); return !(v && v[0] == '0'); }();
+            return on;
+        }
+
+        void ReplaceOnce(std::string& g, const char* from, const std::string& to)
+        {
+            size_t at = g.find(from);
+            if (at != std::string::npos)
+                g.replace(at, std::strlen(from), to);
+        }
+
+        void ApplyMaliVariants(std::string& g, ShaderStage stage)
+        {
+            static const char* kExactVec = R"(vec4 xmul(vec4 a, vec4 b)
+{
+    vec4 r = a * b;
+    bvec4 zero = notEqual(vec4(equal(abs(a), vec4(0.0))) + vec4(equal(abs(b), vec4(0.0))), vec4(0.0));
+    return mix(r, vec4(0.0), zero);
+}
+float xmul(float a, float b)
+{
+    float r = a * b;
+    return (abs(a) == 0.0 || abs(b) == 0.0) ? 0.0 : r;
+}
+)";
+            const int mode = XmulMode();
+            if (mode == 1 || mode == 2)
+                ReplaceOnce(g, kExactVec, R"(vec4 xmul(vec4 a, vec4 b)
+{
+    vec4 r = a * b;
+    return mix(r, vec4(0.0), isnan(r));
+}
+float xmul(float a, float b)
+{
+    float r = a * b;
+    return isnan(r) ? 0.0 : r;
+}
+float xmulExact(float a, float b)
+{
+    float r = a * b;
+    return (abs(a) == 0.0 || abs(b) == 0.0) ? 0.0 : r;
+}
+)");
+            else if (mode == 3)
+                ReplaceOnce(g, kExactVec, R"(vec4 xmul(vec4 a, vec4 b) { return a * b; }
+float xmul(float a, float b) { return a * b; }
+)");
+            if (mode == 2)
+            {
+                ReplaceOnce(g, "float dp4(vec4 a, vec4 b) { float r = xmul(a.x, b.x) + xmul(a.y, b.y) + xmul(a.z, b.z) + xmul(a.w, b.w); return r; }",
+                    "float dp4(vec4 a, vec4 b) { float r = dot(a, b); if (isnan(r)) r = xmulExact(a.x, b.x) + xmulExact(a.y, b.y) + "
+                    "xmulExact(a.z, b.z) + xmulExact(a.w, b.w); return r; }");
+                ReplaceOnce(g, "float dp3(vec4 a, vec4 b) { float r = xmul(a.x, b.x) + xmul(a.y, b.y) + xmul(a.z, b.z); return r; }",
+                    "float dp3(vec4 a, vec4 b) { float r = dot(a.xyz, b.xyz); if (isnan(r)) r = xmulExact(a.x, b.x) + xmulExact(a.y, b.y) + "
+                    "xmulExact(a.z, b.z); return r; }");
+            }
+            if (stage == ShaderStage::Vertex && VmemFlag())
+                ReplaceOnce(g, R"(    uint a = byteAddress & 0x1FFFFFFFu;
+    for (int r = 0; r < 4; r++)
+)", R"(    uint a = byteAddress & 0x1FFFFFFFu;
+    if ((pc.flags & 0x10u) != 0u)
+    for (int r = 0; r < 4; r++)
+)");
+        }
+    }
+
     TranslatedShader TranslateShader(ShaderStage stage, const uint32_t* ucode, size_t dwordCount)
     {
         Translator t;
@@ -1281,6 +1398,7 @@ vec3 cubeDirection(vec3 c)
 
         std::string g = ShaderCommonGlsl();
         g += kHelpers;
+        ApplyMaliVariants(g, stage);
         g += std::format("#define R_COUNT {}\n", regCount);
         for (uint32_t n = 0; n < 32; n++)
         {
@@ -1321,6 +1439,22 @@ vec3 cubeDirection(vec3 c)
         else
             g += "vec4 o_depth = vec4(0.0);\nbool killed = false;\n";
         g += kStateHelpers;
+        if (SafeSampling())
+        {
+            const size_t at = g.find("vec3 cubeDirection(vec3 c)\n{");
+            if (at != std::string::npos)
+                g.replace(at, std::strlen("vec3 cubeDirection(vec3 c)"), "vec3 cubeDirectionRaw(vec3 c)");
+            g += R"(
+// (SafeSampling: Adreno.) A lookup with an infinite or NaN direction, coordinate or LOD hung the GPU.
+vec3 cubeDirection(vec3 c)
+{
+    vec3 d = cubeDirectionRaw(c);
+    return (any(isnan(d)) || any(isinf(d))) ? vec3(0.0, 0.0, 1.0) : d;
+}
+vec3 safeCoord3(vec3 c) { return mix(c, vec3(0.0), isnan(c)); }
+float safeLod(float l) { return isnan(l) ? 0.0 : clamp(l, -32.0, 32.0); }
+)";
+        }
         // Relative reads come from the same constants through the ring's
         // storage buffer: AMD's Windows driver reads a dynamically indexed
         // u.c[] inside per-pixel predicated blocks as if a0 were 0, which
