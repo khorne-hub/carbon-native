@@ -14,7 +14,8 @@
          expect the tag Android puts in the top byte of malloc's pointers on arm64.
          extractNativeLibs: libspeedbreaker.so (copied from the PC) is opened by path. -->
     <application android:label="@string/app_name"
-        android:icon="@android:drawable/sym_def_app_icon"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:allowBackup="false"
         android:theme="@style/AppTheme"
         android:hardwareAccelerated="true"

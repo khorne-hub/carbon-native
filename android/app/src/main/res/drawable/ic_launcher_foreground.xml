@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- nfsc-android: the icon (ours, nothing of the game's): a neon-turquoise rev gauge with a warm redline, its
+     needle up, two chevrons in its opening. Glows are wider strokes at low alpha under the lines. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- the glow -->
+    <path android:strokeColor="#3324F2DE" android:strokeWidth="8" android:strokeLineCap="round"
+        android:pathData="M37.03,72.97 A24,24 0 1,1 77.91,58.09" />
+    <path android:strokeColor="#33FF7040" android:strokeWidth="8" android:strokeLineCap="round"
+        android:pathData="M77.48,60.99 A24,24 0 0,1 70.97,72.97" />
+    <!-- the dial -->
+    <path android:strokeColor="#FF24F2DE" android:strokeWidth="3" android:strokeLineCap="round"
+        android:pathData="M37.03,72.97 A24,24 0 1,1 77.91,58.09" />
+    <path android:strokeColor="#FFFF7040" android:strokeWidth="3" android:strokeLineCap="round"
+        android:pathData="M77.48,60.99 A24,24 0 0,1 70.97,72.97" />
+    <path android:strokeColor="#FFD6FFFB" android:strokeWidth="1" android:strokeLineCap="round"
+        android:pathData="M37.03,72.97 A24,24 0 1,1 77.91,58.09" />
+    <!-- ticks -->
+    <path android:strokeColor="#CC24F2DE" android:strokeWidth="1.6" android:strokeLineCap="round"
+        android:pathData="M36.5,56L33.5,56M41.63,43.63L39.5,41.5M54,38.5L54,35.5M66.37,43.63L68.5,41.5" />
+    <!-- the needle and its hub -->
+    <path android:strokeColor="#4424F2DE" android:strokeWidth="6" android:strokeLineCap="round" android:pathData="M54,56L64,39" />
+    <path android:strokeColor="#FFD6FFFB" android:strokeWidth="2.4" android:strokeLineCap="round" android:pathData="M54,56L64,39" />
+    <path android:fillColor="#FF24F2DE" android:pathData="M54,56m-3.6,0a3.6,3.6 0 1,0 7.2,0a3.6,3.6 0 1,0 -7.2,0" />
+    <!-- two chevrons -->
+    <path android:strokeColor="#3324F2DE" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M45.5,67L50.5,72L45.5,77M53.5,67L58.5,72L53.5,77" />
+    <path android:strokeColor="#FF24F2DE" android:strokeWidth="2.4" android:strokeLineCap="round" android:strokeLineJoin="round"
+        android:pathData="M45.5,67L50.5,72L45.5,77M53.5,67L58.5,72L53.5,77" />
+</vector>

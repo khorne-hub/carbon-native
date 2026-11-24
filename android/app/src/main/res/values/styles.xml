@@ -1,6 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- nfsc-android: the window behind everything, before the first frame: the carbon black of our screens
+         (Look.VOID, port_palette.h's VOID_). -->
     <style name="AppTheme" parent="android:Theme.Black.NoTitleBar.Fullscreen">
-        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:windowBackground">@color/nfsc_void</item>
+        <item name="android:colorAccent">@color/nfsc_neon</item>
+        <item name="android:statusBarColor">@color/nfsc_void</item>
+        <item name="android:navigationBarColor">@color/nfsc_void</item>
     </style>
 </resources>

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- nfsc-android: the icon's backdrop (ours): carbon black, a turquoise horizon and a track's grid. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="linear" android:startX="0" android:startY="0" android:endX="0" android:endY="108"
+                android:startColor="#FF0B171B" android:endColor="#FF030607" />
+        </aapt:attr>
+    </path>
+    <path android:pathData="M0,70h108v8h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:type="linear" android:startX="0" android:startY="60" android:endX="0" android:endY="78"
+                android:startColor="#0024F2DE" android:endColor="#2E24F2DE" />
+        </aapt:attr>
+    </path>
+    <path android:strokeColor="#5524F2DE" android:strokeWidth="0.6"
+        android:pathData="M0,78H108M0,83H108M0,90H108M0,99H108M54,78L54,108M54,78L30,108M54,78L6,108M54,78L78,108M54,78L102,108M54,78L-18,108M54,78L126,108" />
+    <path android:strokeColor="#9924F2DE" android:strokeWidth="0.8" android:pathData="M0,78H108" />
+</vector>

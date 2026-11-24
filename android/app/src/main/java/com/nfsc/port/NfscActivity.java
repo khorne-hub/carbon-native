@@ -1,6 +1,7 @@
 // nfsc-android: SpeedBreaker: Carbon on Android. GPL-3.0-or-later (see COPYING).
 package com.nfsc.port;
 
+import android.app.Dialog;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
@@ -16,7 +17,9 @@ import android.system.Os;
 import android.util.Log;
 import android.view.Display;
 import android.view.Surface;
+import android.view.KeyEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
@@ -121,9 +124,85 @@ public class NfscActivity extends SDLActivity {
             }
         }
         fullscreen();
+        if (!hasGame)
+            showMissingPage();
     }
 
     boolean hasGame;
+    MissingPage missingPage;
+
+    /** No game code on the phone: our page over SDL's surface (the launcher only reports and waits). */
+    void showMissingPage() {
+        missingPage = new MissingPage(this, () -> {
+            // Look again: the app starts over in a new process, which takes a copied libspeedbreaker.so.
+            Intent i = getPackageManager().getLaunchIntentForPackage(getPackageName());
+            if (i != null) {
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
+                startActivity(i);
+            }
+            Runtime.getRuntime().exit(0);
+        }, this::finish);
+        addContentView(missingPage, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    /** The launcher (libnfsc_launcher.so, its thread): the GPU's line and whether default.xex is there; true: our page shows them. */
+    public boolean launcherInfo(String gpu, boolean haveXex) {
+        runOnUiThread(() -> {
+            if (missingPage != null)
+                missingPage.report(gpu, haveXex);
+        });
+        return !hasGame;
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (missingPage != null) {
+            // Our page's buttons take the pad and the keys (SDL would take them first); Back closes the app.
+            int key = event.getKeyCode();
+            if (key == KeyEvent.KEYCODE_BACK || key == KeyEvent.KEYCODE_BUTTON_B || key == KeyEvent.KEYCODE_ESCAPE) {
+                if (event.getAction() == KeyEvent.ACTION_UP)
+                    finish();
+                return true;
+            }
+            if (key == KeyEvent.KEYCODE_BUTTON_A && event.getAction() == KeyEvent.ACTION_UP) {
+                View f = getCurrentFocus();
+                if (f != null)
+                    f.performClick();
+                return true;
+            }
+            if (getWindow().superDispatchKeyEvent(event))
+                return true;
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    /** SDL's message boxes (the runtime's errors and notices) as our neon notice. */
+    @Override
+    protected void messageboxCreateAndShow(Bundle args) {
+        int flags = args.getInt("flags");
+        int[] buttonFlags = args.getIntArray("buttonFlags");
+        int[] buttonIds = args.getIntArray("buttonIds");
+        String[] texts = args.getStringArray("buttonTexts");
+        if (buttonFlags == null || buttonIds == null || texts == null || texts.length == 0) {
+            texts = new String[] {"OK"};
+            buttonIds = new int[] {0};
+            buttonFlags = new int[] {1};
+        }
+        Look.Choice[] choices = new Look.Choice[texts.length];
+        for (int i = 0; i < texts.length; i++) {
+            final int id = buttonIds[i];
+            boolean main = (buttonFlags[i] & 0x1) != 0 || texts.length == 1;  // SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT
+            choices[i] = new Look.Choice(texts[i], main, () -> {
+                synchronized (messageboxSelection) {
+                    messageboxSelection[0] = id;
+                    messageboxSelection.notify();
+                }
+            });
+        }
+        boolean warning = (flags & 0x30) != 0;  // SDL_MESSAGEBOX_ERROR, _WARNING
+        String title = args.getString("title");
+        Look.notice(this, title != null ? title : "NFS Carbon", args.getString("message"), warning, choices);
+    }
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {

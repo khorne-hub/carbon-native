@@ -1,11 +1,14 @@
 // nfsc-android: the launcher (libnfsc_launcher.so). GPL-3.0-or-later (see COPYING).
 //
 // SDLActivity runs it when the game's library (libspeedbreaker.so: the runtime with the code recompiled from the
-// player's own default.xex, built on a PC) isn't on the phone: a page that says the game is missing and where its
-// files go, with what the phone's GPU offers the renderer (Vulkan version, BC textures). Stays open until Back.
+// player's own default.xex, built on a PC) isn't on the phone. The page is the activity's (MissingPage.java, in the
+// app's neon look): this reports to it what the phone's GPU offers the renderer (Vulkan version, BC textures) and
+// whether default.xex is in the game folder, then waits for Back. Without the page (an older activity), it draws its
+// own plain page as before. Stays open until Back.
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <dlfcn.h>
+#include <jni.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -51,6 +54,34 @@ static void ProbeVulkan(void)
     SDL_Log("nfsc launcher: %s", g_gpu);
 }
 
+// The activity's page (NfscActivity.launcherInfo): true when it shows the report.
+static int ReportToPage(int haveXex)
+{
+    JNIEnv* env = (JNIEnv*)SDL_GetAndroidJNIEnv();
+    jobject activity = (jobject)SDL_GetAndroidActivity();
+    int shown = 0;
+    if (env && activity)
+    {
+        jclass cls = (*env)->GetObjectClass(env, activity);
+        jmethodID m = cls ? (*env)->GetMethodID(env, cls, "launcherInfo", "(Ljava/lang/String;Z)Z") : NULL;
+        if (m)
+        {
+            jstring gpu = (*env)->NewStringUTF(env, g_gpu);
+            shown = (*env)->CallBooleanMethod(env, activity, m, gpu, (jboolean)(haveXex != 0)) ? 1 : 0;
+            (*env)->DeleteLocalRef(env, gpu);
+        }
+        if ((*env)->ExceptionCheck(env))
+        {
+            (*env)->ExceptionClear(env);
+            shown = 0;
+        }
+        if (cls)
+            (*env)->DeleteLocalRef(env, cls);
+        (*env)->DeleteLocalRef(env, activity);
+    }
+    return shown;
+}
+
 static int Exists(const char* dir, const char* name)
 {
     char path[1024];
@@ -69,6 +100,20 @@ int main(int argc, char** argv)
         return 1;
     }
     ProbeVulkan();
+    {
+        const char* dir = SDL_getenv("NFSMW_GAME_DIR");
+        const int have = Exists(dir, "default.xex");
+        if (ReportToPage(have))
+        {
+            SDL_Log("nfsc launcher: no libspeedbreaker.so; the activity's page shows it (default.xex %s)", have ? "present" : "missing");
+            SDL_Event e;
+            for (int running = 1; running && SDL_WaitEvent(&e);)
+                if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_TERMINATING)
+                    running = 0;
+            SDL_Quit();
+            return 0;
+        }
+    }
     SDL_Window* window;
     SDL_Renderer* renderer;
     if (!SDL_CreateWindowAndRenderer("NFS Carbon", 0, 0, SDL_WINDOW_FULLSCREEN, &window, &renderer))

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- nfsc-android: the palette's anchors for the XML side (all of it: Look.java, port_palette.h). -->
+    <color name="nfsc_void">#FF04080A</color>
+    <color name="nfsc_neon">#FF24F2DE</color>
+</resources>
