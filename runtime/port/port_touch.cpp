@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // nfsc-android: the touch controls for racing and their editor (port_touch.h).
 #ifdef __ANDROID__
+#include <stdafx.h>
 #include "port_touch.h"
 #include "port_jni.h"
 #include "port_settings.h"
@@ -10,10 +11,12 @@
 #include <imgui.h>
 #include <imgui_internal.h>  // IM_PI
 #include <ui/ui.h>
+#include <kernel/memory.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -29,8 +32,14 @@ namespace port::touch
         {
             kUp = 0x0001, kDown = 0x0002, kLeft = 0x0004, kRight = 0x0008, kStart = 0x0010, kBack = 0x0020,
             kLS = 0x0040, kRS = 0x0080, kLB = 0x0100, kRB = 0x0200, kA = 0x1000, kB = 0x2000, kX = 0x4000, kY = 0x8000,
+            // Not XInput buttons (its 0x0400/0x0800 are unused): the right stick held up / down, which is how
+            // Carbon shifts gear (Merge turns them into the stick).
+            kRsUp = 0x0400, kRsDown = 0x0800,
         };
         enum class Kind : uint8_t { Steer, Gas, Brake, Button };
+        // Which screen a control belongs to: the race's, the menus' (the game's front end, or its pause menu
+        // during a race), or both.
+        enum Layer : uint8_t { kRace = 0, kMenu = 1, kBoth = 2 };
 
         struct Control
         {
@@ -43,6 +52,7 @@ namespace port::touch
             bool gasToo = false; // the combo: gas as well
             bool visible = true;
             float alpha = 1.0f;
+            uint8_t layer = kRace;
             // Live.
             SDL_FingerID finger = 0;
             bool held = false;
@@ -56,18 +66,42 @@ namespace port::touch
         std::vector<Control> Defaults()
         {
             return {
+                // The game's own default (Options > Controls, configuration 1): RT gas, LT brake/reverse, left
+                // stick steer, B nitrous, X speedbreaker, A handbrake, Y crew member, LB look back, RB change
+                // view, Back reset car, Start pause, right stick up/down shift, D-pad up engage event / shop,
+                // D-pad left world map.
                 { "steer", Kind::Steer, "VOLANTE", "STEER", 0.16f, 0.70f, 1.0f, 0 },
                 { "brake", Kind::Brake, "FRENO", "BRAKE", 0.745f, 0.74f, 1.0f, 0 },
                 { "gas", Kind::Gas, "ACELERADOR", "GAS", 0.885f, 0.70f, 1.0f, 0 },
-                { "nitro", Kind::Button, "NITRO", "NITRO", 0.885f, 0.33f, 1.0f, kA },
-                { "speedbreaker", Kind::Button, "SPEED", "SPEED", 0.745f, 0.40f, 0.9f, kB },
-                { "handbrake", Kind::Button, "F. MANO", "E-BRAKE", 0.615f, 0.80f, 0.9f, kX },
-                { "lookback", Kind::Button, "ATRÁS", "LOOK", 0.055f, 0.34f, 0.75f, kY },
-                { "camera", Kind::Button, "CÁMARA", "CAMERA", 0.945f, 0.10f, 0.7f, kBack },
-                { "pause", Kind::Button, "PAUSA", "PAUSE", 0.50f, 0.08f, 0.7f, kStart },
-                { "shiftup", Kind::Button, "CAMBIO +", "SHIFT +", 0.615f, 0.58f, 0.75f, kRB, false, false },
-                { "shiftdown", Kind::Button, "CAMBIO -", "SHIFT -", 0.505f, 0.66f, 0.75f, kLB, false, false },
-                { "combo", Kind::Button, "GAS+NITRO", "GAS+NITRO", 0.80f, 0.17f, 0.8f, kA, true, false },
+                { "nitro", Kind::Button, "NITRO", "NITRO", 0.885f, 0.33f, 1.0f, kB },
+                { "speedbreaker", Kind::Button, "SPEED", "SPEED", 0.745f, 0.40f, 0.9f, kX },
+                { "handbrake", Kind::Button, "F. MANO", "E-BRAKE", 0.615f, 0.80f, 0.9f, kA },
+                { "lookback", Kind::Button, "ATRÁS", "LOOK", 0.055f, 0.34f, 0.75f, kLB },
+                { "camera", Kind::Button, "CÁMARA", "CAMERA", 0.945f, 0.10f, 0.7f, kRB },
+                { "pause", Kind::Button, "PAUSA", "PAUSE", 0.50f, 0.08f, 0.7f, kStart, false, true, 1.0f, kBoth },
+                { "crew", Kind::Button, "EQUIPO", "CREW", 0.615f, 0.22f, 0.8f, kY },
+                { "engage", Kind::Button, "EVENTO", "EVENT", 0.385f, 0.08f, 0.7f, kUp },
+                { "map", Kind::Button, "MAPA", "MAP", 0.055f, 0.10f, 0.7f, kLeft },
+                { "reset", Kind::Button, "REINICIAR", "RESET", 0.615f, 0.08f, 0.7f, kBack, false, false },
+                { "shiftup", Kind::Button, "CAMBIO +", "SHIFT +", 0.615f, 0.58f, 0.75f, kRsUp, false, false },
+                { "shiftdown", Kind::Button, "CAMBIO -", "SHIFT -", 0.505f, 0.66f, 0.75f, kRsDown, false, false },
+                { "combo", Kind::Button, "GAS+NITRO", "GAS+NITRO", 0.80f, 0.17f, 0.8f, kB, true, false },
+                // The menus (the game's own buttons there: the D-pad to move, A accept, B back, X / Y / LB / RB /
+                // LT / RT what each screen's legend says).
+                { "up", Kind::Button, "ARRIBA", "UP", 0.13f, 0.46f, 0.85f, kUp, false, true, 1.0f, kMenu },
+                { "down", Kind::Button, "ABAJO", "DOWN", 0.13f, 0.80f, 0.85f, kDown, false, true, 1.0f, kMenu },
+                { "left", Kind::Button, "IZQUIERDA", "LEFT", 0.055f, 0.63f, 0.85f, kLeft, false, true, 1.0f, kMenu },
+                { "right", Kind::Button, "DERECHA", "RIGHT", 0.205f, 0.63f, 0.85f, kRight, false, true, 1.0f, kMenu },
+                { "a", Kind::Button, "A", "A", 0.865f, 0.80f, 0.85f, kA, false, true, 1.0f, kMenu },
+                { "b", Kind::Button, "B", "B", 0.945f, 0.63f, 0.85f, kB, false, true, 1.0f, kMenu },
+                { "x", Kind::Button, "X", "X", 0.785f, 0.63f, 0.85f, kX, false, true, 1.0f, kMenu },
+                { "y", Kind::Button, "Y", "Y", 0.865f, 0.46f, 0.85f, kY, false, true, 1.0f, kMenu },
+                { "lt", Kind::Button, "LT", "LT", 0.055f, 0.10f, 0.7f, 0, false, true, 1.0f, kMenu },
+                { "lb", Kind::Button, "LB", "LB", 0.165f, 0.10f, 0.7f, kLB, false, true, 1.0f, kMenu },
+                { "rb", Kind::Button, "RB", "RB", 0.835f, 0.10f, 0.7f, kRB, false, true, 1.0f, kMenu },
+                { "rt", Kind::Button, "RT", "RT", 0.945f, 0.10f, 0.7f, 0, false, true, 1.0f, kMenu },
+                // Back to the race's controls (when the pause menu was closed with its own Resume).
+                { "torace", Kind::Button, "A LA CARRERA", "TO THE RACE", 0.62f, 0.08f, 0.7f, 0, false, true, 1.0f, kMenu },
             };
         }
 
@@ -87,8 +121,7 @@ namespace port::touch
         float s_tilt = 0;            // degrees, the raw angle
         // A controller in use hides the controls (P().hideWithPad).
         uint64_t s_lastPad = 0, s_lastTouch = 1;
-        // The editor.
-        bool s_editing = false;
+        // The editor (s_editing: above).
         int s_selected = -1;
         SDL_FingerID s_dragFinger = 0;
         float s_dragDX = 0, s_dragDY = 0;
@@ -96,6 +129,33 @@ namespace port::touch
         bool s_barBottom = false, s_profilesRow = false;
         std::vector<std::string> s_profileList;
         int s_profileIndex = 0;
+
+        // The game's flow state (NFS: Carbon's GameFlowManager, 0x82C7B04C +32): 6 while racing (or driving in the
+        // career's world), anything else in the front end and the loading screens.
+        constexpr uint32_t kGameFlowState = 0x82C7B06C;
+        bool s_pauseMenu = false;     // PAUSA pressed during a race: the menus' controls until the race's come back
+        bool s_wasRacing = false;
+        int s_editLayer = kRace;      // the layer the editor shows
+        bool s_editing = false;
+
+        bool Racing()
+        {
+            if (!g_memory.base)
+                return false;
+            uint32_t v;
+            memcpy(&v, g_memory.base + kGameFlowState, 4);
+            return __builtin_bswap32(v) == 6;
+        }
+        int ActiveLayer() { return s_editing ? s_editLayer : (Racing() && !s_pauseMenu) ? kRace : kMenu; }
+        bool OnLayer(const Control& c)
+        {
+            const int l = ActiveLayer();
+            if (c.layer != kBoth && c.layer != l)
+                return false;
+            if (!std::strcmp(c.id, "torace"))
+                return s_editing || Racing();
+            return true;
+        }
 
         float W() { return ImGui::GetIO().DisplaySize.x; }
         float H() { return ImGui::GetIO().DisplaySize.y; }
@@ -181,8 +241,10 @@ namespace port::touch
                 else if (c.kind == Kind::Button)
                 {
                     buttons |= c.bits;
-                    if (c.gasToo)
+                    if (c.gasToo || !std::strcmp(c.id, "rt"))
                         gas = 1.0f;
+                    if (!std::strcmp(c.id, "lt"))
+                        brake = 1.0f;
                 }
             }
             s_buttons = buttons;
@@ -204,6 +266,10 @@ namespace port::touch
             }
             if (c.kind == Kind::Button && P().haptics)
                 jni::Vibrate(12);
+            if (!std::strcmp(c.id, "torace"))
+                s_pauseMenu = false;
+            else if (!std::strcmp(c.id, "pause") && Racing())
+                s_pauseMenu = !s_pauseMenu;  // Start pauses; again (the pause menu's own resume) gives the race back
         }
 
         void SteerFrom(Control& c, float px, SDL_FingerID f)  // s_mutex held
@@ -410,6 +476,53 @@ namespace port::touch
                 if (dir > 0)
                     pen.Line({ ImVec2(0.0f, 0.27f), ImVec2(0.0f, 0.83f) });
             }
+            else if (id == "up" || id == "down" || id == "left" || id == "right")
+            {
+                // A chevron the way it moves.
+                const float dx = id == "left" ? -1.0f : id == "right" ? 1.0f : 0.0f, dy = id == "up" ? -1.0f : id == "down" ? 1.0f : 0.0f;
+                const float px = -dy, py = dx;  // across
+                pen.Line({ ImVec2(-dx * 0.25f + px * 0.55f, -dy * 0.25f + py * 0.55f), ImVec2(dx * 0.35f, dy * 0.35f),
+                    ImVec2(-dx * 0.25f - px * 0.55f, -dy * 0.25f - py * 0.55f) });
+            }
+            else if (id == "torace")
+            {
+                // The wheel's rim and hub: back to driving.
+                pen.Circle(0.0f, 0.0f, 0.70f);
+                pen.Circle(0.0f, 0.0f, 0.18f);
+                pen.Line({ ImVec2(-0.70f, 0.0f), ImVec2(-0.18f, 0.0f) });
+                pen.Line({ ImVec2(0.18f, 0.0f), ImVec2(0.70f, 0.0f) });
+                pen.Line({ ImVec2(0.0f, 0.18f), ImVec2(0.0f, 0.70f) });
+            }
+            else if (id == "crew")
+            {
+                // Two helmets side by side: the crew member.
+                pen.Arc(-0.30f, 0.05f, 0.36f, -IM_PI, 0.0f);
+                pen.Line({ ImVec2(-0.66f, 0.05f), ImVec2(-0.66f, 0.42f), ImVec2(0.06f, 0.42f), ImVec2(0.06f, 0.05f) });
+                pen.Line({ ImVec2(-0.50f, 0.05f), ImVec2(-0.10f, 0.05f) });
+                pen.Arc(0.36f, -0.22f, 0.32f, -IM_PI * 0.95f, -IM_PI * 0.05f);
+                pen.Line({ ImVec2(0.68f, -0.22f), ImVec2(0.68f, 0.12f), ImVec2(0.22f, 0.12f) });
+                pen.Line({ ImVec2(-0.62f, 0.72f), ImVec2(0.62f, 0.72f) });
+            }
+            else if (id == "engage")
+            {
+                // A flag on a pole: engage the event (or enter the shop).
+                pen.Line({ ImVec2(-0.50f, 0.85f), ImVec2(-0.50f, -0.80f) });
+                pen.Line({ ImVec2(-0.50f, -0.75f), ImVec2(0.65f, -0.62f), ImVec2(0.30f, -0.30f), ImVec2(0.65f, 0.02f), ImVec2(-0.50f, 0.02f) });
+            }
+            else if (id == "map")
+            {
+                // A folded map with a pin.
+                pen.Line({ ImVec2(-0.80f, -0.55f), ImVec2(-0.28f, -0.75f), ImVec2(0.28f, -0.55f), ImVec2(0.80f, -0.75f), ImVec2(0.80f, 0.55f),
+                    ImVec2(0.28f, 0.75f), ImVec2(-0.28f, 0.55f), ImVec2(-0.80f, 0.75f) }, true);
+                pen.Line({ ImVec2(-0.28f, -0.75f), ImVec2(-0.28f, 0.55f) });
+                pen.Line({ ImVec2(0.28f, -0.55f), ImVec2(0.28f, 0.75f) });
+            }
+            else if (id == "reset")
+            {
+                // A circular arrow: put the car back on the road.
+                pen.Arc(0.0f, 0.05f, 0.62f, -IM_PI * 0.30f, IM_PI * 1.45f);
+                pen.Line({ ImVec2(0.20f, -0.78f), ImVec2(0.56f, -0.40f), ImVec2(0.04f, -0.26f) });
+            }
             else if (id == "combo")
             {
                 // Full gas and nitro: chevrons up beside a bolt.
@@ -418,7 +531,12 @@ namespace port::touch
                 pen.Line({ ImVec2(0.50f, -0.70f), ImVec2(0.18f, 0.06f), ImVec2(0.52f, 0.06f), ImVec2(0.22f, 0.74f) });
             }
             else
-                HudCentered(d, ImVec2(o.x - r, o.y - r), ImVec2(o.x + r, o.y + r), std::clamp(r / s * 0.26f, 10.0f, 18.0f), pal::Alpha(col, alpha), Label(c));
+            {
+                // A pad button's letters (A, B, X, Y, LB, RB, LT, RT): big, as on the pad; any other name small.
+                const size_t n = std::strlen(c.en);
+                const float size = n <= 2 ? std::clamp(r / s * (n == 1 ? 0.78f : 0.56f), 14.0f, 40.0f) : std::clamp(r / s * 0.26f, 10.0f, 18.0f);
+                HudCentered(d, ImVec2(o.x - r, o.y - r), ImVec2(o.x + r, o.y + r), size, pal::Alpha(col, alpha), Label(c));
+            }
         }
 
         // A label under a control, dark-edged (the editor's).
@@ -678,6 +796,8 @@ namespace port::touch
             for (size_t i = 0; i < s_controls.size(); i++)
             {
                 const Control& c = s_controls[i];
+                if (!OnLayer(c))
+                    continue;
                 DrawControl(d, c, (c.visible ? 1.0f : 0.35f) * std::max(c.alpha, 0.35f));
                 ImVec2 a, b;
                 Rect(c, a, b);
@@ -733,7 +853,13 @@ namespace port::touch
             snprintf(title, sizeof(title), "%s  ·  %s", L("EDITOR", "EDITOR"),
                 s_profilesRow ? L("perfiles", "profiles") : sel ? Label(*sel) : L("tocá un control y arrastralo", "touch a control and drag it"));
             Hud(ImGui::GetWindowDrawList(), ImVec2(ImGui::GetCursorScreenPos().x + 8 * s, ImGui::GetCursorScreenPos().y + 10 * s), 16, kText, title, 0.4f, 0.08f);
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + inner - 3 * bs.x - 12 * s);
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + inner - 4 * bs.x - 18 * s);
+            if (Button(s_editLayer == kRace ? L("Ver: menús", "Show: menus") : L("Ver: carrera", "Show: race"), bs))
+            {
+                s_editLayer = s_editLayer == kRace ? kMenu : kRace;
+                s_selected = -1;
+            }
+            ImGui::SameLine();
             if (Button(s_barBottom ? L("Barra arriba", "Bar up") : L("Barra abajo", "Bar down"), bs))
                 s_barBottom = !s_barBottom;
             ImGui::SameLine();
@@ -922,7 +1048,7 @@ namespace port::touch
                 for (Control& c : s_controls)
                 {
                     const bool wanted = pass == 0 ? c.kind == Kind::Button : pass == 1 ? (c.kind == Kind::Gas || c.kind == Kind::Brake) : c.kind == Kind::Steer;
-                    if (!wanted || !c.visible || c.held || !Hit(c, px, py, 0.15f))
+                    if (!wanted || !c.visible || !OnLayer(c) || c.held || !Hit(c, px, py, 0.15f))
                         continue;
                     if (c.kind == Kind::Steer && P().steer == Steer::Tilt)
                         continue;
@@ -1029,18 +1155,28 @@ namespace port::touch
             return;
         ImDrawList* d = ImGui::GetBackgroundDrawList();
         std::lock_guard lock(s_mutex);
+        // A race started or ended: its controls, and the pause menu's mode off.
+        if (const bool racing = Racing(); racing != s_wasRacing)
+        {
+            s_wasRacing = racing;
+            s_pauseMenu = false;
+        }
         StepFx();
         for (const Control& c : s_controls)
-            if (c.visible)
+            if (c.visible && OnLayer(c))
                 DrawControl(d, c, P().opacity * c.alpha);
     }
 
-    void Merge(uint16_t& buttons, float& lx, float&, float&, float&, float& lt, float& rt)
+    void Merge(uint16_t& buttons, float& lx, float&, float&, float& ry, float& lt, float& rt)
     {
         std::lock_guard lock(s_mutex);
         if (!P().touch || s_editing)
             return;
-        buttons |= s_buttons;
+        buttons |= s_buttons & ~uint16_t(kRsUp | kRsDown);
+        if (s_buttons & kRsUp)
+            ry = 1.0f;
+        else if (s_buttons & kRsDown)
+            ry = -1.0f;
         if (s_steerHeld || std::fabs(s_steerOut) > 0.001f || (P().steer == Steer::Tilt && s_any))
             lx = s_steerOut;
         lt = std::max(lt, s_brake);
