@@ -37,6 +37,7 @@
 // movie leaves a [movie] line: its frames by vblanks shown, and those held.
 #include <stdafx.h>
 #include <game/movie_pacing.h>
+#include "hfr_carbon.h"
 
 #include <cpu/guest_time.h>
 #include <kernel/function.h>
@@ -111,6 +112,14 @@ int64_t game::LastMovieFrameNs()
 PPC_FUNC(sub_826E31B0)
 {
     auto& s = s_state;
+    // Smooth Motion (game/carbon/hfr.cpp): an in-between picture's swap goes
+    // out at once. Nothing changes while it is off (every run until Carbon's
+    // hooks are connected).
+    {
+        uint32_t a = ctx.r3.u32;
+        hfr::carbon::SwapCallback(base, a);
+        ctx.r3.u64 = a;
+    }
     const uint32_t arg = ctx.r3.u32;
     const uint32_t device = PPC_LOAD_U32(PPC_LOAD_U32(kDevicePointer));
     const int64_t now = NowNs();

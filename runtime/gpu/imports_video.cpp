@@ -8,6 +8,9 @@
 #include <kernel/function.h>
 #include <kernel/vmem.h>
 #include <game/hfr.h>
+#ifdef SB_GAME_CARBON
+#include <game/carbon/hfr_carbon.h>
+#endif
 #include <report/report.h>
 #include "command_processor.h"
 
@@ -139,6 +142,10 @@ void VdSwap(be<uint32_t>* buffer, be<uint32_t>* fetch, void* unk2, void* unk3, v
     // picture's fraction: shown that much of a vblank before a real one.
     const bool between = hfr::InBetween();
     const float own = between ? 0.0f : hfr::OwnFraction();
+#ifdef SB_GAME_CARBON
+    // NFS: Carbon: the swap callback makes an in-between picture's swap immediate (game/carbon/hfr.cpp).
+    hfr::carbon::NoteSwapRecorded(frontVirtual, between);
+#endif
     // On a grid that isn't a multiple of 60 Hz, also the refresh it is for.
     const int64_t target = hfr::PictureTarget();
     const uint32_t count = target ? 8 : between || own > 0.0f ? 6 : 4;

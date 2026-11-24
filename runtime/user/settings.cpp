@@ -3,6 +3,9 @@
 #include <user/paths.h>
 #include <game/game_info.h>
 #include <game/language.h>  // Settings > Game > Language: the languages
+#ifdef SB_GAME_CARBON
+#include <game/carbon/hfr_carbon.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -131,7 +134,7 @@ namespace settings
         // Smooth Motion (game/hfr.cpp) hooks Most Wanted's frame: not offered
         // for NFS: Carbon (game/carbon/hfr.cpp keeps it off).
 #ifdef SB_GAME_CARBON
-        constexpr bool kSmoothMotionHidden = true;
+        constexpr bool kSmoothMotionHidden = !hfr::carbon::kHooksReady;  // nfsc-120: shown once Carbon's hooks are connected
 #else
         constexpr bool kSmoothMotionHidden = false;
 #endif

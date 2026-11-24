@@ -20,13 +20,24 @@
 // 120 Hz, the presenter's refresh fit); 30 is the runtime's own 30 (one guest
 // vblank every other refresh, two steps a frame, the speed kept); no cap turns
 // V-Sync off (the newest picture at once; still 60 a second from the game).
-// HighRateReady() is where Smooth Motion for Carbon plugs in.
+// Smooth Motion for Carbon (game/carbon/hfr.cpp, nfsc-120): its core and the
+// presenter's side are in; the hooks into the game's code are connected once
+// they are found in the XEX (game/carbon/hfr_carbon.h, SB_CARBON_HFR_HOOKS).
+// Then a target above 60 (not "no cap": that has no V-Sync to time pictures
+// by) turns it on: the setting is read at launch (D3D's command buffers are
+// sized for it then), so it applies from the next start. Each step is then
+// drawn as often as the display shows pictures between two guest vblanks:
+// 2 at 120 Hz (the guest vblank locked to every 2nd refresh, timed by the
+// driver's reports, VK_GOOGLE_display_timing), 1-2 at 90 Hz (its grid); 144
+// Hz isn't offered (SteamOS measured it uneven), so 144 shows 60 pictures.
 #ifdef __ANDROID__
 #include "port.h"
 #include "port_fps.h"
 #include "port_jni.h"
 #include "port_settings.h"
 
+#include <game/hfr.h>
+#include <game/carbon/hfr_carbon.h>
 #include <user/settings.h>
 
 #include <cstdio>
@@ -40,7 +51,7 @@ namespace port::fps
 {
     bool HighRateReady()
     {
-        return false;  // phase 2: Smooth Motion for Carbon (game/carbon/hfr.cpp)
+        return hfr::carbon::kHooksReady;  // phase 2: Carbon's hooks (game/carbon/hfr_carbon.h)
     }
 
     void Apply()
@@ -54,13 +65,20 @@ namespace port::fps
         const bool vsync = fps != 0;
         if (settings::GetBool(settings::Id::VSync) != vsync)
             settings::Set(settings::Id::VSync, vsync ? 1.0 : 0.0);
+        // Smooth Motion above 60 (from the next start), where it is connected.
+        const bool smooth = fps > 60 && HighRateReady();
+        if (settings::GetBool(settings::Id::SmoothMotion) != smooth)
+            settings::Set(settings::Id::SmoothMotion, smooth ? 1.0 : 0.0);
         // The display: the chosen rate (0: the fastest it has), or 60.
         const float hz = fps == 0 ? 1000.0f : fps > 60 ? float(fps) : 60.0f;
         jni::SetRefreshRate(hz);
         jni::SetSustained(P().sustained);
         jni::KeepScreenOn(P().keepOn);
         fprintf(stderr, "[port] frame rate: target %s; the game draws %d a second%s; display asked for %s\n",
-            fps > 0 ? std::to_string(fps).c_str() : fps < 0 ? "auto" : "no cap", game ? game : 60, fps > 60 && !HighRateReady() ? " (Smooth Motion for Carbon: phase 2)" : "",
+            fps > 0 ? std::to_string(fps).c_str() : fps < 0 ? "auto" : "no cap", game ? game : 60,
+            fps > 60 && !HighRateReady() ? " (Smooth Motion for Carbon: its hooks, phase 2)"
+            : smooth && !hfr::Enabled() ? ", Smooth Motion from the next start"
+            : hfr::Enabled() ? ", and up to as many pictures as the display shows with Smooth Motion" : "",
             fps == 0 ? "its fastest rate" : std::to_string(int(hz)).append(" Hz").c_str());
     }
 }

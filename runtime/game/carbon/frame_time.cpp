@@ -47,6 +47,7 @@
 #include <stdafx.h>
 #include <game/frame_time.h>
 #include <game/whole_vblanks.h>
+#include "hfr_carbon.h"
 
 #include <kernel/function.h>
 #include <video/presenter.h>
@@ -67,6 +68,9 @@ namespace
     }();
     std::atomic<uint64_t> s_frames{ 0 }, s_snapped{ 0 }, s_noStep{ 0 }, s_multiStep{ 0 };
     std::atomic<uint64_t> s_clock{ 0 };  // game time handed to the frames (ms, 16.16)
+    // World steps run since launch (each frame's k): Smooth Motion's step
+    // count (game/carbon/hfr.cpp; Most Wanted reads its stepper's).
+    std::atomic<uint32_t> s_worldSteps{ 0 };
     // NFSMW_GAME_TIME_LOG=<file>: one line per frame, written when the next
     // one starts: its measured ms, guest vblanks, whether it was given whole
     // vblanks, the world steps it ran (-1: no world; 0: below one step), how
@@ -99,6 +103,11 @@ namespace
     {
         return vblankMs >= 1000.0 / video::RefreshFit::kMaxHz && vblankMs <= 1000.0 / video::RefreshFit::kMinHz;
     }
+}
+
+namespace hfr::carbon
+{
+    uint32_t WorldSteps() { return s_worldSteps.load(std::memory_order_relaxed); }
 }
 
 namespace game
@@ -194,6 +203,7 @@ void WorldStepCount(PPCRegister& r11, PPCRegister& f0)
     }
     int32_t k = std::clamp(int32_t(r11.u32), 1, 8);  // the game's own bounds, applied next
     s_line.steps = k;
+    s_worldSteps.fetch_add(uint32_t(k), std::memory_order_relaxed);
     if (k >= 2)
         s_multiStep.fetch_add(1, std::memory_order_relaxed);
 }

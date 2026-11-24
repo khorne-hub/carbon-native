@@ -12,6 +12,8 @@
 #include <stdafx.h>
 #include "light_trails.h"
 #include <game/frame_time.h>
+#include <game/hfr.h>
+#include "hfr_carbon.h"
 
 #include <kernel/function.h>
 
@@ -95,7 +97,11 @@ namespace
                 s_lastPruneMs = ms;
             }
             History& h = s_cars[info];
-            h.Add(ms, now);
+            // Smooth Motion (game/carbon/hfr.cpp): an in-between picture draws a
+            // blended pose at the frame's game time; only the real picture's pose
+            // goes into the history (the ring itself is put back), as Most Wanted's.
+            if (!hfr::InBetween())
+                h.Add(ms, now);
             fill = FillFor(h, ms);
         }
         if (fill.hasMiddle)
@@ -116,6 +122,14 @@ namespace
 
 PPC_FUNC(sub_8216DB60)
 {
+    // NFSMW_HFR_PROBE=1 (game/carbon/hfr.cpp): where the cars' matrices as drawn are, and what writes them.
+    static const bool probe = [] { const char* v = std::getenv("NFSMW_HFR_PROBE"); return v && v[0] == '1'; }();
+    if (probe)
+    {
+        if (static_cast<uint32_t>(ctx.lr) == ct::kRingWriteReturn)
+            hfr::carbon::ProbeRingWrite(base, ctx.r30.u32, ctx.r4.u32);
+        hfr::carbon::ProbeMatrixCopy(base, static_cast<uint32_t>(ctx.lr), ctx.r3.u32, ctx.r4.u32);
+    }
     if (s_enabled && static_cast<uint32_t>(ctx.lr) == ct::kRingWriteReturn)
         RingWrite(ctx, base);
     __imp__sub_8216DB60(ctx, base);

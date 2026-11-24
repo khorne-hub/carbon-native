@@ -1,31 +1,804 @@
 // SpeedBreaker runtime. GPL-3.0-or-later (see COPYING).
 //
-// NFS: Carbon has no Smooth Motion (game/hfr.h): Most Wanted's
-// (game/hfr.cpp) hooks Most Wanted's frame, render entry and world stepper,
-// none of which carries over (Carbon's stepper counts seconds:
-// game/carbon/frame_time.cpp). Off for every run, so the engine's callers
-// (the renderer's Auto, the command processor's frame costs, the
-// presenter's grid, the vblank's picture target) take their 60-pictures
-// path, and Settings > Display doesn't show the row (user/settings.cpp).
+// nfsc-android: Smooth Motion for NFS: Carbon (game/hfr.h), Most Wanted's
+// (game/hfr.cpp) on Carbon. The game-independent part is in
+// game/carbon/hfr_core.h; the hooks into Carbon's code are listed in
+// game/carbon/hfr_carbon.h and compiled only once they are found in the XEX
+// (SB_CARBON_HFR_HOOKS, phase 2). Until then hfr::Enabled() is false for every
+// run, so the engine's callers (the renderer's Auto, the command processor's
+// frame costs, the presenter's grid, the vblank's picture target) take their
+// 60-pictures path, exactly as with upstream's stub.
+//
+// The frame (Carbon: sub_82452D78) steps the world, updates the cameras and
+// the cars' render copies, then calls the render entry. For an in-between
+// picture at fraction t (Begin/EndInBetween around one more call of the
+// render entry, before the real one):
+//   - each car's matrix as drawn is blended t of the way from before this
+//     frame's update to after it; each camera of the last real picture from
+//     that pose to its current one, its FOV too; each particle from where it
+//     was at the last step. Views derived from those follow by themselves;
+//   - what every render changes is put back afterwards (Addresses::perRender:
+//     the render's clock, the eye adaptation, the cameras' own history, the
+//     particle buffers' gate, the trail rings), so the real picture is drawn
+//     exactly as at 60. Where the game renders on two threads the in-between
+//     picture's state is put back only once its passes have been played
+//     (WaitPlayed), as the game's next frame would wait;
+//   - its swap waits for no guest vblank (SwapCallback), so the guest vblank,
+//     the game's frame clock, still releases one swap a step: the real one.
+// A frame that runs no world step (or several: a hitch) draws no in-between
+// picture; the load check (hfr_core.h LoadCheck) drops to an even 60 when
+// two pictures a step don't fit, and comes back.
+//
+// NFSMW_HFR=1 (or Settings > Smooth Motion; on Android, a target above 60
+// in our frame-rate menu): on, where the hooks are connected. Diagnostics, as
+// Most Wanted's: NFSMW_HFR_PICTURES=<2-4>, NFSMW_HFR_FRACTIONS=<list>,
+// NFSMW_HFR_BLEND=0|cars|cameras|particles, NFSMW_HFR_LOAD=0,
+// NFSMW_HFR_SKIP=<passes>, NFSMW_HFR_LITE=<passes>, NFSMW_HFR_RENDER2=1,
+// NFSMW_HFR_SECONDARY/PRIMARY=<n>, NFSMW_HFR_STALE_LUMINANCE=0;
+// NFSMW_HFR_PROBE=1 (no hooks needed): logs where Carbon keeps the car's
+// matrix as drawn and which function writes it (phase 2's first run).
 #include <stdafx.h>
 #include <game/hfr.h>
+#include <game/frame_time.h>
+#include "hfr_carbon.h"
+
+#include <kernel/function.h>
+#include <kernel/write_watch.h>
+#include <user/settings.h>
+#include <ui/ui.h>
+#include <cpu/guest_time.h>
+#include <video/presenter.h>
+#include <video/vblank_lock.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_set>
+#include <vector>
+
+namespace
+{
+    namespace core = hfr::core;
+    namespace hc = hfr::carbon;
+    using hc::kAddr;
+
+    bool s_enabled = false;
+    bool s_render2 = false;
+    const bool s_probe = [] { const char* v = std::getenv("NFSMW_HFR_PROBE"); return v && v[0] == '1'; }();
+    const int s_forcedPictures = [] {
+        const char* v = std::getenv("NFSMW_HFR_PICTURES");
+        const int n = v ? std::atoi(v) : 0;
+        return n >= 2 && n <= 4 ? n : 0;
+    }();
+    // NFSMW_HFR_FRACTIONS="<f>,<f>|<f>|...": the fractions each step draws, in turn (DIAGNOSTIC).
+    const std::vector<std::vector<float>> s_forcedFractions = [] {
+        std::vector<std::vector<float>> out;
+        if (const char* v = std::getenv("NFSMW_HFR_FRACTIONS"))
+        {
+            std::vector<float> step;
+            for (const char* p = v; *p;)
+            {
+                char* end = nullptr;
+                const float f = std::strtof(p, &end);
+                if (end == p)
+                    break;
+                if (f > 0.0f && f <= 1.0f && step.size() < 4)
+                    step.push_back(f);
+                p = end;
+                if (*p == ',')
+                    p++;
+                else if (*p == '|' || !*p)
+                {
+                    if (!step.empty())
+                        out.push_back(step);
+                    step.clear();
+                    if (*p)
+                        p++;
+                }
+            }
+            if (!step.empty())
+                out.push_back(step);
+        }
+        return out;
+    }();
+    const core::BlendWhat s_blend = [] {
+        const char* v = std::getenv("NFSMW_HFR_BLEND");
+        const bool all = !v || std::strcmp(v, "1") == 0;
+        return core::BlendWhat{ all || (v && !std::strcmp(v, "cars")), all || (v && !std::strcmp(v, "cameras")),
+            all || (v && !std::strcmp(v, "particles")) };
+    }();
+    const bool s_loadCheck = [] { const char* v = std::getenv("NFSMW_HFR_LOAD"); return !(v && v[0] == '0'); }();
+#if defined(__APPLE__)
+    constexpr bool kApple = true;
+#else
+    constexpr bool kApple = false;
+#endif
+    // Passes an in-between picture leaves out: the luminance measurement
+    // always (its reading is the last real one's anyway), the lite set while
+    // full ones are too heavy (the environment map and the mirror; the shadow
+    // maps kept: half a step old, the car's own shadow flickered on the Deck).
+    // Only the passes whose hooks are connected can be left out.
+    constexpr uint32_t kSkippable = 0
+#ifdef SB_CARBON_HFR_SHADOW_PASS
+        | core::kSkipShadow
+#endif
+#ifdef SB_CARBON_HFR_MIRROR_PASS
+        | core::kSkipMirror
+#endif
+#ifdef SB_CARBON_HFR_ENV_PASS
+        | core::kSkipEnv
+#endif
+#ifdef SB_CARBON_HFR_LUM_MEASURE
+        | core::kSkipLum
+#endif
+        ;
+    const uint32_t s_forcedSkip = [] { const char* v = std::getenv("NFSMW_HFR_SKIP"); return (v ? core::ParseSkip(v) : uint32_t(core::kSkipLum)) & kSkippable; }();
+    const uint32_t s_liteSkip = [] {
+        const char* v = std::getenv("NFSMW_HFR_LITE");
+        return (v ? core::ParseSkip(v) : uint32_t(kApple ? core::kSkipShadow | core::kSkipEnv | core::kSkipMirror : core::kSkipEnv | core::kSkipMirror)) & kSkippable;
+    }();
+    std::atomic<uint32_t> s_activeSkip{ 0 };
+    std::atomic<uint64_t> s_skipped[4];
+
+    // Set by the main loop thread around an in-between picture; read by the
+    // render thread too (its swap: VdSwap, and the swap callback's FIFO).
+    std::atomic<bool> s_inBetween{ false };
+    std::atomic<float> s_fraction{ 0.0f };
+    std::atomic<float> s_ownFraction{ 0.0f };
+    std::atomic<int64_t> s_target{ 0 };
+    int64_t s_targets[4] = {};
+
+    // Main loop thread only.
+    core::Poses s_poses{ hc::kLayout };
+    core::Journal s_journal;
+    std::unordered_set<uint32_t> s_savedCameras;
+    core::BlendStats s_blendStats;
+    core::Fractions s_fractions;
+    core::Overruns s_overruns;
+    uint32_t s_step = 0, s_lastRealStep = 0, s_threadedFrames = 0;
+    bool s_lastDrewBetween = false;
+    struct Stats
+    {
+        uint64_t frames = 0, skippedNoStep = 0, skippedSteps = 0, skippedStart = 0, skippedLoad = 0, settles = 0, ownPictures = 0, threaded = 0,
+                 waitTimeouts = 0;
+        double waitMs = 0, waitMaxMs = 0, waitBeforeMs = 0;
+    } s_stats;
+
+    core::LoadCheck s_load;
+    constexpr int64_t kCutHoldNs = core::LoadCheck::kCutHoldNs;
+
+    int64_t SteadyNs()
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    core::Mem M(uint8_t* base) { return core::Mem{ base }; }
+
+    // Wait for the render thread to have played the frame it is playing
+    // (its passes, its end-of-frame pass and its Present), as the game's next
+    // frame does (game/hfr.cpp WaitPlayed: saving or blending before it has
+    // finished put the real pictures one exposure behind the in-between ones).
+    void WaitPlayed(uint8_t* base, bool before)
+    {
+        if (!kAddr.renderThreaded || !PPC_LOAD_U32(kAddr.renderThreaded))
+            return;
+        if (!before)
+            s_stats.threaded++;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int spins = 0; kAddr.framePlaying && PPC_LOAD_U32(kAddr.framePlaying) == 1; spins++)
+        {
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (ms > 10'000.0)
+            {
+                s_stats.waitTimeouts++;
+                fprintf(stderr, "[hfr] render thread still playing after 10 s: going on without it\n");
+                break;
+            }
+            if (spins < 64)
+                std::this_thread::yield();
+            else
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        (before ? s_stats.waitBeforeMs : s_stats.waitMs) += ms;
+        if (!before)
+            s_stats.waitMaxMs = std::max(s_stats.waitMaxMs, ms);
+    }
+
+    void SavePerRender(uint8_t* base, core::Journal& j)
+    {
+        for (const auto& r : kAddr.perRender)
+            j.Save(M(base), r.address, r.bytes);
+    }
+
+    void BeginInBetween(uint8_t* base, float t)
+    {
+        WaitPlayed(base, true);
+        s_journal.Clear();
+        s_savedCameras.clear();
+        SavePerRender(base, s_journal);
+        s_poses.Between(M(base), t, s_step, s_journal, s_savedCameras, s_blend, s_blendStats);
+        // RenderFlares writes each car's trail ring once a render.
+        if (kAddr.carInfo != 0 && kAddr.trailRingBytes != 0)
+            s_poses.ForEachCarAt(s_step, [&](uint32_t object) {
+                if (const uint32_t info = PPC_LOAD_U32(object + kAddr.carInfo))
+                    s_journal.Save(M(base), info + kAddr.trailRing, kAddr.trailRingBytes);
+            });
+        s_fraction.store(t, std::memory_order_relaxed);
+        s_inBetween.store(true, std::memory_order_release);
+    }
+
+    void EndInBetween(uint8_t* base)
+    {
+        WaitPlayed(base, false);
+        s_journal.RestoreAll(M(base));
+        s_savedCameras.clear();
+        s_inBetween.store(false, std::memory_order_release);
+        s_fraction.store(0.0f, std::memory_order_relaxed);
+    }
+
+    void BeginOwn(uint8_t* base, float t)
+    {
+        WaitPlayed(base, true);
+        s_poses.BeginOwn(M(base), t, s_step, s_blend);
+        s_stats.ownPictures++;
+        s_ownFraction.store(t, std::memory_order_release);
+    }
+
+    void EndOwn(uint8_t* base)
+    {
+        WaitPlayed(base, false);
+        s_poses.EndOwn(M(base));
+        s_ownFraction.store(0.0f, std::memory_order_release);
+    }
+
+    // Cuts (our settings open or just closed, a resume from suspension, a
+    // refresh grid measured anew): an even 60 until the timing holds again.
+    void CheckCuts()
+    {
+        if (kApple)
+            return;
+        static bool settingsWere = false, gridWas = false;
+        static int64_t resumeSeen = 0;
+        const bool settings = ui::SettingsOpen();
+        const int64_t resumed = guesttime::LastResumeNs();
+        double gp = 0;
+        int64_t gg = 0;
+        const bool grid = video::HfrGrid(gp, gg);
+        if (settings || settings != settingsWere || resumed != resumeSeen || (grid && !gridWas))
+            s_load.RequestSixty(kCutHoldNs, 2);
+        settingsWere = settings;
+        resumeSeen = resumed;
+        gridWas = grid;
+    }
+
+    int StepFractions(float f[4], uint32_t steps)
+    {
+        if (s_enabled)
+            CheckCuts();
+        core::FractionInput in;
+        in.enabled = s_enabled;
+        in.overloaded = s_load.Overloaded();
+        in.settleOn = !kApple;
+        in.forcedPictures = s_forcedPictures;
+        in.forced = &s_forcedFractions;
+        in.picturesPerStep = video::HfrPicturesPerStep();
+        in.grid = video::HfrGrid(in.gridPeriodNs, in.gridNs);
+        in.stepNs = video::GuestVblank().PeriodNs();
+        in.lastVblankNs = video::LastGuestVblank();
+        in.steps = steps;
+        in.nowNs = SteadyNs();
+        bool settled = false;
+        const int n = s_fractions.Next(in, f, s_targets, settled);
+        if (settled)
+        {
+            s_stats.settles++;
+            s_load.NoteHitch(in.nowNs);
+        }
+        return n;
+    }
+
+    // The emitter system's particles (hc::Addresses).
+    template <typename F>
+    void ForEachParticle(uint8_t* base, F&& fn)
+    {
+        if (!kAddr.emitterSystem || int32_t(PPC_LOAD_U32(kAddr.emitterSystem)) <= 0)
+            return;
+        uint32_t guard = 0;
+        for (uint32_t i = 0; i < kAddr.emitterLists; i++)
+        {
+            const uint32_t head = kAddr.emitterSystem + kAddr.emitterListHeads + i * 8;
+            for (uint32_t node = PPC_LOAD_U32(head); node && node != head && guard < 200000; node = PPC_LOAD_U32(node), guard++)
+            {
+                const uint32_t emitter = PPC_LOAD_U32(node + 8);
+                if (!emitter)
+                    continue;
+                const uint32_t list = emitter + kAddr.emitterParticles;
+                for (uint32_t p = PPC_LOAD_U32(list); p && p != list && guard < 200000; p = PPC_LOAD_U32(p), guard++)
+                    fn(p);
+            }
+        }
+    }
+
+    void LogLine()
+    {
+        if (!s_enabled || s_stats.frames < 600)
+            return;
+        const core::BlendStats& b = s_blendStats;
+        const double pics = b.pictures ? double(b.pictures) : 1.0;
+        fprintf(stderr, "[hfr] %llu frames, %llu in-between pictures, %llu steps drawn only between (none in %llu frames without a world step, "
+                        "%llu with several, %llu starting the render thread, %llu for the load; %llu settles; %llu on the render thread: waited "
+                        "%.2f ms each before, %.2f after, max %.2f, %llu timeouts): %.2f cars blended a picture (%llu cuts), %.2f cameras (%llu "
+                        "cuts), %.1f particles of %.1f; tracking %zu cars, %zu cameras\n",
+            (unsigned long long)s_stats.frames, (unsigned long long)b.pictures, (unsigned long long)s_stats.ownPictures,
+            (unsigned long long)s_stats.skippedNoStep, (unsigned long long)s_stats.skippedSteps, (unsigned long long)s_stats.skippedStart,
+            (unsigned long long)s_stats.skippedLoad, (unsigned long long)s_stats.settles, (unsigned long long)s_stats.threaded,
+            s_stats.threaded ? s_stats.waitBeforeMs / double(s_stats.threaded) : 0.0, s_stats.threaded ? s_stats.waitMs / double(s_stats.threaded) : 0.0,
+            s_stats.waitMaxMs, (unsigned long long)s_stats.waitTimeouts, double(b.cars) / pics, (unsigned long long)b.carCuts, double(b.cameras) / pics,
+            (unsigned long long)b.cameraCuts, double(b.particlesBlended) / pics, double(b.particles) / pics, s_poses.Cars(), s_poses.Cameras());
+        s_stats = {};
+        s_blendStats = {};
+        s_poses.Prune(s_step);
+    }
+
+    using Original = void (*)(PPCContext&, uint8_t*);
+
+    // The frame's render entry (hc: RENDER_ENTRY), after the world's steps
+    // and the cameras' and cars' updates: the step's in-between pictures, then
+    // its own (game/hfr.cpp's hook of sub_823AFC68, line for line).
+    [[maybe_unused]] void RenderEntry(PPCContext& ctx, uint8_t* base, Original original)
+    {
+        float ownFraction = 1.0f;  // < 1: this step's own picture drawn between (no real picture)
+        bool drew = false;
+        int64_t lastTarget = 0;
+        const bool renders = !kAddr.renderSkip || PPC_LOAD_U32(kAddr.renderSkip) == 0;
+        if (s_render2 && renders)
+        {
+            s_step = hc::WorldSteps();
+            if (s_enabled)
+            {
+                const game::FrameTimeStats ft = game::GetFrameTimeStats();
+                if (s_overruns.Note(ft.frames, ft.multiStep, ft.noStep, s_lastDrewBetween, SteadyNs(), s_load.ResumedAt()))
+                    s_load.NoteOverran();
+                if (s_blend.particles)
+                    s_poses.TrackParticles(M(base), s_step, [&](auto&& fn) { ForEachParticle(base, fn); });
+            }
+            float fractions[4];
+            const int pictures = StepFractions(fractions, s_step - s_lastRealStep);
+            s_activeSkip.store(s_enabled ? s_forcedSkip | (s_load.Level() >= 1 ? s_liteSkip : 0u) : 0u, std::memory_order_relaxed);
+            const bool ownBetween = fractions[pictures - 1] < 0.999f;
+            if (s_enabled && pictures == 1 && !ownBetween)
+            {
+                s_stats.frames++;
+                if (s_load.Overloaded())
+                    s_stats.skippedLoad++;
+            }
+            if (pictures > 1 || ownBetween)
+            {
+                s_stats.frames++;
+                // One world step since the last real picture: in-between
+                // pictures of it; none (paused) or several (a hitch): the real one only.
+                const uint32_t steps = s_step - s_lastRealStep;
+                // Nor the first frames the render thread plays (a race or a
+                // cutscene starting: they build what they draw first).
+                s_threadedFrames = kAddr.renderThreaded && PPC_LOAD_U32(kAddr.renderThreaded) ? s_threadedFrames + 1 : 0;
+                if (s_threadedFrames == 1 || s_threadedFrames == 2)
+                    s_stats.skippedStart++;
+                else if (steps == 1 || !s_enabled)
+                {
+                    if (s_enabled && ownBetween)
+                        ownFraction = fractions[pictures - 1];
+                    lastTarget = s_targets[pictures - 1];
+                    drew = pictures > 1 || ownFraction < 1.0f;
+                    for (int i = 0; i + 1 < pictures; i++)
+                    {
+                        const float t = fractions[i];
+                        if (s_enabled)
+                        {
+                            BeginInBetween(base, t);
+                            s_target.store(s_targets[i], std::memory_order_relaxed);
+                        }
+                        else
+                        {
+                            WaitPlayed(base, true);
+                            s_fraction.store(t, std::memory_order_relaxed);
+                            s_inBetween.store(true, std::memory_order_release);
+                        }
+                        original(ctx, base);
+                        if (s_enabled)
+                            EndInBetween(base);
+                        else
+                        {
+                            WaitPlayed(base, false);
+                            s_inBetween.store(false, std::memory_order_release);
+                        }
+                    }
+                }
+                else if (steps == 0)
+                    s_stats.skippedNoStep++;
+                else
+                    s_stats.skippedSteps++;
+            }
+            s_lastRealStep = s_step;
+            s_lastDrewBetween = drew;
+        }
+        if (ownFraction < 1.0f)
+            BeginOwn(base, ownFraction);
+        // The step's own picture's refresh, set after the last picture has been played.
+        if (lastTarget != s_target.load(std::memory_order_relaxed))
+        {
+            if (ownFraction >= 1.0f)
+                WaitPlayed(base, true);
+            s_target.store(lastTarget, std::memory_order_relaxed);
+        }
+        original(ctx, base);
+        if (ownFraction < 1.0f)
+            EndOwn(base);
+        LogLine();
+    }
+
+    // A car's render update (hc: CAR_UPDATE): its matrix as drawn before and after.
+    [[maybe_unused]] void CarUpdate(PPCContext& ctx, uint8_t* base, Original original)
+    {
+        if (!s_enabled)
+            return original(ctx, base);
+        const uint32_t object = ctx.r3.u32;
+        s_poses.CarBefore(M(base), object);
+        original(ctx, base);
+        s_poses.CarAfter(M(base), object, hc::WorldSteps());
+    }
+
+    // A view index of the shadow maps' or the environment map's passes,
+    // left out of this in-between picture: the view keeps the real
+    // picture's setup (else the main view looks the old targets up through
+    // the blended cameras: 0.6-1.6 px off in Most Wanted's NIS pans).
+    bool KeepView(uint32_t view)
+    {
+        if (!s_enabled || !kAddr.views || !kAddr.viewBytes || !s_inBetween.load(std::memory_order_acquire) || view < kAddr.views)
+            return false;
+        const uint32_t bytes = kAddr.viewBytes, index = bytes ? (view - kAddr.views) / bytes : 0;
+        const uint32_t m = s_activeSkip.load(std::memory_order_relaxed);
+        return ((m & core::kSkipShadow) && kAddr.shadowViewLast != 0 && index >= kAddr.shadowViewFirst && index <= kAddr.shadowViewLast) ||
+            ((m & core::kSkipEnv) && kAddr.envViewLast != 0 && index >= kAddr.envViewFirst && index <= kAddr.envViewLast);
+    }
+    [[maybe_unused]] bool KeepShadowFit()
+    {
+        return s_enabled && (s_activeSkip.load(std::memory_order_relaxed) & core::kSkipShadow) && s_inBetween.load(std::memory_order_acquire);
+    }
+    [[maybe_unused]] bool Skip(uint32_t pass)
+    {
+        if (!(s_activeSkip.load(std::memory_order_relaxed) & pass) || !s_inBetween.load(std::memory_order_acquire))
+            return false;
+        s_skipped[pass == core::kSkipShadow ? 0 : pass == core::kSkipMirror ? 1 : pass == core::kSkipEnv ? 2 : 3].fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    // A view's setup (hc: VIEW_SETUP): records the camera each view of a real picture used.
+    [[maybe_unused]] void ViewSetup(PPCContext& ctx, uint8_t* base, Original original)
+    {
+        const uint32_t view = ctx.r4.u32;
+        if (KeepView(view))
+            return;
+        if (s_enabled && !s_inBetween.load(std::memory_order_acquire) && s_ownFraction.load(std::memory_order_acquire) == 0.0f && view &&
+            kAddr.viewCamera)
+            if (const uint32_t camera = PPC_LOAD_U32(view + kAddr.viewCamera))
+                s_poses.CameraUsed(M(base), camera, hc::WorldSteps());
+        original(ctx, base);
+    }
+
+    // A camera's update (hc: CAMERA_UPDATE; f1 its dt): during an in-between
+    // picture the camera is put back afterwards, and it is given t of the
+    // dt, so its velocity (the motion blur's) stays the step's.
+    [[maybe_unused]] void CameraUpdate(PPCContext& ctx, uint8_t* base, Original original)
+    {
+        if (s_enabled && s_inBetween.load(std::memory_order_acquire) && ctx.r3.u32)
+        {
+            if (s_savedCameras.insert(ctx.r3.u32).second)
+                s_journal.Save(M(base), ctx.r3.u32, std::max<uint32_t>(hc::kLayout.cameraBytes, 64));
+            if (s_blend.cameras)
+                ctx.f1.f64 *= s_fraction.load(std::memory_order_relaxed);
+        }
+        else if (const float own = s_ownFraction.load(std::memory_order_acquire); s_enabled && own > 0.0f && s_blend.cameras)
+            ctx.f1.f64 *= own;
+        original(ctx, base);
+    }
+
+    // D3D's device creation (hc: DEVICE_CREATE, r4 D3DRING_BUFFER_PARAMETERS:
+    // +4 the primary ring's size (0: 32 KB), +8 its memory, +12 the secondary
+    // buffer's size (0: 2 MB), +16 its memory, +20 its segments (0: 32)): two
+    // pictures a step need twice the room (Most Wanted's render thread spun
+    // for ring space through the in-between picture's playback): both made
+    // NFSMW_HFR_SECONDARY / NFSMW_HFR_PRIMARY (default 4) times larger.
+    [[maybe_unused]] void DeviceCreate(PPCContext& ctx, uint8_t* base, Original original)
+    {
+        if (const uint32_t params = ctx.r4.u32; params && s_enabled)
+        {
+            auto factor = [](const char* name) {
+                const char* v = std::getenv(name);
+                return v ? uint32_t(std::clamp(std::atoi(v), 1, 8)) : 4u;
+            };
+            const uint32_t secondary = PPC_LOAD_U32(params + 12), segments = PPC_LOAD_U32(params + 20), primary = PPC_LOAD_U32(params + 4);
+            if (const uint32_t f = factor("NFSMW_HFR_SECONDARY"); f > 1 && !PPC_LOAD_U32(params + 16))
+            {
+                PPC_STORE_U32(params + 12, (secondary ? secondary : 2u << 20) * f);
+                PPC_STORE_U32(params + 20, (segments ? segments : 32u) * f);
+            }
+            if (const uint32_t f = factor("NFSMW_HFR_PRIMARY"); f > 1 && !PPC_LOAD_U32(params + 8))
+                PPC_STORE_U32(params + 4, (primary ? primary : 32768u) * f);
+            fprintf(stderr, "[hfr] D3D command buffers for two pictures a step: primary %u bytes, secondary %u in %u segments\n",
+                PPC_LOAD_U32(params + 4), PPC_LOAD_U32(params + 12), PPC_LOAD_U32(params + 20));
+        }
+        original(ctx, base);
+    }
+
+    // The eye adaptation's luminance readback (hc: LUM_READ; r3 the target,
+    // the average in f1): an in-between picture takes the last real one's
+    // (its exposure is put back anyway); a real one whose target the GPU
+    // hasn't resolved yet takes the other target (a frame old) or the last
+    // reading, at most 3 in a row (Most Wanted's stalls at 120: 3-6 ms each).
+    [[maybe_unused]] void LuminanceRead(PPCContext& ctx, uint8_t* base, Original original)
+    {
+        static double last = 0.0;
+        if (s_enabled && s_inBetween.load(std::memory_order_acquire))
+        {
+            ctx.f1.f64 = last;
+            return;
+        }
+        static const bool staleOk = [] { const char* v = std::getenv("NFSMW_HFR_STALE_LUMINANCE"); return !(v && v[0] == '0'); }();
+        static int stale = 0;
+        static uint32_t targets[2] = {};
+        const uint32_t target = ctx.r3.u32;
+        if (target != targets[0])
+        {
+            targets[1] = targets[0];
+            targets[0] = target;
+        }
+        if (s_enabled && staleOk && writewatch::GpuWritePending(target & 0x1FFFFFFF, 4096))
+        {
+            const uint32_t other = targets[1];
+            if (other && other != target && !writewatch::GpuWritePending(other & 0x1FFFFFFF, 4096))
+            {
+                ctx.r3.u32 = other;
+                original(ctx, base);
+                last = ctx.f1.f64;
+                stale = 0;
+                return;
+            }
+            if (stale < 3)
+            {
+                stale++;
+                ctx.f1.f64 = last;
+                return;
+            }
+        }
+        stale = 0;
+        original(ctx, base);
+        last = ctx.f1.f64;
+    }
+
+    // In-between swaps go out at once (SwapCallback): VdSwap's record of each
+    // swap, in order (render thread), against the callbacks (command processor).
+    struct SwapRecord
+    {
+        uint32_t frame;
+        bool between;
+    };
+    std::mutex s_swapMutex;
+    std::deque<SwapRecord> s_swaps;
+    std::atomic<uint64_t> s_immediateSwaps{ 0 }, s_unmatchedSwaps{ 0 };
+
+    // NFSMW_HFR_PROBE=1: the matrices RenderFlares reads (each car's matrix as
+    // drawn), and the copies that write them.
+    std::mutex s_probeMutex;
+    std::unordered_set<uint32_t> s_probeSources, s_probeWriters;
+}
 
 namespace hfr
 {
-    void Init() {}
-    bool Enabled() { return false; }
-    bool Render2() { return false; }
-    bool InBetween() { return false; }
-    float InBetweenFraction() { return 0.0f; }
-    float OwnFraction() { return 0.0f; }
-    int64_t PictureTarget() { return 0; }
+    void Init()
+    {
+        const bool asked = settings::GetBool(settings::Id::SmoothMotion);
+        s_enabled = hc::kHooksReady && asked;
+        if (asked && !hc::kHooksReady)
+            fprintf(stderr, "[hfr] Smooth Motion asked for, but NFS: Carbon's hooks aren't connected yet (game/carbon/hfr_carbon.h, "
+                            "SB_CARBON_HFR_HOOKS): off, the game at 60 pictures a second\n");
+        if (s_enabled)
+        {
+            s_load.Configure({ s_loadCheck, !kApple, (s_liteSkip & ~s_forcedSkip) != 0 });
+            fprintf(stderr, "[hfr] Smooth Motion (NFS: Carbon): each world step drawn as often as the display shows pictures between two "
+                            "guest vblanks; in-between pictures leave out %s, and %s more while the load check finds them too heavy\n",
+                core::SkipNames(s_forcedSkip).c_str(), core::SkipNames(s_liteSkip & ~s_forcedSkip).c_str());
+        }
+        const char* v = std::getenv("NFSMW_HFR_RENDER2");
+        s_render2 = s_enabled || (hc::kHooksReady && v && v[0] == '1');
+        if (s_probe)
+            fprintf(stderr, "[hfr] NFSMW_HFR_PROBE=1: logging the cars' matrices as drawn and what writes them\n");
+    }
+    bool Enabled() { return s_enabled; }
+    bool Render2() { return s_render2; }
+    bool InBetween() { return s_inBetween.load(std::memory_order_acquire); }
+    float InBetweenFraction() { return s_fraction.load(std::memory_order_relaxed); }
+    float OwnFraction() { return s_ownFraction.load(std::memory_order_acquire); }
+    int64_t PictureTarget() { return s_target.load(std::memory_order_relaxed); }
     void NoteSwap(float) {}
-    void NoteFrameCost(double, double, bool) {}
-    void NotePictureCost(bool, double, uint64_t, uint64_t) {}
-    // The presenter's late-picture and hold-change notes (off Apple's
-    // systems, video/presenter.cpp): nothing to drop to 60 from. Every
-    // function hfr.h declares is defined here (carbon_hfr_stub_test), or a
-    // Linux build doesn't link.
-    void NoteLatePicture() {}
-    void NoteHoldChange() {}
+    void NoteFrameCost(double cpMs, double gpuMs, bool hadBetween)
+    {
+        if (!s_enabled)
+            return;
+        s_load.Note(cpMs, gpuMs, hadBetween, SteadyNs(), [](const std::string& line) { fprintf(stderr, "[hfr] %s\n", line.c_str()); });
+    }
+    void NotePictureCost(bool between, double cpMs, uint64_t draws, uint64_t passes)
+    {
+        if (!s_enabled)
+            return;
+        s_load.NotePictureCost(between, cpMs);
+        static uint64_t pictures = 0, n[2] = {}, d[2] = {}, p[2] = {};
+        static double cp[2] = {};
+        const int k = between ? 1 : 0;
+        n[k]++;
+        d[k] += draws;
+        p[k] += passes;
+        cp[k] += cpMs;
+        if (++pictures % 1200)
+            return;
+        auto avg = [&](int i, double v) { return n[i] ? v / double(n[i]) : 0.0; };
+        fprintf(stderr, "[hfr] command processor per picture: in-between %llu, %.2f ms, %.0f draws, %.1f passes; real %llu, %.2f ms, %.0f draws, "
+                        "%.1f passes; passes left out: %llu shadow, %llu mirror, %llu environment, %llu luminance; %llu in-between swaps made "
+                        "immediate, %llu callbacks without a record\n",
+            (unsigned long long)n[1], avg(1, cp[1]), avg(1, double(d[1])), avg(1, double(p[1])), (unsigned long long)n[0], avg(0, cp[0]),
+            avg(0, double(d[0])), avg(0, double(p[0])), (unsigned long long)s_skipped[0].exchange(0), (unsigned long long)s_skipped[1].exchange(0),
+            (unsigned long long)s_skipped[2].exchange(0), (unsigned long long)s_skipped[3].exchange(0),
+            (unsigned long long)s_immediateSwaps.exchange(0), (unsigned long long)s_unmatchedSwaps.exchange(0));
+        n[0] = n[1] = d[0] = d[1] = p[0] = p[1] = 0;
+        cp[0] = cp[1] = 0;
+    }
+    // The presenter (off Apple's systems): a picture shown on another
+    // refresh than the others (a ghost): an even 60 at once, for a while.
+    void NoteLatePicture()
+    {
+        if (s_enabled && !kApple)
+            s_load.NoteLatePicture();
+    }
+    // The vblank lock moved new frames to another refresh: a cut of ours.
+    void NoteHoldChange()
+    {
+        if (s_enabled && !kApple)
+            s_load.RequestSixty(kCutHoldNs, 2);
+    }
 }
+
+namespace hfr::carbon
+{
+    void NoteSwapRecorded(uint32_t frontVirtual, bool between)
+    {
+        if (!s_enabled)
+            return;
+        std::lock_guard lock(s_swapMutex);
+        s_swaps.push_back({ frontVirtual & 0x1FFFF000u, between });
+        while (s_swaps.size() > 16)
+            s_swaps.pop_front();
+    }
+
+    // D3D's swap interrupt callback's argument (game/carbon/movie_pacing.cpp):
+    // the frame's address in the high 20 bits, the interval code in bits 8-11
+    // (1: ONE), the "immediate" threshold (percent of a vblank) in the low
+    // byte; the callback targets one interval after the last frame's target
+    // (device +16180), or the vblank under way when that has passed and less
+    // of it has gone than the threshold, and flips at once when the target is
+    // the vblank under way. An in-between picture: the last target put an
+    // interval back and the threshold at 100%, so it is flipped now and the
+    // next real picture targets the next vblank, as Most Wanted's immediate
+    // in-between swaps. TO VERIFY with the game (SMOOTH.md 4): the reading of
+    // the callback is upstream's.
+    void SwapCallback(uint8_t* base, uint32_t& argument)
+    {
+        if (!s_enabled)
+            return;
+        bool between = false, found = false;
+        {
+            std::lock_guard lock(s_swapMutex);
+            const uint32_t frame = argument & 0x1FFFF000u;
+            while (!s_swaps.empty())
+            {
+                const SwapRecord r = s_swaps.front();
+                s_swaps.pop_front();
+                if (r.frame == frame)
+                {
+                    between = r.between;
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found)
+        {
+            s_unmatchedSwaps.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (!between)
+            return;
+        // VdGlobalDevice's import (0x82000988) points at the device pointer (movie_pacing.cpp).
+        constexpr uint32_t kDevicePointer = 0x82000988, kDeviceVblanks = 16172, kDeviceTarget = 16180;
+        const uint32_t device = PPC_LOAD_U32(PPC_LOAD_U32(kDevicePointer));
+        if (!device)
+            return;
+        const uint32_t interval = std::max<uint32_t>((argument >> 8) & 0xF, 1);
+        PPC_STORE_U32(device + kDeviceTarget, PPC_LOAD_U32(device + kDeviceVblanks) - interval);
+        argument = (argument & ~0xFFu) | 100u;
+        s_immediateSwaps.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void ProbeRingWrite(uint8_t* base, uint32_t info, uint32_t src)
+    {
+        if (!s_probe)
+            return;
+        std::lock_guard lock(s_probeMutex);
+        if (s_probeSources.size() < 64 && s_probeSources.insert(src).second)
+            fprintf(stderr, "[hfr] probe: RenderFlares (CarRenderInfo %08X) reads a car's matrix as drawn at %08X (CarRenderInfo %+d)\n", info, src,
+                int(int64_t(src) - int64_t(info)));
+    }
+
+    void ProbeMatrixCopy(uint8_t* base, uint32_t lr, uint32_t dst, uint32_t src)
+    {
+        if (!s_probe)
+            return;
+        std::lock_guard lock(s_probeMutex);
+        if (s_probeSources.count(dst) && s_probeWriters.size() < 32 && s_probeWriters.insert(lr).second)
+            fprintf(stderr, "[hfr] probe: the matrix copy returning to %08X writes it (%08X from %08X): the car's render update\n", lr, dst, src);
+    }
+}
+
+#if SB_CARBON_HFR_HOOKS
+// The hooks (hfr_carbon.h's names). Each overrides the recompiled function
+// (weak) and calls its body, __imp__<name>, through the code above.
+#define SB_CHFR_CAT2(a, b) a##b
+#define SB_CHFR_CAT(a, b) SB_CHFR_CAT2(a, b)
+#define SB_CHFR_IMP(name) SB_CHFR_CAT(__imp__, name)
+#define SB_CHFR_DECL(name) extern "C" PPC_FUNC(SB_CHFR_IMP(name))
+#define SB_CHFR_HOOK(name, body) \
+    SB_CHFR_DECL(name); \
+    PPC_FUNC(name) { body(ctx, base, SB_CHFR_IMP(name)); }
+#define SB_CHFR_SKIP_HOOK(name, test) \
+    SB_CHFR_DECL(name); \
+    PPC_FUNC(name) \
+    { \
+        if (test) \
+            return; \
+        SB_CHFR_IMP(name)(ctx, base); \
+    }
+
+SB_CHFR_HOOK(SB_CARBON_HFR_RENDER_ENTRY, RenderEntry)
+SB_CHFR_HOOK(SB_CARBON_HFR_CAR_UPDATE, CarUpdate)
+SB_CHFR_HOOK(SB_CARBON_HFR_VIEW_SETUP, ViewSetup)
+SB_CHFR_HOOK(SB_CARBON_HFR_CAMERA_UPDATE, CameraUpdate)
+#ifdef SB_CARBON_HFR_DEVICE_CREATE
+SB_CHFR_HOOK(SB_CARBON_HFR_DEVICE_CREATE, DeviceCreate)
+#endif
+#ifdef SB_CARBON_HFR_LUM_READ
+SB_CHFR_HOOK(SB_CARBON_HFR_LUM_READ, LuminanceRead)
+#endif
+#ifdef SB_CARBON_HFR_LUM_MEASURE
+SB_CHFR_SKIP_HOOK(SB_CARBON_HFR_LUM_MEASURE, Skip(core::kSkipLum))
+#endif
+#ifdef SB_CARBON_HFR_SHADOW_PASS
+SB_CHFR_SKIP_HOOK(SB_CARBON_HFR_SHADOW_PASS, Skip(core::kSkipShadow))
+#endif
+#ifdef SB_CARBON_HFR_SHADOW_FIT_A
+SB_CHFR_SKIP_HOOK(SB_CARBON_HFR_SHADOW_FIT_A, KeepShadowFit())
+#endif
+#ifdef SB_CARBON_HFR_SHADOW_FIT_B
+SB_CHFR_SKIP_HOOK(SB_CARBON_HFR_SHADOW_FIT_B, KeepShadowFit())
+#endif
+#ifdef SB_CARBON_HFR_MIRROR_PASS
+SB_CHFR_SKIP_HOOK(SB_CARBON_HFR_MIRROR_PASS, Skip(core::kSkipMirror))
+#endif
+#ifdef SB_CARBON_HFR_ENV_PASS
+SB_CHFR_SKIP_HOOK(SB_CARBON_HFR_ENV_PASS, Skip(core::kSkipEnv))
+#endif
+#endif

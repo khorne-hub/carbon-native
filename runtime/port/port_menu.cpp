@@ -211,10 +211,12 @@ namespace port
                 if (values[i] == P().fps)
                     cur = i;
             static std::string help;
-            help = std::string(L("El juego corre su mundo a 60 pasos por segundo. Por encima de 60 se pide esa frecuencia a la pantalla; "
-                                 "los cuadros intermedios (movimiento suave) llegan con el juego (fase 2). Pantalla: ",
-                                 "The game runs its world at 60 steps a second. Above 60 the display is asked for that rate; the pictures in "
-                                 "between (smooth motion) come with the game (phase 2). Display: ")) + jni::RefreshRates() + " Hz.";
+            help = std::string(L("El juego corre su mundo a 60 pasos por segundo. Por encima de 60 se pide esa frecuencia a la pantalla y "
+                                 "se dibujan cuadros intermedios (movimiento suave: 120 en una pantalla de 120 Hz; se aplica al reiniciar; "
+                                 "conectado con el juego en la fase 2). Pantalla: ",
+                                 "The game runs its world at 60 steps a second. Above 60 the display is asked for that rate and pictures in "
+                                 "between are drawn (smooth motion: 120 on a 120 Hz screen; applies at the next start; connected with the "
+                                 "game in phase 2). Display: ")) + jni::RefreshRates() + " Hz.";
             if (Choice(L("FPS objetivo", "Target FPS"), &cur, P().lang == Lang::Es ? names : namesEn, 7, help.c_str()))
             {
                 P().fps = values[cur];

@@ -299,6 +299,8 @@ sb_test(carbon_parked_icon_test ARGS ${RT}/game/carbon/ultrawide.cpp ${RT}/game/
 # NFS: Carbon's Smooth Motion stub defines every function game/hfr.h declares (a Linux build
 # of the v0.2.0 merge didn't link: the presenter's notes, called off Apple's systems).
 sb_test(carbon_hfr_stub_test ARGS ${RT}/game/hfr.h ${RT}/game/carbon/hfr.cpp)
+# nfsc-android: Carbon's Smooth Motion core (game/carbon/hfr_core.h, header only) on a made-up guest memory.
+sb_test(carbon_hfr_core_test)
 # Each game's data and cache folders (user/paths.h, header only): Carbon's
 # never Most Wanted's, and the SteamOS launcher's and make_bundle.sh's copies
 # of the Linux names (the launcher's log folder, each game's bundle). Built
