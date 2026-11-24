@@ -481,29 +481,54 @@ namespace port
             ImGui::EndDisabled();
             PreviewRow();
 
-            Section(L("DEL JUEGO", "THE GAME'S"));
+            Section(L("DETALLE DEL JUEGO", "THE GAME'S DETAIL"));
             {
                 const char* help = L("Una opción del propio juego: se elige y se guarda ya, y se aplica cuando se conecte con su código (fase 2, con el disco).",
                                      "One of the game's own options: chosen and saved now, applied once it is connected with its code (phase 2, with the disc).");
                 static const char* shadows[] = { "No", "Baja", "Alta", "Máxima" };
                 static const char* shadowsEn[] = { "Off", "Low", "High", "Highest" };
-                static const char* quality[] = { "No", "Baja", "Media", "Alta" };
-                static const char* qualityEn[] = { "Off", "Low", "Medium", "High" };
                 static const char* onOff[] = { "No", "Sí" };
                 static const char* onOffEn[] = { "Off", "On" };
                 static const char* amount[] = { "Pocas", "Normales", "Muchas" };
                 static const char* amountEn[] = { "Few", "Normal", "Many" };
                 const bool es = P().lang == Lang::Es;
                 P().gameShadows = std::clamp(P().gameShadows, 0, 3);
-                P().gameReflections = std::clamp(P().gameReflections, 0, 3);
                 P().gameMotionBlur = std::clamp(P().gameMotionBlur, 0, 1);
                 P().gameBloom = std::clamp(P().gameBloom, 0, 1);
                 P().gameParticles = std::clamp(P().gameParticles, 0, 2);
-                PendingChoice(L("Sombras", "Shadows"), &P().gameShadows, es ? shadows : shadowsEn, 4, help);
-                PendingChoice(L("Reflejos", "Reflections"), &P().gameReflections, es ? quality : qualityEn, 4, help);
+                static const char* world[] = { "Muy bajo", "Bajo", "Medio", "Original" };
+                static const char* worldEn[] = { "Very low", "Low", "Medium", "Original" };
+                static const char* carRefl[] = { "Mínimos", "Bajos", "Medios", "Originales" };
+                static const char* carReflEn[] = { "Minimal", "Low", "Medium", "Original" };
+                P().gameWorldDetail = std::clamp(P().gameWorldDetail, 0, 3);
+                P().gameCarReflections = std::clamp(P().gameCarReflections, 0, 3);
+                Choice(L("Detalle del mundo", "World detail"), &P().gameWorldDetail, es ? world : worldEn, 4,
+                    L("Lo chico o lejano de la ciudad (postes, carteles, autos a lo lejos) deja de dibujarse antes: el juego dibuja "
+                      "menos objetos por cuadro. Original: como en la consola. Bajo es casi igual a la vista y alivia mucho a "
+                      "los teléfonos débiles. Se aplica al instante.",
+                      "Small or far things in the city (posts, signs, far cars) stop being drawn sooner: the game draws fewer "
+                      "objects a frame. Original: as on the console. Low looks almost the same and helps weak phones a lot. "
+                      "Applies at once."));
+                Choice(L("Reflejos de los autos", "Car reflections"), &P().gameCarReflections, es ? carRefl : carReflEn, 4,
+                    L("Cuántas caras del cubo de reflejos de los autos dibuja el juego por cuadro: Originales las 6, Medios 2, "
+                      "Bajos 1, Mínimos 1 cada 2 cuadros. Las demás guardan su última imagen: los reflejos se actualizan más "
+                      "despacio, casi no se nota. Se aplica al instante.",
+                      "How many faces of the cars' reflection cube the game draws a frame: Original all 6, Medium 2, Low 1, "
+                      "Minimal 1 every 2 frames. The others keep their last picture: reflections update more slowly, hardly "
+                      "noticeable. Applies at once."));
+                int road = P().gameRoadReflection ? 1 : 0, mirror = P().gameMirror ? 1 : 0;
+                if (Choice(L("Reflejo del piso", "Road reflection"), &road, es ? onOff : onOffEn, 2,
+                        L("El reflejo de la ciudad y las luces en el asfalto mojado. Se aplica al instante.",
+                          "The city's and the lights' reflection on the wet asphalt. Applies at once.")))
+                    P().gameRoadReflection = road != 0;
+                if (Choice(L("Retrovisor", "Rear-view mirror"), &mirror, es ? onOff : onOffEn, 2,
+                        L("El espejo de las cámaras de adentro y del capó. No: el juego no lo dibuja. Se aplica al instante.",
+                          "The mirror of the inside and hood cameras. Off: the game doesn't draw it. Applies at once.")))
+                    P().gameMirror = mirror != 0;
                 Choice(L("Desenfoque de movimiento", "Motion blur"), &P().gameMotionBlur, es ? onOff : onOffEn, 2,
                     L("El desenfoque del propio juego a alta velocidad. Se aplica al instante.",
                       "The game's own blur at speed. Applies at once."));
+                PendingChoice(L("Sombras", "Shadows"), &P().gameShadows, es ? shadows : shadowsEn, 4, help);
                 PendingChoice(L("Resplandor (bloom)", "Bloom"), &P().gameBloom, es ? onOff : onOffEn, 2, help);
                 PendingChoice(L("Partículas", "Particles"), &P().gameParticles, es ? amount : amountEn, 3, help);
             }

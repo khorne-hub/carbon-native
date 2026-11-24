@@ -49,6 +49,22 @@ namespace port
             P().lowEndApplied = true;
             SavePrefs();
         }
+        if (s_lowEnd && !P().lowEndDetailApplied)
+        {
+            // Once (also on installs from before): the game's own detail where it draws the most for the least seen
+            // (Moto g06, racing): the world's small far objects culled sooner, the cars' reflection cube two faces a
+            // frame instead of six. The player can raise them again.
+            P().gameWorldDetail = 1;
+            P().gameCarReflections = 2;
+            P().lowEndDetailApplied = true;
+            SavePrefs();
+            fprintf(stderr, "[port] low-end mode: the game's detail lowered (once): world %d, cars' reflections %d\n",
+                P().gameWorldDetail, P().gameCarReflections);
+        }
+        // The cars' reflection cube is thinned in the game now (Settings > Graphics, game/carbon/graphics_options.cpp:
+        // the faces left out are not drawn at all); the renderer's own throttle (it drew them and skipped their
+        // copies) stays off unless env.txt asks for it.
+        setenv("NFSMW_ENV_THROTTLE", "1", 0);
     }
 
     bool LowEndActive() { return s_lowEnd == 1; }
@@ -209,6 +225,11 @@ namespace port
             else if (k == "game_motion_blur") p.gameMotionBlur = i;
             else if (k == "game_bloom") p.gameBloom = i;
             else if (k == "game_particles") p.gameParticles = i;
+            else if (k == "game_world_detail") p.gameWorldDetail = i;
+            else if (k == "game_car_reflections") p.gameCarReflections = i;
+            else if (k == "game_road_reflection") p.gameRoadReflection = i != 0;
+            else if (k == "game_mirror") p.gameMirror = i != 0;
+            else if (k == "low_end_detail_applied") p.lowEndDetailApplied = i != 0;
             else if (k.rfind("pad_", 0) == 0)
             {
                 const int target = std::atoi(k.c_str() + 4);
@@ -242,7 +263,10 @@ namespace port
           << "\ntemperature=" << p.temperature << "\nsharp_pixels=" << p.sharpPixels << "\nps1=" << p.ps1 << "\nps1_lines=" << p.ps1Lines
           << "\nps1_bits=" << p.ps1Bits << "\nps1_dither=" << p.ps1Dither << "\nps1_scan=" << p.ps1Scan << "\nps1_wobble=" << p.ps1Wobble
           << "\nps1_affine=" << p.ps1Affine << "\ngame_shadows=" << p.gameShadows << "\ngame_reflections=" << p.gameReflections
-          << "\ngame_motion_blur=" << p.gameMotionBlur << "\ngame_bloom=" << p.gameBloom << "\ngame_particles=" << p.gameParticles << "\n";
+          << "\ngame_motion_blur=" << p.gameMotionBlur << "\ngame_bloom=" << p.gameBloom << "\ngame_particles=" << p.gameParticles
+          << "\ngame_world_detail=" << p.gameWorldDetail << "\ngame_car_reflections=" << p.gameCarReflections
+          << "\ngame_road_reflection=" << p.gameRoadReflection << "\ngame_mirror=" << p.gameMirror
+          << "\nlow_end_detail_applied=" << p.lowEndDetailApplied << "\n";
         for (int t = 0; t < kPadButtons; t++)
             if (p.padMap[t] != t)
                 o << "pad_" << t << "=" << int(p.padMap[t]) << "\n";

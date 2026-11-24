@@ -10,14 +10,30 @@
 //     at 0x82C72000 + 8656) against the thresholds at 0x82C65324/+28 and
 //     returns a bool in r3 (its blur parameters into r5). Off: it says no,
 //     and the pass returns at once (0x8250711C).
+//
+//   - The engine's views (eView, constructed by sub_824DC640): 28 of 0x70
+//     bytes at 0x82FD7090, in the order of the EVIEW_* names table at
+//     0x82B73B90 (FLAILER, PLAYER1, PLAYER2, PLAYER1_RVM, PLAYER1_REFLECTION,
+//     ... ENVMAP0F..ENVMAP0D = 22..27). +0x04 the name, +0x08 the id, +0x0C
+//     Active (a byte), +0x2C PixelMinSize. The frame's render list is built
+//     by sub_824F00E0 (main thread): what we change, we change at its start.
 #include <stdafx.h>
 #include <kernel/function.h>
 
 #ifdef __ANDROID__
 #include <port/port_settings.h>
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <string>
+#include <vector>
 #endif
 
 extern "C" PPC_FUNC(__imp__sub_82506AA0);
+extern "C" PPC_FUNC(__imp__sub_824F00E0);
 
 PPC_FUNC(sub_82506AA0)
 {
@@ -29,4 +45,223 @@ PPC_FUNC(sub_82506AA0)
     }
 #endif
     __imp__sub_82506AA0(ctx, base);
+}
+
+#ifdef __ANDROID__
+namespace
+{
+    constexpr uint32_t kViews = 0x82FD7090;
+    constexpr uint32_t kViewSize = 0x70;
+    constexpr uint32_t kViewCount = 28;
+    constexpr uint32_t View(uint32_t id) { return kViews + id * kViewSize; }
+
+    // Development: poke.txt beside nfsc-port.ini, re-read when it changes: lines "ADDR b|w|f VALUE [PERIOD PHASE]"
+    // written at the start of every render list (with a period: only on frames where frame % PERIOD == PHASE),
+    // and "views" to log the views' Active flags and PixelMinSize every 5 s.
+    struct Poke { uint32_t addr; char kind; uint32_t value; uint32_t period, phase; };
+    std::vector<Poke> s_pokes;
+    bool s_logViews = false;
+    std::filesystem::file_time_type s_pokeTime{};
+    bool s_pokeFile = false;
+    uint64_t s_frame = 0;
+    // NFSC_POKE=1 (env.txt): read poke.txt.
+    const bool s_pokeDev = [] { const char* v = std::getenv("NFSC_POKE"); return v && v[0] == '1'; }();
+
+    void ReadPokes()
+    {
+        std::error_code ec;
+        const auto path = port::DataDir() / "poke.txt";
+        const auto t = std::filesystem::last_write_time(path, ec);
+        if (ec)
+        {
+            if (s_pokeFile)
+                fprintf(stderr, "[detail] poke.txt gone: no pokes\n");
+            s_pokes.clear();
+            s_logViews = false;
+            s_pokeFile = false;
+            return;
+        }
+        if (s_pokeFile && t == s_pokeTime)
+            return;
+        s_pokeFile = true;
+        s_pokeTime = t;
+        s_pokes.clear();
+        s_logViews = false;
+        FILE* f = std::fopen(path.c_str(), "r");
+        if (!f)
+            return;
+        char line[256];
+        while (std::fgets(line, sizeof(line), f))
+        {
+            if (std::strncmp(line, "views", 5) == 0)
+            {
+                s_logViews = true;
+                continue;
+            }
+            char key[32] = {};
+            int iv = 0;
+            if (std::sscanf(line, "set %31s %d", key, &iv) == 2)  // "set world|env|road|mirror|blur N": our settings, live
+            {
+                port::Prefs& pr = port::P();
+                if (!std::strcmp(key, "world")) pr.gameWorldDetail = iv;
+                else if (!std::strcmp(key, "env")) pr.gameCarReflections = iv;
+                else if (!std::strcmp(key, "road")) pr.gameRoadReflection = iv != 0;
+                else if (!std::strcmp(key, "mirror")) pr.gameMirror = iv != 0;
+                else if (!std::strcmp(key, "blur")) pr.gameMotionBlur = iv;
+                fprintf(stderr, "[detail] set %s %d\n", key, iv);
+                continue;
+            }
+            Poke p{};
+            char kind = 0;
+            char value[64] = {};
+            unsigned period = 0, phase = 0;
+            const int n = std::sscanf(line, "%x %c %63s %u %u", &p.addr, &kind, value, &period, &phase);
+            if (n < 3)
+                continue;
+            p.kind = kind;
+            if (kind == 'f')
+            {
+                float v = std::strtof(value, nullptr);
+                std::memcpy(&p.value, &v, 4);
+            }
+            else
+                p.value = uint32_t(std::strtoul(value, nullptr, 0));
+            p.period = n >= 4 ? period : 0;
+            p.phase = n >= 5 ? phase : 0;
+            s_pokes.push_back(p);
+        }
+        std::fclose(f);
+        fprintf(stderr, "[detail] poke.txt: %zu pokes%s\n", s_pokes.size(), s_logViews ? ", views logged" : "");
+        for (const Poke& p : s_pokes)
+            fprintf(stderr, "[detail]   %08X %c %#x every %u (+%u)\n", p.addr, p.kind, p.value, p.period, p.phase);
+    }
+
+    void ApplyPokes(uint8_t* base)
+    {
+        for (const Poke& p : s_pokes)
+        {
+            if (p.period > 1 && s_frame % p.period != p.phase)
+                continue;
+            if (p.kind == 'b')
+                PPC_STORE_U8(p.addr, uint8_t(p.value));
+            else
+                PPC_STORE_U32(p.addr, p.value);
+        }
+    }
+
+    // The settings (port::P(), Settings > Graphics > The game's detail), at the start of each render list:
+    //   - World detail: the players' views' PixelMinSize (the smallest object, in pixels, they still draw; the game
+    //     sets 12 for PLAYER1): raised to kWorldDetailPixels. Written to stay (the culling may run after the list
+    //     is built); the game's own value is kept, and taken again whenever the game changes it.
+    //   - The cars' reflection cube: its six views (ENVMAP0F..D) are only built while Active (sub_824EF700 checks
+    //     +0x0C of each): we leave some out each frame, in turn; the cube keeps their last picture.
+    //   - The road's reflection (PLAYER1_REFLECTION, sub_824EEC30) and the rear-view mirror (PLAYER1_RVM,
+    //     sub_824EFA40): left out the same way.
+    //   Active is put back right after the list is built (RestoreActive): the game's own logic only sees its values.
+    constexpr uint32_t kPlayer1 = 1, kPlayer2 = 2, kRvm = 3, kReflection = 4, kEnvFirst = 22;
+    uint32_t s_pmsGame[3] = {}, s_pmsWritten[3] = {};
+    uint8_t s_activeGame[kViewCount] = {};
+
+    void SetPixelMin(uint8_t* base, uint32_t view, uint32_t pixels)
+    {
+        const uint32_t a = View(view) + 0x2C, cur = PPC_LOAD_U32(a);
+        if (cur != s_pmsWritten[view])
+            s_pmsGame[view] = cur;  // the game's (it set it, or this is the first time)
+        const uint32_t want = std::max(s_pmsGame[view], pixels);
+        if (want != cur)
+            PPC_STORE_U32(a, want);
+        s_pmsWritten[view] = want;
+    }
+
+    bool EnvFaceThisFrame(uint32_t face, int level)
+    {
+        switch (level)
+        {
+        case 0: return s_frame % 12 == face * 2;      // a face every 2 frames: the cube in 12
+        case 1: return s_frame % 6 == face;           // a face a frame: in 6
+        case 2: return s_frame % 3 == face / 2;       // two a frame: in 3
+        default: return true;                         // the game's: all six
+        }
+    }
+
+    // Returns the views left out this frame (bit per view id), to put back after the list is built.
+    uint32_t ApplyDetail(uint8_t* base)
+    {
+        const port::Prefs& p = port::P();
+        const int world = std::clamp(p.gameWorldDetail, 0, 3);
+        for (uint32_t v : { kPlayer1, kPlayer2 })
+            SetPixelMin(base, v, uint32_t(port::kWorldDetailPixels[world]));
+        uint32_t mask = 0;
+        auto leaveOut = [&](uint32_t v) {
+            const uint32_t a = View(v) + 0x0C;
+            const uint8_t cur = PPC_LOAD_U8(a);
+            if (!cur)
+                return;
+            s_activeGame[v] = cur;
+            PPC_STORE_U8(a, 0);
+            mask |= 1u << v;
+        };
+        // The cube's first frames whole (a race or the garage that has just turned it on): no face shows what it
+        // held before.
+        static bool envWas = false;
+        static int envWhole = 0;
+        const bool envOn = PPC_LOAD_U8(View(kEnvFirst) + 0x0C) != 0;
+        if (envOn && !envWas)
+            envWhole = 3;
+        envWas = envOn;
+        const int env = std::clamp(p.gameCarReflections, 0, 3);
+        if (envWhole > 0)
+            envWhole--;
+        else if (env < 3)
+            for (uint32_t f = 0; f < 6; f++)
+                if (!EnvFaceThisFrame(f, env))
+                    leaveOut(kEnvFirst + f);
+        if (!p.gameRoadReflection)
+            leaveOut(kReflection);
+        if (!p.gameMirror)
+            leaveOut(kRvm);
+        return mask;
+    }
+
+    void RestoreActive(uint8_t* base, uint32_t mask)
+    {
+        for (uint32_t v = 0; mask; v++, mask >>= 1)
+            if (mask & 1)
+                PPC_STORE_U8(View(v) + 0x0C, s_activeGame[v]);
+    }
+
+    void LogViews(uint8_t* base)
+    {
+        static auto last = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last < std::chrono::seconds(5))
+            return;
+        last = now;
+        std::string s;
+        for (uint32_t v = 0; v < kViewCount; v++)
+        {
+            char b[32];
+            snprintf(b, sizeof(b), " %u:%u/%u", v, PPC_LOAD_U8(View(v) + 0x0C), PPC_LOAD_U32(View(v) + 0x2C));
+            s += b;
+        }
+        fprintf(stderr, "[detail] views (id:active/pixelmin):%s\n", s.c_str());
+    }
+}
+#endif
+
+PPC_FUNC(sub_824F00E0)
+{
+#ifdef __ANDROID__
+    s_frame++;
+    if (s_pokeDev && s_frame % 30 == 1)
+        ReadPokes();
+    if (s_logViews)
+        LogViews(base);
+    const uint32_t mask = ApplyDetail(base);
+    ApplyPokes(base);
+    __imp__sub_824F00E0(ctx, base);
+    RestoreActive(base, mask);
+#else
+    __imp__sub_824F00E0(ctx, base);
+#endif
 }
