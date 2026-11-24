@@ -78,9 +78,16 @@ namespace port
         float ps1Scan = 0.3f;       // scanlines
         bool ps1Wobble = false;     // vertices snapped to the grid (the renderer's part: with the game)
         bool ps1Affine = false;     // textures without perspective correction (with the game)
-        // The game's own options, chosen now and honoured once they are
-        // connected with the game's code (phase 2): indexes into the menu's lists.
+        // The game's own options: indexes into the menu's lists. Connected with the game's code
+        // (game/carbon/graphics_options.cpp, applied at once): the motion blur, the world's detail (the smallest
+        // object the main view still draws), the cars' reflection cube (faces drawn a frame), the road's
+        // reflection and the rear-view mirror. Not yet: shadows, bloom, particles (chosen and saved only).
         int gameShadows = 2, gameReflections = 2, gameMotionBlur = 1, gameBloom = 1, gameParticles = 2;
+        int gameWorldDetail = 3;      // 0 very low, 1 low, 2 medium, 3 the game's (kWorldDetailPixels)
+        int gameCarReflections = 3;   // 0 a face every 2 frames, 1 a face a frame, 2 two faces a frame, 3 all six (the game's)
+        bool gameRoadReflection = true;
+        bool gameMirror = true;
+        bool lowEndDetailApplied = false; // the low-end mode's one-time choice of these (LowEndDetailDefaults)
         // System.
         int logCapMb = 8;           // the log is cut at this size
         int logsKept = 10;          // older sessions' logs deleted
@@ -92,6 +99,8 @@ namespace port
     // the settings it changes (video/presenter.cpp). Active: Internal Resolution Auto at 1x (no native rows),
     // anti-aliasing off and anisotropic filtering 2x by default, the game's motion blur off once.
     void NoteGpu(const char* name);
+    // The world's detail: the main view's smallest object, in pixels (eView::PixelMinSize; the game's is 12).
+    constexpr int kWorldDetailPixels[4] = { 64, 40, 24, 0 };
     bool LowEndActive();
     // The 3D resolution in effect (Prefs::sceneScale, Auto resolved), 50..100 %, and what Auto picks on this GPU.
     int SceneScalePercent();
