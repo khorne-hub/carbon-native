@@ -1,0 +1,16 @@
+--- a/libavcodec/wmaprodec.c
++++ b/libavcodec/wmaprodec.c
+@@ -114,7 +114,12 @@
+ #define MAX_SUBFRAMES  32                                    ///< max number of subframes per channel
+ #define MAX_BANDS      29                                    ///< max number of scale factor bands
+ #define MAX_FRAMESIZE  32768                                 ///< maximum compressed frame size
+-#define XMA_MAX_STREAMS         8
++/* nfsmw-recomp: one stream a context, as the runtime opens every XMA decoder
++ * (one per hardware context, up to 320: the game keeps ~256 open). With 8,
++ * each context held eight WMA Pro decoders and sixteen sample FIFOs, ~5.6 MB:
++ * ~1.4 GB for the contexts a race keeps, the most memory the game used on a
++ * 4 GB phone (the system closed it). */
++#define XMA_MAX_STREAMS         1
+ #define XMA_MAX_CHANNELS_STREAM 2
+ #define XMA_MAX_CHANNELS        (XMA_MAX_STREAMS * XMA_MAX_CHANNELS_STREAM)
+ 
