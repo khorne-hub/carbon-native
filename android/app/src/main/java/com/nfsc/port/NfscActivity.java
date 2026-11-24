@@ -4,6 +4,7 @@ package com.nfsc.port;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
+import android.content.pm.ActivityInfo;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
@@ -342,6 +343,14 @@ public class NfscActivity extends SDLActivity {
     public float currentRefreshRate() {
         Display d = getWindowManager().getDefaultDisplay();
         return d != null ? d.getRefreshRate() : 0f;
+    }
+
+    // The game is landscape only. SDL asks for FULL_USER for a resizable
+    // window, which follows the phone's rotation lock: on a phone locked to
+    // portrait (the S25 Ultra, 2026-11-23) the app came out upright, 720x1560.
+    @Override
+    public void setOrientationBis(int w, int h, boolean resizable, String hint) {
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
     }
 
     public long presentationDeadline() {
