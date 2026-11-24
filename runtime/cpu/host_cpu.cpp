@@ -6,6 +6,11 @@
 #include <sched.h>
 #include <sys/prctl.h>
 #endif
+#ifdef __ANDROID__
+#include <dirent.h>
+#include <thread>
+#include <unordered_map>
+#endif
 
 namespace hostcpu
 {
@@ -41,6 +46,143 @@ namespace hostcpu
     }
 #endif
 
+#ifdef __ANDROID__
+    namespace
+    {
+        // Android phones with big and little cores (cpu_capacity): the busiest of our heavy threads (the command
+        // processor, the game's main thread and its guest threads g<N>-...) on the big cores, our other ones on the
+        // little ones, chosen again every 2 s from their CPU time (/proc/self/task). The scheduler left them on
+        // little cores at ~50 % load each: on the Moto g06 (two Cortex-A75, six A55) the command processor, the
+        // game's render thread (g2) and its main thread all ran on A55s. Threads that aren't ours (the driver's,
+        // ART's) are left as they are. NFSMW_BIG_CORES=0: off (then the reservation below, as before).
+        cpu_set_t s_bigSet, s_littleSet;
+        int s_bigCount = 0;
+
+        bool OursHeavyCandidate(const std::string& name)
+        {
+            if (name == "nfsmw-main" || name == "nfsmw-cp")
+                return true;
+            // Guest threads: "g<N>-<entry>".
+            return name.size() > 2 && name[0] == 'g' && name[1] >= '0' && name[1] <= '9' && name.find('-') != std::string::npos;
+        }
+
+        bool Ours(const std::string& name)
+        {
+            return OursHeavyCandidate(name) || name.rfind("nfsmw-", 0) == 0 || name == "SDLThread" || name == "SDLAudioP1";
+        }
+
+        void BalanceLoop()
+        {
+            pthread_setname_np(pthread_self(), "nfsmw-cores");
+            std::unordered_map<int, uint64_t> last;
+            std::unordered_map<int, int> placed;  // tid -> 1 big, 0 little
+            int logged = 0;
+            for (;;)
+            {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+                struct Seen { int tid; uint64_t delta; std::string name; };
+                std::vector<Seen> seen;
+                if (DIR* d = opendir("/proc/self/task"))
+                {
+                    while (dirent* e = readdir(d))
+                    {
+                        if (e->d_name[0] < '0' || e->d_name[0] > '9')
+                            continue;
+                        const int tid = atoi(e->d_name);
+                        char path[64], buf[512];
+                        snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+                        FILE* f = fopen(path, "r");
+                        if (!f)
+                            continue;
+                        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+                        fclose(f);
+                        buf[n] = 0;
+                        char* open = strchr(buf, '(');
+                        char* close = strrchr(buf, ')');
+                        if (!open || !close || close < open)
+                            continue;
+                        std::string name(open + 1, close);
+                        // After ") ": state, then fields 4.. ; utime and stime are fields 14 and 15.
+                        unsigned long long utime = 0, stime = 0;
+                        if (sscanf(close + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &utime, &stime) != 2)
+                            continue;
+                        const uint64_t ticks = utime + stime;
+                        auto it = last.find(tid);
+                        const uint64_t delta = it == last.end() ? 0 : ticks - it->second;
+                        last[tid] = ticks;
+                        if (Ours(name))
+                            seen.push_back({ tid, delta, name });
+                    }
+                    closedir(d);
+                }
+                std::sort(seen.begin(), seen.end(), [](const Seen& a, const Seen& b) { return a.delta > b.delta; });
+                // As many as there are big cores, and one more (the three of a two-big-core phone add up to ~1.7
+                // cores of work at 30 fps), each busy at least 15 % of a core (30 of 200 ticks).
+                int heavy = 0;
+                std::string text;
+                for (const Seen& s : seen)
+                {
+                    const bool big = OursHeavyCandidate(s.name) && heavy < s_bigCount + 1 && s.delta >= 30;
+                    if (big)
+                        heavy++;
+                    const int want = big ? 1 : 0;
+                    auto p = placed.find(s.tid);
+                    if (p != placed.end() && p->second == want)
+                        continue;
+                    if (sched_setaffinity(s.tid, sizeof(cpu_set_t), big ? &s_bigSet : &s_littleSet) == 0)
+                    {
+                        placed[s.tid] = want;
+                        if (big)
+                            text += std::format(" {} ({}%)", s.name, s.delta / 2);
+                    }
+                }
+                if (!text.empty() && logged < 20)
+                {
+                    logged++;
+                    fprintf(stderr, "[cpu] big cores now for:%s\n", text.c_str());
+                }
+            }
+        }
+
+        // Starts the balancer when the CPU has little cores; false: it doesn't.
+        bool StartBigCoreBalancer(const cpu_set_t& allowed)
+        {
+            const char* v = std::getenv("NFSMW_BIG_CORES");
+            if (v && v[0] == '0')
+                return false;
+            uint64_t most = 0;
+            for (int cpu = 0; cpu < CPU_SETSIZE; cpu++)
+                if (CPU_ISSET(cpu, &allowed))
+                    most = std::max(most, ReadCpuValue(cpu, "cpu_capacity"));
+            if (most == 0)
+                return false;
+            CPU_ZERO(&s_bigSet);
+            CPU_ZERO(&s_littleSet);
+            int little = 0;
+            for (int cpu = 0; cpu < CPU_SETSIZE; cpu++)
+                if (CPU_ISSET(cpu, &allowed))
+                {
+                    if (ReadCpuValue(cpu, "cpu_capacity") * 10 >= most * 7)
+                    {
+                        CPU_SET(cpu, &s_bigSet);
+                        s_bigCount++;
+                    }
+                    else
+                    {
+                        CPU_SET(cpu, &s_littleSet);
+                        little++;
+                    }
+                }
+            if (little == 0 || s_bigCount == 0 || s_bigCount > 4)
+                return false;
+            fprintf(stderr, "[cpu] big cores %s, little ones %s: our busiest threads on the big ones (every 2 s)\n",
+                CpuList(s_bigSet).c_str(), CpuList(s_littleSet).c_str());
+            std::thread(BalanceLoop).detach();
+            return true;
+        }
+    }
+#endif
+
     void ReserveFastCore()
     {
 #ifdef __linux__
@@ -49,6 +191,13 @@ namespace hostcpu
         const char* mode = std::getenv("NFSMW_CP_OWN_CORE");
         if (mode && mode[0] == '0')
             return;
+#ifdef __ANDROID__
+        {
+            cpu_set_t all;
+            if (sched_getaffinity(0, sizeof(all), &all) == 0 && StartBigCoreBalancer(all))
+                return;  // (no core of its own: the balancer places the command processor too)
+        }
+#endif
         bool fastOnly = mode && strcmp(mode, "fast") == 0;
         cpu_set_t allowed;
         if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0)
