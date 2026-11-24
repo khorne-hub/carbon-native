@@ -81,7 +81,7 @@ final class GameInstaller {
             if (out.containsKey("default.xex"))
                 return out;
         }
-        why[0] = Look.L("no es una imagen de un disco de Xbox 360", "not an Xbox 360 disc image");
+        why[0] = Look.L("Ese archivo no es una imagen de un disco de Xbox 360.", "That file isn't an Xbox 360 disc image.");
         return null;
     }
 
@@ -90,7 +90,7 @@ final class GameInstaller {
         while (b.hasRemaining()) {
             int got = ch.read(b, at + b.position());
             if (got < 0)
-                throw new Exception(Look.L("la imagen está cortada (termina antes)", "the image is cut short"));
+                throw new Exception(CUT);
         }
         b.flip();
         return b;
@@ -132,11 +132,13 @@ final class GameInstaller {
     /** From an image through its descriptor. Null when it worked, else the error. */
     String installImage(ParcelFileDescriptor pfd, String name, File dst, Progress p) {
         try (FileInputStream fin = new FileInputStream(pfd.getFileDescriptor()); FileChannel ch = fin.getChannel()) {
-            p.step(0, Look.L("Leyendo la imagen ", "Reading the image ") + name);
+            p.step(0, Look.L("Abriendo el juego…", "Opening the game…"));
             String[] why = new String[1];
             Map<String, Located> files = listImage(ch, why);
-            if (files == null)
-                return name + ": " + why[0];
+            if (files == null) {
+                NfscActivity.jlog("image " + name + ": " + why[0]);
+                return why[0];
+            }
             Map<String, Located> byLower = new HashMap<>();
             for (Map.Entry<String, Located> e : files.entrySet())
                 byLower.put(e.getKey().toLowerCase(Locale.US), e.getValue());
@@ -145,8 +147,10 @@ final class GameInstaller {
                 if (l == null)
                     return null;
                 long end = l.start + l.size;
-                if (end > ch.size())
-                    throw new Exception(Look.L("la imagen está incompleta (", "the image is incomplete (") + e.path + ")");
+                if (end > ch.size()) {
+                    NfscActivity.jlog("image: " + e.path + " ends past the image (" + end + " / " + ch.size() + ")");
+                    throw new Exception(CUT);
+                }
                 return new Source() {
                     long at = l.start;
                     public long size() { return l.size; }
@@ -158,7 +162,7 @@ final class GameInstaller {
                         while (b.hasRemaining()) {
                             int got = ch.read(b, at + b.position());
                             if (got < 0)
-                                throw new Exception(Look.L("la imagen está cortada", "the image is cut short"));
+                                throw new Exception(CUT);
                         }
                         at += n;
                         return n;
@@ -167,8 +171,23 @@ final class GameInstaller {
                 };
             });
         } catch (Exception e) {
-            return e.getMessage() != null ? e.getMessage() : e.toString();
+            return failure(e);
         }
+    }
+
+    static final String CUT = Look.L("La imagen del juego está incompleta (se cortó al copiarla al teléfono). Copiala de nuevo.",
+        "The game image is incomplete (it was cut short copying it to the phone). Copy it again.");
+    static final String EDITION = Look.L("Este no es el disco que hace falta: tiene que ser Need for Speed: Carbon Collector's Edition (USA).",
+        "This isn't the disc needed: it has to be Need for Speed: Carbon Collector's Edition (USA).");
+
+    /** An exception's message for the page: ours as they are, anything else plain (the details go to the log). */
+    static String failure(Exception e) {
+        String m = e.getMessage();
+        if (m != null && (m.equals(CUT) || m.equals(EDITION)))
+            return m;
+        NfscActivity.jlog("import: " + e);
+        return Look.L("No se pudo leer el juego. Probá de nuevo; si vuelve a pasar, compartí el registro.",
+            "The game couldn't be read. Try again; if it happens again, share the log.");
     }
 
     /** From an extracted disc picked as a folder: `files` maps each path under the disc's root to its document. */
@@ -204,14 +223,16 @@ final class GameInstaller {
             // Everything there first (the edition, missing files, sizes), then the room for it, then the copy.
             for (Entry e : manifest) {
                 Source s = opener.open(e);
-                if (s == null)
-                    return Look.L("Falta ", "Missing: ") + e.path + Look.L(" (¿es la Collector's Edition de USA?)", " (is it the USA Collector's Edition?)");
+                if (s == null) {
+                    NfscActivity.jlog("import: " + e.path + " isn't there");
+                    return EDITION;
+                }
                 long size = s.size();
                 s.close();
-                if (size != e.size)
-                    return e.path + Look.L(" no tiene el tamaño del disco conocido: ", " isn't the known disc's size: ") + size + " / " + e.size
-                        + (e.path.equals("default.xex") ? Look.L(" (otra edición del juego: hace falta la Collector's Edition de USA)",
-                            " (another edition: the USA Collector's Edition is needed)") : "");
+                if (size != e.size) {
+                    NfscActivity.jlog("import: " + e.path + " is " + size + " bytes, the known disc's " + e.size);
+                    return EDITION;
+                }
             }
             dst.mkdirs();
             long need = totalBytes;
@@ -222,8 +243,8 @@ final class GameInstaller {
             }
             long free = new StatFs(dst.getAbsolutePath()).getAvailableBytes();
             if (free < need + (64L << 20))
-                return String.format(Locale.US, Look.L("No hay lugar: hacen falta %.1f GB libres y hay %.1f GB.", "Not enough room: %.1f GB needed, %.1f GB free."),
-                    (need + (64L << 20)) / 1e9, free / 1e9);
+                return String.format(Locale.US, Look.L("No hay lugar en el teléfono: hacen falta %.1f GB libres y hay %.1f GB.",
+                    "Not enough room on the phone: %.1f GB needed, %.1f GB free."), (need + (64L << 20)) / 1e9, free / 1e9);
             byte[] buf = new byte[1 << 20];
             long done = 0, t0 = System.currentTimeMillis(), lastUi = 0;
             int index = 0;
@@ -244,8 +265,8 @@ final class GameInstaller {
                             double secs = (now - t0) / 1000.0, rate = secs > 1 ? done / secs : 0;
                             String eta = rate > 0 && totalBytes > done ? String.format(Locale.US, " · %s %s", Look.L("faltan", "left"),
                                 fmtTime((totalBytes - done) / rate)) : "";
-                            p.step((float) ((double) done / totalBytes), String.format(Locale.US, "%s %d/%d · %.2f / %.2f GB%s · %s",
-                                Look.L("Copiando y verificando", "Copying and verifying"), index, manifest.size(), done / 1e9, totalBytes / 1e9, eta, e.path));
+                            p.step((float) ((double) done / totalBytes), String.format(Locale.US, "%s · %.1f / %.1f GB%s",
+                                Look.L("Copiando el juego", "Copying the game"), done / 1e9, totalBytes / 1e9, eta));
                         }
                     }
                 } finally {
@@ -254,18 +275,21 @@ final class GameInstaller {
                 String got = hex(sha.digest());
                 if (!got.equals(e.sha)) {
                     part.delete();
-                    return e.path + Look.L(" no coincide con el disco conocido (SHA-256 distinto): la imagen está dañada o es otra edición.",
-                        " doesn't match the known disc (another SHA-256): the image is damaged or another edition.");
+                    NfscActivity.jlog("import: " + e.path + " SHA-256 " + got + ", the known disc's " + e.sha);
+                    return Look.L("La copia del juego está dañada o es de otra edición. Probá con otra copia de tu disco.",
+                        "The copy of the game is damaged or another edition. Try another copy of your disc.");
                 }
                 out.delete();
-                if (!part.renameTo(out))
-                    return Look.L("No se pudo guardar ", "Couldn't save ") + e.path;
+                if (!part.renameTo(out)) {
+                    NfscActivity.jlog("import: couldn't rename " + part);
+                    return Look.L("No se pudo guardar el juego en el teléfono (¿hay lugar?).", "The game couldn't be saved on the phone (is there room?).");
+                }
             }
-            p.step(1, String.format(Locale.US, Look.L("Listo: %d archivos copiados y verificados (%.2f GB)", "Done: %d files copied and verified (%.2f GB)"),
-                manifest.size(), totalBytes / 1e9));
+            NfscActivity.jlog(String.format(Locale.US, "import: %d files copied and verified (%.2f GB)", manifest.size(), totalBytes / 1e9));
+            p.step(1, Look.L("Listo: el juego está copiado y revisado", "Done: the game is copied and checked"));
             return null;
         } catch (Exception ex) {
-            return ex.getMessage() != null ? ex.getMessage() : ex.toString();
+            return failure(ex);
         }
     }
 

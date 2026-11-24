@@ -4257,7 +4257,7 @@ void main()
             settings::SetDeviceDefault(settings::Id::Scaling, double(int(settings::ScalingMode::Linear)), why);
             // Once, also where settings.toml already holds the filter (an install from before): the player can
             // choose bicubic again.
-            if (!port::P().lowEndLinearApplied)
+            if (port::LowEndChosen() && !port::P().lowEndLinearApplied)
             {
                 settings::Set(settings::Id::Scaling, double(int(settings::ScalingMode::Linear)));
                 port::P().lowEndLinearApplied = true;

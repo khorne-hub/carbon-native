@@ -130,8 +130,6 @@ public class NfscActivity extends SDLActivity {
                                 capMb = Integer.parseInt(line.substring(11).trim());
                             else if (line.startsWith("logs_kept="))
                                 kept = Integer.parseInt(line.substring(10).trim());
-                            else if (line.startsWith("compat_renderer="))
-                                compatRenderer = line.substring(16).trim().equals("1");
                         }
                     } catch (Exception e) {
                         Log.w(TAG, "nfsc-port.ini: " + e);
@@ -171,6 +169,8 @@ public class NfscActivity extends SDLActivity {
             testRuntime = lib.length();
         } else if (lib.isFile() && !gameFilesInstalled()) {
             jlog("the game's files aren't in the game folder yet: the import page");
+        } else if (lib.isFile() && importAsked(ext)) {
+            jlog("the import page, asked from Settings > System (to update the game's code or files)");
         } else if (lib.isFile()) {
             try {
                 startMarker(ext);
@@ -184,18 +184,34 @@ public class NfscActivity extends SDLActivity {
         fullscreen();
         if (!hasGame)
             showMissingPage();
-        else if (safeMode)
-            showSafeModeNotice();
     }
 
     boolean hasGame;
-    boolean compatRenderer;  // Settings > System > Compatible renderer (nfsc-port.ini compat_renderer)
     boolean safeMode;
+
+    /** Settings > System > Update the game's code (openImportPage) left this flag: the import page once, with PLAY. */
+    boolean importAsked(File ext) {
+        File flag = ext != null ? new File(ext, "data/speedbreaker-carbon/show_import") : null;
+        return flag != null && flag.isFile() && flag.delete();
+    }
+
+    /** From the native menu (Settings > System > Update the game's code): the app again, on the import page. */
+    public void openImportPage() {
+        File ext = getExternalFilesDir(null);
+        try (FileOutputStream o = new FileOutputStream(new File(ext, "data/speedbreaker-carbon/show_import"))) {
+            o.write('1');
+        } catch (Exception e) {
+            jlog("show_import: " + e);
+        }
+        jlog("the import page asked from the settings: restarting");
+        runOnUiThread(this::restartApp);
+    }
     String crashedLog;  // the native log of the start that ended early
 
-    /** The game is about to start: a marker the native side removes a minute in (port.cpp). Still there now: the last
-     *  start ended before that (a crash, the system closing it), so this one is in safe mode (NFSC_SAFE_MODE: 60 FPS,
-     *  the low-end mode, no Smooth Motion) and says so, with its log to share. */
+    /** The game is about to start: a marker the native side removes a minute in, or when the app goes to the
+     *  background (port.cpp). Still there now: the last start ended before that (a crash, the system closing it), so
+     *  this one is in safe mode (NFSC_SAFE_MODE: 60 FPS at most, the low-end mode, no Smooth Motion, the renderer's
+     *  compatible path), quietly: the log says so, and Settings > System > Share the log carries it. */
     void startMarker(File ext) {
         if (ext == null)
             return;
@@ -210,13 +226,13 @@ public class NfscActivity extends SDLActivity {
             }
             jlog("the last start ended early (" + crashedLog + "): safe mode");
         }
-        if (safeMode || compatRenderer) {
-            // The renderer's compatible path (the one Mali runs): ordinary descriptor sets instead of push
+        if (safeMode) {
+            // The renderer's compatible path (the one Mali runs anyway): ordinary descriptor sets instead of push
             // descriptors, DXT textures decoded to RGBA8 instead of sampled as BC.
             try {
                 Os.setenv("NFSMW_PUSH_FALLBACK", "1", true);
                 Os.setenv("NFSMW_DECODE_BC", "1", true);
-                jlog("compatible renderer (" + (safeMode ? "safe mode" : "setting") + "): no push descriptors, BC decoded");
+                jlog("compatible renderer (safe mode): no push descriptors, BC decoded");
             } catch (Exception e) {
                 jlog("setenv: " + e);
             }
@@ -228,20 +244,6 @@ public class NfscActivity extends SDLActivity {
         }
     }
 
-    void showSafeModeNotice() {
-        Look.Choice[] choices = {
-            new Look.Choice(Look.L("Compartir registro", "Share the log"), false, () -> shareFile(crashedLog, "text/plain")),
-            new Look.Choice(Look.L("Seguir", "Go on"), true, () -> {}),
-        };
-        try {
-            Look.notice(this, Look.L("Modo seguro", "Safe mode"), Look.L("El juego se cerró la vez pasada antes de llegar al menú. "
-                + "Esta vez arranca en modo seguro: 60 FPS, gama baja y sin Smooth Motion. Si vuelve a pasar, compartí el registro.",
-                "The game closed last time before reaching the menu. This time it starts in safe mode: 60 FPS, low end and no "
-                + "Smooth Motion. If it happens again, share the log."), false, choices);
-        } catch (Throwable t) {
-            jlog("safe mode notice: " + t);
-        }
-    }
     long testRuntime;  // the size of a test runtime found instead of the game's code, else 0
     MissingPage missingPage;
 
@@ -252,15 +254,14 @@ public class NfscActivity extends SDLActivity {
             () -> shareFile(newestNativeLog(), "text/plain"));
         addContentView(missingPage, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         if (codeReady())
-            missingPage.codeStatus(1, String.format(Locale.US, Look.L("Código del juego: listo (%.1f MB)", "The game's code: ready (%.1f MB)"),
-                gameLib().length() / 1048576.0));
+            missingPage.codeStatus(1, Look.L("Código del juego: listo", "The game's code: ready"));
         if (gameFilesInstalled())
-            missingPage.filesStatus(1, Look.L("Archivos del juego: están", "The game's files: there"));
+            missingPage.filesStatus(1, Look.L("Archivos del juego: listos", "The game's files: ready"));
         if (codeReady() && gameFilesInstalled())
             missingPage.ready();
         if (testRuntime > 0)
-            missingPage.codeStatus(-1, String.format(Locale.US, Look.L("Hay un código de prueba (%.1f MB) que no trae el juego: importá tu libspeedbreaker.so",
-                "There is a test runtime (%.1f MB) without the game: import your libspeedbreaker.so"), testRuntime / 1048576.0));
+            missingPage.codeStatus(-1, Look.L("El código del juego que hay no sirve: importá el libspeedbreaker.so que vino con la app",
+                "The game's code that is there is no good: import the libspeedbreaker.so that came with the app"));
         jlog("missing-code page shown" + (testRuntime > 0 ? " (a test runtime is there)" : ""));
     }
 
@@ -389,8 +390,8 @@ public class NfscActivity extends SDLActivity {
     void nativeMissing(Throwable t) {
         jlog("native call: " + t);
         runOnUiThread(() -> android.widget.Toast.makeText(this, Look.L("Este código del juego es de otra versión: importá el libspeedbreaker.so "
-            + "que vino con esta app (Ajustes > Sistema > Compartir registro).", "This game's code is from another version: import the "
-            + "libspeedbreaker.so that came with this app."), android.widget.Toast.LENGTH_LONG).show());
+            + "que vino con esta app.", "This game's code is from another version: import the libspeedbreaker.so that came with this "
+            + "app."), android.widget.Toast.LENGTH_LONG).show());
     }
 
     static final int PICK_ISO = 1, PICK_FOLDER = 2, PICK_LAYOUT = 3;
@@ -504,7 +505,8 @@ public class NfscActivity extends SDLActivity {
         } catch (Exception e) {
             jlog("picker: " + e);
             if (missingPage != null)
-                missingPage.progress(false, -1, Look.L("No hay selector de archivos: ", "No file picker: ") + e.getMessage(), true);
+                missingPage.progress(false, -1, Look.L("Este teléfono no tiene un selector de archivos para elegir la carpeta.",
+                    "This phone has no file picker to choose the folder with."), true);
         }
     }
 
@@ -540,7 +542,7 @@ public class NfscActivity extends SDLActivity {
         File dst = gameLib(), tmp = new File(getFilesDir(), GAME_LIB + ".new");
         String error = null;
         long copied = 0;
-        ui(() -> missingPage.codeStatus(0, Look.L("Copiando ", "Copying ") + name + "…"));
+        ui(() -> missingPage.codeStatus(0, Look.L("Copiando el código del juego…", "Copying the game's code…")));
         try (InputStream in = getContentResolver().openInputStream(uri); OutputStream out = new FileOutputStream(tmp)) {
             byte[] buf = new byte[1 << 20];
             byte[] head = new byte[20];
@@ -567,32 +569,31 @@ public class NfscActivity extends SDLActivity {
             }
             boolean elf = got >= 20 && head[0] == 0x7F && head[1] == 'E' && head[2] == 'L' && head[3] == 'F';
             int machine = (head[18] & 0xFF) | ((head[19] & 0xFF) << 8);
-            if (!elf)
-                error = Look.L("no es una biblioteca de Android (ELF)", "not an Android library (ELF)");
-            else if (head[4] != 2 || head[5] != 1 || machine != 183)
-                error = Look.L("es un ELF, pero no para arm64 (aarch64)", "an ELF, but not for arm64 (aarch64)");
-            else if (copied < MIN_GAME_LIB)
-                error = Look.L("es un código de prueba, no el del juego", "a test runtime, not the game's code");
+            if (!elf || head[4] != 2 || head[5] != 1 || machine != 183 || copied < MIN_GAME_LIB)
+                error = Look.L("Ese libspeedbreaker.so no es el código del juego para este teléfono.",
+                    "That libspeedbreaker.so isn't the game's code for this phone.");
             else if (abi != PORT_ABI)
-                error = Look.L("este código del juego es de otra versión: usá el libspeedbreaker.so que vino con esta app",
-                    "this game's code is from another version: use the libspeedbreaker.so that came with this app")
-                    + (abi < 0 ? "" : " (" + abi + " / " + PORT_ABI + ")");
+                error = Look.L("Ese libspeedbreaker.so es de otra versión: usá el que vino con esta app.",
+                    "That libspeedbreaker.so is from another version: use the one that came with this app.");
+            if (error != null)
+                jlog("game's code: elf " + elf + ", class " + head[4] + ", data " + head[5] + ", machine " + machine + ", " + copied
+                    + " bytes, version " + abi + " (this app: " + PORT_ABI + ")");
         } catch (Exception e) {
-            error = e.toString();
+            jlog("game's code: " + e);
+            error = Look.L("No se pudo leer libspeedbreaker.so. Probá de nuevo.", "libspeedbreaker.so couldn't be read. Try again.");
         }
         if (error == null && !tmp.renameTo(dst))
-            error = Look.L("no se pudo guardar en la carpeta de la app", "couldn't save it in the app's folder");
+            error = Look.L("No se pudo guardar el código del juego en el teléfono (¿hay lugar?).",
+                "The game's code couldn't be saved on the phone (is there room?).");
         if (error != null)
             tmp.delete();
         final long bytes = copied;
         jlog("game's code from " + uri + ": " + (error != null ? error : bytes + " bytes"));
         if (error != null) {
-            final String err = name + ": " + error;
-            ui(() -> missingPage.codeStatus(-1, err));
-            return err;
+            ui(() -> missingPage.codeStatus(-1, Look.L("Código del juego: no sirve", "The game's code: no good")));
+            return error;
         }
-        ui(() -> missingPage.codeStatus(1, Look.L("Código del juego: listo (", "The game's code: ready (") + name + ", "
-            + String.format(Locale.US, "%.1f MB", bytes / 1048576.0) + ")"));
+        ui(() -> missingPage.codeStatus(1, Look.L("Código del juego: listo", "The game's code: ready")));
         return null;
     }
 
@@ -639,19 +640,21 @@ public class NfscActivity extends SDLActivity {
                     jlog("folder: " + files.size() + " files; code " + libName + ", image " + imageName + ", extracted disc "
                         + (discRoot != null ? "'" + discRoot + "' (" + discFiles.size() + " files)" : "no"));
                     if (lib == null && image == null && discRoot == null) {
-                        fail(Look.L("En la carpeta no hay una imagen del juego (.iso / .xiso), ni el disco extraído (default.xex), "
-                            + "ni el código (libspeedbreaker.so).", "The folder holds no game image (.iso / .xiso), no extracted disc "
-                            + "(default.xex) and no game's code (libspeedbreaker.so)."));
+                        fail(Look.L("En esa carpeta no está el juego (.iso) ni libspeedbreaker.so. Elegí la carpeta donde los copiaste.",
+                            "That folder holds neither the game (.iso) nor libspeedbreaker.so. Pick the folder you copied them to."));
                         return;
                     }
                 }
-                if (lib != null && copyGameLib(lib, libName) != null) {
-                    fail(Look.L("El código del juego no sirve (arriba, en rojo).", "The game's code is no good (above, in red)."));
-                    return;
+                if (lib != null) {
+                    String err = copyGameLib(lib, libName);
+                    if (err != null) {
+                        fail(err);
+                        return;
+                    }
                 }
                 if (!codeReady()) {
-                    fail(Look.L("Falta el código del juego (libspeedbreaker.so): ponelo en la carpeta.",
-                        "The game's code (libspeedbreaker.so) is missing: put it in the folder."));
+                    fail(Look.L("Falta libspeedbreaker.so: copialo a la misma carpeta que el juego y volvé a importarla.",
+                        "libspeedbreaker.so is missing: copy it to the same folder as the game and import it again."));
                     return;
                 }
                 if (image == null && discRoot == null) {
@@ -659,8 +662,8 @@ public class NfscActivity extends SDLActivity {
                         done();
                         return;
                     }
-                    ui(() -> missingPage.progress(false, -1, Look.L("Código listo. Falta la imagen del juego (.iso): importá la carpeta con ella.",
-                        "The code is ready. The game image (.iso) is missing: import the folder with it."), true));
+                    ui(() -> missingPage.progress(false, -1, Look.L("Código listo. Falta el juego (.iso): importá la carpeta donde está.",
+                        "The code is ready. The game (.iso) is missing: import the folder it is in."), true));
                     return;
                 }
                 loggedTenth = -1;
@@ -685,14 +688,15 @@ public class NfscActivity extends SDLActivity {
                 jlog("import result: " + (error == null ? "ok" : error));
                 if (error != null && !error.isEmpty()) {
                     final String err = error;
-                    ui(() -> missingPage.filesStatus(-1, Look.L("Archivos del juego: ", "The game's files: ") + err));
-                    fail(Look.L("No se pudo importar el juego: ", "The game couldn't be imported: ") + err);
+                    ui(() -> missingPage.filesStatus(-1, Look.L("Archivos del juego: no se pudieron importar", "The game's files: couldn't be imported")));
+                    fail(err);
                     return;
                 }
                 done();
             } catch (Throwable t) {
                 jlog("import: " + android.util.Log.getStackTraceString(t));
-                fail(t.toString());
+                fail(Look.L("No se pudo leer la carpeta. Probá de nuevo; si vuelve a pasar, compartí el registro.",
+                    "The folder couldn't be read. Try again; if it happens again, share the log."));
             }
         }, "nfsc-import").start();
     }
@@ -706,14 +710,18 @@ public class NfscActivity extends SDLActivity {
     void done() {
         jlog("import: the game is ready; starting it");
         ui(() -> {
-            missingPage.filesStatus(1, Look.L("Archivos del juego: copiados y verificados", "The game's files: copied and verified"));
-            missingPage.progress(false, -1, Look.L("Listo: arrancando el juego…", "Done: starting the game…"), false);
+            missingPage.filesStatus(1, Look.L("Archivos del juego: listos", "The game's files: ready"));
+            missingPage.progress(false, -1, Look.L("¡Listo! Arrancando el juego…", "Done! Starting the game…"), false);
             missingPage.ready();
         });
         new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(this::restartApp, 1500);
     }
 
     void restartApp() {
+        // (Not a start that went wrong: the next one isn't in safe mode.)
+        File ext = getExternalFilesDir(null);
+        if (ext != null)
+            new File(ext, "data/speedbreaker-carbon/launch_pending").delete();
         Intent i = getPackageManager().getLaunchIntentForPackage(getPackageName());
         if (i != null) {
             i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);

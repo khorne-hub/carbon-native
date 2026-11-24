@@ -57,6 +57,9 @@
 #ifdef __linux__
 #include <elf.h>
 #include <link.h>
+#ifdef __ANDROID__
+#include <port/port_settings.h>
+#endif
 #endif
 
 namespace report
@@ -834,7 +837,13 @@ namespace report
         if (seen == newest)
             return;
         fprintf(stderr, "[crash] an earlier session crashed: %s\n", (dir / newest).string().c_str());
+#ifdef __ANDROID__
+        // (Our menu: Settings > System > Share the log carries the crash reports.)
+        ui::Toast(port::L("El juego se cerró la vez pasada. Para avisar: Ajustes (botón Atrás) > Sistema > Compartir registro.",
+            "The game closed last time. To report it: Settings (the Back button) > System > Share the log."), 15.0);
+#else
         ui::Toast(std::format("The game crashed last time and saved a crash report. To send it: {}.", detail::kSaveBugReportHint), 15.0);
+#endif
         std::ofstream out(seenPath, std::ios::trunc);
         out << newest << "\n";
     }

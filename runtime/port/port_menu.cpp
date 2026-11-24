@@ -171,7 +171,7 @@ namespace port
             case Id::Sharpening: return "Cuánto afila FSR la imagen agrandada.";
             case Id::AntiAliasing: return "Suaviza los bordes dentados.";
             case Id::AspectRatio: return "Llenar la pantalla (más campo de visión, el HUD en 16:9) o 16:9 con bandas.";
-            case Id::Anisotropy: return "Nitidez de las texturas del piso a lo lejos. Auto: 4x en GPU integradas.";
+            case Id::Anisotropy: return "Nitidez de las texturas del piso a lo lejos. Auto: 4x en la GPU de un teléfono.";
             case Id::Mipmaps: return "Las versiones chicas de las texturas: menos parpadeo a lo lejos.";
             case Id::ShadowResolution: return "Resolución del mapa de sombras del sol (1x = 1600x1600).";
             case Id::Brightness: return "El brillo de la imagen del juego.";
@@ -190,11 +190,25 @@ namespace port
             }
         }
 
+        // English for the runtime's descriptions that speak of other platforms (Steam Deck, iPad, a wheel).
+        const char* EnHelp(Id id)
+        {
+            switch (id)
+            {
+            case Id::InternalResolution: return "The resolution the game draws at (multiples of 720p). Auto picks it by the screen and the GPU.";
+            case Id::Anisotropy: return "Keeps roads and walls sharp at a distance. Auto: 4x on a phone's GPU.";
+            case Id::AspectRatio: return "Fill the screen (a wider view, the HUD at 16:9) or 16:9 with bars.";
+            case Id::Vibration: return "The controller's rumble.";
+            case Id::AntiAliasing: return "Smooths jagged edges.";
+            default: return nullptr;
+            }
+        }
+
         std::string HelpFor(Id id)
         {
             const settings::Option& o = settings::Info(id);
-            const char* es = P().lang == Lang::Es ? EsHelp(id) : nullptr;
-            std::string h = es ? es : o.description ? o.description : "";
+            const char* own = P().lang == Lang::Es ? EsHelp(id) : EnHelp(id);
+            std::string h = own ? own : o.description ? o.description : "";
             if (o.apply == settings::Apply::Restart)
                 h += L(" (se aplica al reiniciar)", " (applies at the next start)");
             if (settings::EnvOverride(id))
@@ -253,14 +267,6 @@ namespace port
                 break;
             }
             ImGui::PopID();
-        }
-
-        void Phase2Row(const char* es, const char* en)
-        {
-            ImGui::BeginDisabled();
-            ActionRow(L(es, en), L("con el juego", "needs the game"),
-                L("El runtime todavía no lo expone: se agrega cuando esté el juego (fase 2).", "The runtime doesn't expose it yet: added once the game is here (phase 2)."));
-            ImGui::EndDisabled();
         }
 
         // The look's presets: contrast, saturation, gamma, temperature.
@@ -360,27 +366,35 @@ namespace port
             }
             SbRow(Id::Sharpening);
             SbRow(Id::AntiAliasing);
-            Note(L("MSAA: el renderer resuelve las superficies de la 360 sin multimuestreo; el antialiasing es un pase de posproceso (arriba).",
-                   "MSAA: the renderer resolves the 360's surfaces without multisampling; anti-aliasing is a post-processing pass (above)."));
             SbRow(Id::AspectRatio);
 
             Section(L("PRESENTACIÓN", "PRESENTATION"));
             {
-                static const int values[] = { -1, 30, 60, 90, 120, 144, 0 };
-                static const char* names[] = { "Auto (30 si calienta)", "30", "60", "90", "120", "144", "Sin tope" };
-                static const char* namesEn[] = { "Auto (30 when hot)", "30", "60", "90", "120", "144", "No cap" };
+                // Above 60 only with Smooth Motion (in-between pictures): without it the game still draws 60.
+                const bool high = fps::HighRateReady();
+                static const int valuesHigh[] = { -1, 30, 60, 90, 120, 144, 0 }, values60[] = { -1, 30, 60, 0 };
+                static const char* namesHigh[] = { "Auto (30 si calienta)", "30", "60", "90", "120", "144", "Sin tope" };
+                static const char* namesHighEn[] = { "Auto (30 when hot)", "30", "60", "90", "120", "144", "No cap" };
+                static const char* names60[] = { "Auto (30 si calienta)", "30", "60", "Sin tope" };
+                static const char* names60En[] = { "Auto (30 when hot)", "30", "60", "No cap" };
+                const int* values = high ? valuesHigh : values60;
+                const int count = high ? 7 : 4;
+                if (!high && P().fps > 60)
+                {
+                    P().fps = 60;
+                    fps::Apply();
+                }
                 int cur = 2;
-                for (int i = 0; i < 7; i++)
+                for (int i = 0; i < count; i++)
                     if (values[i] == P().fps)
                         cur = i;
                 static std::string help;
-                help = std::string(L("El juego corre su mundo a 60 pasos por segundo. Por encima de 60 se pide esa frecuencia a la pantalla y "
-                                     "se dibujan cuadros intermedios (movimiento suave: 120 en una pantalla de 120 Hz; se aplica al reiniciar; "
-                                     "conectado con el juego en la fase 2). Pantalla: ",
-                                     "The game runs its world at 60 steps a second. Above 60 the display is asked for that rate and pictures in "
-                                     "between are drawn (smooth motion: 120 on a 120 Hz screen; applies at the next start; connected with the "
-                                     "game in phase 2). Display: ")) + jni::RefreshRates() + " Hz.";
-                if (Choice(L("FPS objetivo", "Target FPS"), &cur, P().lang == Lang::Es ? names : namesEn, 7, help.c_str()))
+                help = std::string(L("Cuántos cuadros por segundo dibuja el juego. Auto: 60, o 30 si el teléfono se calienta. Sin tope: sin "
+                                     "sincronía vertical. Pantalla: ",
+                                     "How many pictures a second the game draws. Auto: 60, or 30 when the phone gets hot. No cap: no "
+                                     "V-Sync. Display: ")) + jni::RefreshRates() + " Hz.";
+                const char* const* names = high ? (P().lang == Lang::Es ? namesHigh : namesHighEn) : (P().lang == Lang::Es ? names60 : names60En);
+                if (Choice(L("FPS objetivo", "Target FPS"), &cur, names, count, help.c_str()))
                 {
                     P().fps = values[cur];
                     fps::Apply();
@@ -466,36 +480,23 @@ namespace port
             {
                 static const char* noYes[] = { "No", "Sí" };
                 static const char* noYesEn[] = { "No", "Yes" };
-                int wob = P().ps1Wobble ? 1 : 0, aff = P().ps1Affine ? 1 : 0;
+                int wob = P().ps1Wobble ? 1 : 0;
                 if (Choice(L("Temblor de vértices", "Vertex wobble"), &wob, P().lang == Lang::Es ? noYes : noYesEn, 2,
                         L("Los vértices del mundo y los autos pegados a una grilla de 320x240, como en la PS1: los polígonos tiemblan al moverse. "
                           "El HUD y los menús no.",
                           "The world's and the cars' vertices snapped to a 320x240 grid, as on the PS1: polygons wobble as they move. Not the HUD "
                           "or the menus.")))
                     P().ps1Wobble = wob != 0;
-                if (PendingChoice(L("Texturas sin perspectiva", "Affine textures"), &aff, P().lang == Lang::Es ? noYes : noYesEn, 2,
-                        L("Texturas sin corrección de perspectiva (se deforman de cerca). Va en los shaders del juego: se conecta con el disco.",
-                          "Textures without perspective correction (they warp up close). It goes in the game's shaders: connected with the disc.")))
-                    P().ps1Affine = aff != 0;
             }
             ImGui::EndDisabled();
             PreviewRow();
 
             Section(L("DETALLE DEL JUEGO", "THE GAME'S DETAIL"));
             {
-                const char* help = L("Una opción del propio juego: se elige y se guarda ya, y se aplica cuando se conecte con su código (fase 2, con el disco).",
-                                     "One of the game's own options: chosen and saved now, applied once it is connected with its code (phase 2, with the disc).");
-                static const char* shadows[] = { "No", "Baja", "Alta", "Máxima" };
-                static const char* shadowsEn[] = { "Off", "Low", "High", "Highest" };
                 static const char* onOff[] = { "No", "Sí" };
                 static const char* onOffEn[] = { "Off", "On" };
-                static const char* amount[] = { "Pocas", "Normales", "Muchas" };
-                static const char* amountEn[] = { "Few", "Normal", "Many" };
                 const bool es = P().lang == Lang::Es;
-                P().gameShadows = std::clamp(P().gameShadows, 0, 3);
                 P().gameMotionBlur = std::clamp(P().gameMotionBlur, 0, 1);
-                P().gameBloom = std::clamp(P().gameBloom, 0, 1);
-                P().gameParticles = std::clamp(P().gameParticles, 0, 2);
                 static const char* world[] = { "Muy bajo", "Bajo", "Medio", "Original" };
                 static const char* worldEn[] = { "Very low", "Low", "Medium", "Original" };
                 static const char* carRefl[] = { "Mínimos", "Bajos", "Medios", "Originales" };
@@ -528,9 +529,6 @@ namespace port
                 Choice(L("Desenfoque de movimiento", "Motion blur"), &P().gameMotionBlur, es ? onOff : onOffEn, 2,
                     L("El desenfoque del propio juego a alta velocidad. Se aplica al instante.",
                       "The game's own blur at speed. Applies at once."));
-                PendingChoice(L("Sombras", "Shadows"), &P().gameShadows, es ? shadows : shadowsEn, 4, help);
-                PendingChoice(L("Resplandor (bloom)", "Bloom"), &P().gameBloom, es ? onOff : onOffEn, 2, help);
-                PendingChoice(L("Partículas", "Particles"), &P().gameParticles, es ? amount : amountEn, 3, help);
             }
         }
 
@@ -612,19 +610,16 @@ namespace port
                 static const char* modesEn[] = { "Auto", "On", "Off" };
                 P().lowEnd = std::clamp(P().lowEnd, 0, 2);
                 Choice(L("Modo gama baja", "Low-end mode"), &P().lowEnd, P().lang == Lang::Es ? modes : modesEn, 3,
-                    L("Auto: activo con GPU Mali. Resolución interna Auto a 720p, sin antialiasing, anisotrópico 2x y el desenfoque de "
-                      "movimiento del juego apagado (se puede volver a prender). Se aplica al reiniciar.",
-                      "Auto: on with a Mali GPU. Internal Resolution Auto at 720p, no anti-aliasing, 2x anisotropic filtering and the "
-                      "game's motion blur off (it can be turned back on). Applies at the next start."));
+                    L("Menos resolución y efectos para que el juego vaya más fluido en teléfonos más débiles. Auto: se activa solo "
+                      "donde hace falta. Se aplica al reiniciar.",
+                      "Less resolution and fewer effects so the game runs smoother on weaker phones. Auto: on by itself where it is "
+                      "needed. Applies at the next start."));
                 char now[160];
-                snprintf(now, sizeof(now), "%s: %s (%s)", L("Ahora", "Now"), LowEndActive() ? L("activo", "on") : L("apagado", "off"),
-                    GpuName()[0] ? GpuName() : "GPU ?");
+                snprintf(now, sizeof(now), "%s: %s", L("Ahora", "Now"), LowEndActive() ? L("activo", "on") : L("apagado", "off"));
                 Note(now);
             }
             Section(L("MOTOR", "ENGINE"));
             SbRow(Id::AsyncShaders);
-            Note(L("Mali sin texturas BC: se decodifican a RGBA8 al cargarlas (más memoria). Los Adreno las usan directo.",
-                   "Mali without BC textures: decoded to RGBA8 as they load (more memory). Adreno uses them as they are."));
         }
 
         void TabTouch()
@@ -711,7 +706,6 @@ namespace port
             SbRow(Id::MasterVolume);
             SbRow(Id::Mute);
             SbRow(Id::MuteInBackground);
-            Phase2Row("Música / efectos / voces", "Music / effects / speech");
             Note(L("El volumen de música y efectos por separado está en las opciones de audio del propio juego.",
                    "Music and effects volumes are in the game's own audio options."));
         }
@@ -741,51 +735,18 @@ namespace port
             if (Slider(L("Tamaño de la interfaz", "Interface size"), &scale, 70.0f, 140.0f, 5.0f, "%.0f%%", nullptr))
                 P().uiScale = uint32_t(scale);
             Section(L("JUEGO", "GAME"));
-            static std::string dir;
-            dir = GameDir().string();
-            ActionRow(L("Carpeta del juego", "Game folder"), L("Ver", "Show"), dir.c_str());
-            if (ActionRow(L("Verificar archivos del juego", "Verify the game's files"), L("Verificar", "Verify"),
-                    L("Compara los 78 archivos con el disco conocido (SHA-256).", "Checks the 78 files against the known disc (SHA-256).")))
-                menu::StartVerify();
-            Section(L("RENDERER", "RENDERER"));
-            Toggle(L("Renderer compatible", "Compatible renderer"), &P().compatRenderer,
-                L("El camino que usan los Mali: sin push descriptors y con las texturas BC decodificadas. Si el juego se cierra, "
-                  "probalo. Se aplica al reiniciar (el modo seguro lo usa solo).",
-                  "The path Mali GPUs use: no push descriptors, BC textures decoded. If the game closes, try it. Applies at the next "
-                  "start (safe mode uses it by itself)."));
-            Section(L("DIAGNÓSTICO", "DIAGNOSTICS"));
-            Note(L("Si el juego se cierra con la GPU colgada: activá uno o varios, reiniciá y probá. Si llega al menú, activá de a uno al "
-                   "revés y fijate con cuál vuelve a cerrarse. Se aplican al reiniciar.",
-                   "If the game closes with the GPU hung: turn one or more on, restart and try. If it reaches the menu, turn them back one "
-                   "at a time and see which one makes it close again. They apply at the next start."));
-            Toggle(L("Sin post-proceso (bloom, desenfoques)", "No post-processing (bloom, blurs)"), &P().diagNoPost,
-                L("Saltea la cadena de bloom y desenfoques (4 shaders).", "Leaves out the bloom and blur chain (4 shaders)."));
-            Toggle(L("Sin grado de color (HDR)", "No colour grade (HDR)"), &P().diagNoGrade,
-                L("Saltea el pase de color final del juego: la imagen puede quedar negra o rara, el HUD se ve.",
-                  "Leaves out the game's final colour pass: the picture may go black or odd, the HUD shows."));
-            Toggle(L("Sin reflejos", "No reflections"), &P().diagNoReflect,
-                L("Saltea el cubo de reflejos de los autos (sus caras de 256x256).", "Leaves out the cars' reflection cube (its 256x256 faces)."));
-            Toggle(L("Sin sombras", "No shadows"), &P().diagNoShadow,
-                L("Saltea el pase de sombras suaves (640x360).", "Leaves out the soft shadows' pass (640x360)."));
+            if (ActionRow(L("Actualizar el código del juego", "Update the game's code"), L("Abrir", "Open"),
+                    L("Para una versión nueva: vuelve a la pantalla de importar (el juego se cierra). Ahí tocá SOLO EL CÓDIGO (.SO) y "
+                      "elegí el libspeedbreaker.so nuevo, o JUGAR para volver.",
+                      "For a new version: back to the import page (the game closes). There tap JUST THE CODE (.SO) and pick the new "
+                      "libspeedbreaker.so, or PLAY to come back.")))
             {
-                int lost = 0;
-                std::ifstream in(LostShadersFile());
-                for (std::string line; std::getline(in, line);)
-                    lost += line.rfind("ps_", 0) == 0;
-                static std::string help;
-                help = lost ? std::string(L("Saltea los ", "Leaves out the ")) + std::to_string(lost) +
-                        L(" shaders de las entregas del último cuelgue de la GPU (lost_shaders.txt).",
-                          " shaders of the last GPU hang's submissions (lost_shaders.txt).")
-                            : std::string(L("Todavía no hubo un cuelgue de la GPU con esta versión: no hay lista.",
-                                            "No GPU hang with this version yet: no list."));
-                Toggle(L("Saltear los shaders del último cierre", "Skip the last crash's shaders"), &P().diagSkipLost, help.c_str());
+                SavePrefs();
+                jni::OpenImportPage();
             }
-            Toggle(L("Acceso a memoria protegido", "Protected memory access"), &P().diagRobust,
-                L("La GPU lee 0 fuera de los buffers en vez de colgarse (robustBufferAccess). Un poco más lento.",
-                  "The GPU reads 0 past a buffer instead of hanging (robustBufferAccess). A little slower."));
-            Toggle(L("Sin consultas de oclusión", "No occlusion queries"), &P().diagNoOcclusion,
-                L("El brillo del sol no se mide en la GPU (no se atenúa tras los edificios).",
-                  "The sun's glare isn't measured on the GPU (it doesn't fade behind buildings)."));
+            if (ActionRow(L("Verificar archivos del juego", "Verify the game's files"), L("Verificar", "Verify"),
+                    L("Revisa que los archivos del juego estén completos y sin daños.", "Checks that the game's files are complete and undamaged.")))
+                menu::StartVerify();
             Section(L("REGISTRO", "LOG"));
             if (ActionRow(L("Compartir registro", "Share the log"), L("Compartir", "Share"),
                     L("El registro de esta sesión, para un reporte de error.", "This session's log, for a bug report.")))
@@ -912,7 +873,7 @@ namespace port
         ImGui::BeginGroup();
         ImGui::PushItemWidth(wb.x - wa.x - 180 * s);
         ImGui::BeginChild("##hdr", ImVec2(wb.x - wa.x - 170 * s, 78 * s), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
-        Header(L("AJUSTES", "SETTINGS"), L("NFS Carbon · port Android", "NFS Carbon · Android port"));
+        Header(L("AJUSTES", "SETTINGS"), L("NFS Carbon para Android", "NFS Carbon for Android"));
         ImGui::EndChild();
         ImGui::PopItemWidth();
         ImGui::EndGroup();

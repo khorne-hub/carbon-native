@@ -35,14 +35,11 @@ namespace port
     void Init()
     {
         LoadPrefs();
-        // Safe mode (the app saw the last start end before the game got going: NfscActivity): 60 FPS, the
-        // low-end mode, no Smooth Motion (port_fps.cpp, hfr.cpp read NFSC_SAFE_MODE too).
-        if (std::getenv("NFSC_SAFE_MODE"))
-        {
-            P().fps = 60;
-            SavePrefs();
-            fprintf(stderr, "[port] safe mode: the last start ended early; 60 FPS, the low-end mode, no Smooth Motion\n");
-        }
+        // Safe mode (the app saw the last start end before the game got going: NfscActivity): 60 FPS at most, the
+        // low-end mode, no Smooth Motion, the renderer's compatible path (port_fps.cpp, hfr.cpp read it too). Quiet:
+        // only this start, nothing of it saved.
+        if (SafeMode())
+            fprintf(stderr, "[port] safe mode: the last start ended early; 60 FPS at most, the low-end mode, no Smooth Motion\n");
         touch::Init();
         fps::Apply();
         fprintf(stderr, "[port] ready: language %s, touch %s, frame rate %d\n", P().lang == Lang::Es ? "es" : "en",
@@ -129,6 +126,9 @@ namespace port
     {
         touch::ReleaseAll();
         SavePrefs();
+        // Leaving the app isn't a start that went wrong: the next one is not in safe mode.
+        std::error_code ec;
+        std::filesystem::remove(DataDir() / "launch_pending", ec);
     }
 
     void Resume() { fps::Apply(); }

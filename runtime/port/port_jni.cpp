@@ -86,6 +86,11 @@ namespace port::jni
         });
     }
 
+    void OpenImportPage()
+    {
+        WithActivity("openImportPage", "()V", [&](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m); });
+    }
+
     void PickFile(Pick kind)
     {
         WithActivity("pickFile", "(I)V", [&](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m, jint(kind)); });
