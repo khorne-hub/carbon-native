@@ -274,50 +274,240 @@ namespace port::touch
         const char* Label(const Control& c) { return P().lang == Lang::Es ? c.es : c.en; }
 
         // --- Drawing ------------------------------------------------------
-        void DrawWheel(ImDrawList* d, const Control& c, float alpha, bool held)
+        // Outlined neon: a lit line with a thin dark halo behind it (it reads on
+        // a white sky as on a night street), a face that is nearly clear, line
+        // icons of our own; a held control lights up and sends a ring out.
+        struct Fx
+        {
+            float glow = 0;    // 0..1, eased toward held
+            float ripple = 1;  // 0..1 since the last press (1: done)
+            bool was = false;
+        };
+        std::vector<Fx> s_fx;
+
+        const Fx& FxOf(const Control& c)
+        {
+            static const Fx none;
+            const size_t i = size_t(&c - s_controls.data());
+            return i < s_fx.size() ? s_fx[i] : none;
+        }
+
+        // Each frame, before drawing: the glows and rings follow the fingers.
+        void StepFx()
+        {
+            const float dt = std::min(ImGui::GetIO().DeltaTime, 0.1f);
+            if (s_fx.size() != s_controls.size())
+                s_fx.resize(s_controls.size());
+            for (size_t i = 0; i < s_controls.size(); i++)
+            {
+                Fx& f = s_fx[i];
+                const bool held = s_controls[i].held;
+                if (held && !f.was)
+                    f.ripple = 0.0f;
+                f.was = held;
+                f.glow += ((held ? 1.0f : 0.0f) - f.glow) * (1.0f - std::exp(-dt * (held ? 30.0f : 9.0f)));
+                f.ripple = std::min(1.0f, f.ripple + dt / 0.38f);
+            }
+        }
+
+        ImU32 Lit(const Control& c) { return c.kind == Kind::Brake ? pal::WARM : pal::NEON; }
+
+        // Lines in a unit box ([-1, 1], y down) round o, u pixels a unit.
+        struct Pen
+        {
+            ImDrawList* d;
+            ImVec2 o;
+            float u, thick, alpha;
+            ImU32 col;
+            ImVec2 At(float x, float y) const { return ImVec2(o.x + x * u, o.y + y * u); }
+            void Line(std::initializer_list<ImVec2> pts, bool closed = false) const
+            {
+                ImVec2 p[8];
+                int n = 0;
+                for (const ImVec2& q : pts)
+                    if (n < 8)
+                        p[n++] = At(q.x, q.y);
+                NeonPolyline(d, p, n, closed, col, thick, alpha, true);
+            }
+            void Round(float x0, float y0, float x1, float y1, float r) const
+            {
+                d->PathRect(At(x0, y0), At(x1, y1), r * u);
+                std::vector<ImVec2> p(d->_Path.begin(), d->_Path.end());
+                d->PathClear();
+                NeonPolyline(d, p.data(), int(p.size()), true, col, thick, alpha, true);
+            }
+            void Arc(float cx, float cy, float r, float a0, float a1) const { NeonArc(d, At(cx, cy), r * u, a0, a1, col, thick, alpha, true); }
+            void Circle(float cx, float cy, float r) const { NeonCircle(d, At(cx, cy), r * u, col, thick, alpha, true); }
+        };
+
+        // A button's icon (by its id), in a circle of radius r.
+        void Icon(ImDrawList* d, const Control& c, ImVec2 o, float r, ImU32 col, float alpha)
+        {
+            const float s = S();
+            const Pen pen{ d, o, r * 0.5f, std::max(1.6f * s, r * 0.055f), alpha, col };
+            const std::string id = c.id;
+            if (id == "nitro")
+            {
+                // A bottle with its valve, a bolt on it.
+                pen.Round(-0.42f, -0.30f, 0.42f, 0.98f, 0.22f);
+                pen.Line({ ImVec2(-0.16f, -0.30f), ImVec2(-0.16f, -0.60f), ImVec2(0.16f, -0.60f), ImVec2(0.16f, -0.30f) });
+                pen.Line({ ImVec2(0.0f, -0.60f), ImVec2(0.0f, -0.80f) });
+                pen.Line({ ImVec2(-0.38f, -0.84f), ImVec2(0.38f, -0.84f) });
+                pen.Line({ ImVec2(0.10f, -0.08f), ImVec2(-0.15f, 0.38f), ImVec2(0.10f, 0.38f), ImVec2(-0.12f, 0.80f) });
+            }
+            else if (id == "speedbreaker")
+            {
+                // A stopwatch: time slowed.
+                pen.Circle(0.0f, 0.14f, 0.74f);
+                pen.Line({ ImVec2(-0.17f, -0.86f), ImVec2(0.17f, -0.86f) });
+                pen.Line({ ImVec2(0.0f, -0.86f), ImVec2(0.0f, -0.60f) });
+                pen.Line({ ImVec2(0.55f, -0.46f), ImVec2(0.70f, -0.61f) });
+                pen.Line({ ImVec2(0.0f, 0.14f), ImVec2(0.0f, -0.32f) });
+                pen.Line({ ImVec2(0.0f, 0.14f), ImVec2(0.30f, 0.30f) });
+                for (int k = 0; k < 4; k++)
+                {
+                    const float a = float(k) * IM_PI * 0.5f;
+                    pen.Line({ ImVec2(std::cos(a) * 0.56f, 0.14f + std::sin(a) * 0.56f), ImVec2(std::cos(a) * 0.68f, 0.14f + std::sin(a) * 0.68f) });
+                }
+            }
+            else if (id == "handbrake")
+            {
+                // A ring with a P, brackets either side.
+                pen.Circle(0.0f, 0.0f, 0.54f);
+                pen.Arc(0.0f, 0.0f, 0.86f, IM_PI * 0.72f, IM_PI * 1.28f);
+                pen.Arc(0.0f, 0.0f, 0.86f, -IM_PI * 0.28f, IM_PI * 0.28f);
+                pen.Line({ ImVec2(-0.15f, 0.30f), ImVec2(-0.15f, -0.30f), ImVec2(0.06f, -0.30f) });
+                pen.Arc(0.06f, -0.13f, 0.17f, -IM_PI * 0.5f, IM_PI * 0.5f);
+                pen.Line({ ImVec2(0.06f, 0.04f), ImVec2(-0.15f, 0.04f) });
+            }
+            else if (id == "camera")
+            {
+                // A film camera: body, lens, two reels.
+                pen.Round(-0.86f, -0.30f, 0.36f, 0.56f, 0.14f);
+                pen.Line({ ImVec2(0.36f, 0.02f), ImVec2(0.86f, -0.26f), ImVec2(0.86f, 0.50f), ImVec2(0.36f, 0.22f) });
+                pen.Circle(-0.56f, -0.56f, 0.20f);
+                pen.Circle(-0.10f, -0.56f, 0.20f);
+            }
+            else if (id == "lookback")
+            {
+                // A U-turn: look behind.
+                pen.Line({ ImVec2(0.42f, 0.70f), ImVec2(0.42f, -0.06f) });
+                pen.Arc(0.02f, -0.06f, 0.40f, 0.0f, -IM_PI);
+                pen.Line({ ImVec2(-0.38f, -0.06f), ImVec2(-0.38f, 0.44f) });
+                pen.Line({ ImVec2(-0.64f, 0.18f), ImVec2(-0.38f, 0.48f), ImVec2(-0.12f, 0.18f) });
+            }
+            else if (id == "pause")
+            {
+                pen.Round(-0.44f, -0.58f, -0.12f, 0.58f, 0.06f);
+                pen.Round(0.12f, -0.58f, 0.44f, 0.58f, 0.06f);
+            }
+            else if (id == "shiftup" || id == "shiftdown")
+            {
+                // A chevron, and + or - under it.
+                const float dir = id == "shiftup" ? 1.0f : -1.0f;
+                pen.Line({ ImVec2(-0.55f, -0.10f + 0.15f * dir), ImVec2(0.0f, -0.10f - 0.40f * dir), ImVec2(0.55f, -0.10f + 0.15f * dir) });
+                pen.Line({ ImVec2(-0.28f, 0.55f), ImVec2(0.28f, 0.55f) });
+                if (dir > 0)
+                    pen.Line({ ImVec2(0.0f, 0.27f), ImVec2(0.0f, 0.83f) });
+            }
+            else if (id == "combo")
+            {
+                // Full gas and nitro: chevrons up beside a bolt.
+                pen.Line({ ImVec2(-0.80f, -0.05f), ImVec2(-0.45f, -0.40f), ImVec2(-0.10f, -0.05f) });
+                pen.Line({ ImVec2(-0.80f, 0.35f), ImVec2(-0.45f, 0.00f), ImVec2(-0.10f, 0.35f) });
+                pen.Line({ ImVec2(0.50f, -0.70f), ImVec2(0.18f, 0.06f), ImVec2(0.52f, 0.06f), ImVec2(0.22f, 0.74f) });
+            }
+            else
+                HudCentered(d, ImVec2(o.x - r, o.y - r), ImVec2(o.x + r, o.y + r), std::clamp(r / s * 0.26f, 10.0f, 18.0f), pal::Alpha(col, alpha), Label(c));
+        }
+
+        // A label under a control, dark-edged (the editor's).
+        void Caption(ImDrawList* d, ImVec2 centreTop, const char* t, ImU32 col, float alpha)
+        {
+            const float s = S();
+            const ImVec2 te = HudExtent(12, t, 0.12f);
+            const ImVec2 p(std::round(centreTop.x - te.x * 0.5f), std::round(centreTop.y));
+            static const float off[4][2] = { { -1, 0 }, { 1, 0 }, { 0, -1 }, { 0, 1 } };
+            for (const auto& k : off)
+                Hud(d, ImVec2(p.x + k[0] * s, p.y + k[1] * s), 12, pal::Alpha(pal::HALO, 0.75f * alpha), t, 0.0f, 0.12f);
+            Hud(d, p, 12, pal::Alpha(col, alpha), t, 0.0f, 0.12f);
+        }
+
+        void Ripple(ImDrawList* d, ImVec2 o, float r, const Fx& f, ImU32 col, float alpha)
+        {
+            if (f.ripple >= 1.0f)
+                return;
+            const float t = f.ripple, e = 1.0f - (1.0f - t) * (1.0f - t);
+            NeonCircle(d, o, r * (1.0f + 0.45f * e), col, 2.0f * S(), alpha * (1.0f - t) * 0.9f);
+        }
+
+        void DrawWheel(ImDrawList* d, const Control& c, float alpha)
         {
             const ImVec2 o(c.x * W(), c.y * H());
             const float r = Radius(c), s = S();
+            const Fx& f = FxOf(c);
             const float angle = s_steerOut * 1.75f;  // about 100 degrees at full lock
-            d->AddCircleFilled(o, r, Alpha(IM_COL32(10, 12, 16, 255), 0.55f * alpha), 64);
-            d->AddCircle(o, r, Alpha(kSteelHi, 0.85f * alpha), 64, 5.0f * s);
-            d->AddCircle(o, r - 7 * s, Alpha(kSteel, 0.8f * alpha), 64, 2.0f * s);
-            // The lit arc: how far it is turned.
+            const float g = f.glow;
+            d->AddCircleFilled(o, r, pal::Alpha(pal::HALO, 0.14f * alpha), 64);
+            if (g > 0.01f)
+                d->AddCircleFilled(o, r, pal::Alpha(pal::NEON, 0.06f * g * alpha), 64);
+            // The rim: a lit outer line, a fine inner one, grips at 9 and 3.
+            NeonCircle(d, o, r, pal::NEON, (2.4f + 0.8f * g) * s, alpha, true);
+            d->AddCircle(o, r - 10 * s, pal::Alpha(pal::NEON, 0.35f * alpha), 64, 1.0f * s);
+            for (int side = 0; side < 2; side++)
+            {
+                const float mid = angle + (side == 0 ? IM_PI : 0.0f);
+                NeonArc(d, o, r - 5 * s, mid - 0.42f, mid + 0.42f, pal::NEON, 5.0f * s, alpha * (0.55f + 0.45f * g), true);
+            }
+            // How far it is turned, round the outside (warm near full lock).
             if (std::fabs(s_steerOut) > 0.01f)
             {
                 const float top = -IM_PI * 0.5f;
-                d->PathArcTo(o, r + 6 * s, top, top + angle, 32);
-                d->PathStroke(Alpha(std::fabs(s_steerOut) > 0.85f ? kHot : kNeon, alpha), 0, 6.0f * s);
+                NeonArc(d, o, r + 10 * s, top, top + angle, std::fabs(s_steerOut) > 0.85f ? pal::WARM : pal::NEON, 3.0f * s, alpha, true);
             }
-            // Three spokes and the top marker, turned.
+            // Three spokes and the hub, turned; the top mark warm.
             for (int k = 0; k < 3; k++)
             {
                 const float a = angle + IM_PI * 0.5f + float(k) * IM_PI * 2.0f / 3.0f;
                 const ImVec2 dir(std::cos(a), std::sin(a));
-                d->AddLine(ImVec2(o.x + dir.x * r * 0.25f, o.y + dir.y * r * 0.25f), ImVec2(o.x + dir.x * (r - 8 * s), o.y + dir.y * (r - 8 * s)),
-                    Alpha(kSteelHi, 0.75f * alpha), 6.0f * s);
+                NeonLine(d, ImVec2(o.x + dir.x * r * 0.27f, o.y + dir.y * r * 0.27f), ImVec2(o.x + dir.x * (r - 11 * s), o.y + dir.y * (r - 11 * s)),
+                    pal::NEON, 1.8f * s, alpha * 0.8f, true);
             }
+            NeonCircle(d, o, r * 0.25f, pal::NEON, 2.0f * s, alpha, true);
+            if (g > 0.01f)
+                d->AddCircleFilled(o, r * 0.25f, pal::Alpha(pal::NEON, 0.35f * g * alpha), 32);
             const float ma = angle - IM_PI * 0.5f;
-            d->AddCircleFilled(ImVec2(o.x + std::cos(ma) * (r - 3 * s), o.y + std::sin(ma) * (r - 3 * s)), 6 * s, Alpha(kHot, alpha));
-            d->AddCircleFilled(o, r * 0.25f, Alpha(held ? kNeon : kPlateHi, alpha), 32);
-            d->AddCircle(o, r * 0.25f, Alpha(kNeon, alpha), 32, 2.0f * s);
-            if (held)
-                Glow(d, ImVec2(o.x - r, o.y - r), ImVec2(o.x + r, o.y + r), kNeon, 10 * s);
+            const ImVec2 mc(o.x + std::cos(ma) * r, o.y + std::sin(ma) * r);
+            const ImVec2 tg(-std::sin(ma), std::cos(ma)), rd(std::cos(ma), std::sin(ma));
+            const ImVec2 n0(mc.x + rd.x * 7 * s, mc.y + rd.y * 7 * s);
+            const ImVec2 n1(mc.x - rd.x * 7 * s + tg.x * 7 * s, mc.y - rd.y * 7 * s + tg.y * 7 * s);
+            const ImVec2 n2(mc.x - rd.x * 7 * s - tg.x * 7 * s, mc.y - rd.y * 7 * s - tg.y * 7 * s);
+            d->AddTriangle(n0, n1, n2, pal::Alpha(pal::HALO, 0.6f * alpha), 3.0f * s);
+            d->AddTriangleFilled(n0, n1, n2, pal::Alpha(pal::WARM, alpha));
+            Ripple(d, o, r, f, pal::NEON, alpha);
         }
 
         void DrawArrows(ImDrawList* d, const Control& c, float alpha)
         {
             ImVec2 a, b;
             Rect(c, a, b);
-            const float s = S(), mid = (a.x + b.x) * 0.5f, gap = 8 * s;
+            const float s = S(), mid = (a.x + b.x) * 0.5f, gap = 10 * s;
             for (int side = 0; side < 2; side++)
             {
                 const bool held = side == 0 ? s_leftFinger != 0 : s_rightFinger != 0;
                 const ImVec2 pa(side == 0 ? a.x : mid + gap, a.y), pb(side == 0 ? mid - gap : b.x, b.y);
-                Plate(d, pa, pb, 12 * s, held, alpha);
-                const float cx = (pa.x + pb.x) * 0.5f, cy = (pa.y + pb.y) * 0.5f, h = (pb.y - pa.y) * 0.28f, dir = side == 0 ? -1.0f : 1.0f;
-                d->AddTriangleFilled(ImVec2(cx + dir * h, cy), ImVec2(cx - dir * h * 0.6f, cy - h), ImVec2(cx - dir * h * 0.6f, cy + h),
-                    Alpha(held ? kNeon : kSteelHi, alpha));
+                const float cut = 12 * s;
+                const ImVec2 box[6] = { ImVec2(pa.x + cut, pa.y), ImVec2(pb.x, pa.y), ImVec2(pb.x, pb.y - cut), ImVec2(pb.x - cut, pb.y), ImVec2(pa.x, pb.y),
+                    ImVec2(pa.x, pa.y + cut) };
+                d->AddConvexPolyFilled(box, 6, pal::Alpha(held ? pal::NEON : pal::HALO, (held ? 0.22f : 0.14f) * alpha));
+                NeonPolyline(d, box, 6, true, pal::NEON, (held ? 3.2f : 2.2f) * s, alpha, true);
+                const float cx = (pa.x + pb.x) * 0.5f, cy = (pa.y + pb.y) * 0.5f, h = (pb.y - pa.y) * 0.24f, dir = side == 0 ? -1.0f : 1.0f;
+                for (int k = 0; k < 2; k++)
+                {
+                    const float x = cx + dir * (float(k) * h * 0.7f - h * 0.35f);
+                    const ImVec2 p[3] = { ImVec2(x - dir * h * 0.45f, cy - h), ImVec2(x + dir * h * 0.45f, cy), ImVec2(x - dir * h * 0.45f, cy + h) };
+                    NeonPolyline(d, p, 3, false, held ? pal::NEON_CORE : pal::NEON, 2.6f * s, alpha * (k == 0 ? 0.6f : 1.0f), true);
+                }
             }
         }
 
@@ -326,12 +516,19 @@ namespace port::touch
             ImVec2 a, b;
             Rect(c, a, b);
             const float s = S();
-            Plate(d, a, b, 10 * s, held, alpha);
-            const float cy = (a.y + b.y) * 0.5f, mid = (a.x + b.x) * 0.5f, half = (b.x - a.x) * 0.5f - 14 * s;
-            d->AddLine(ImVec2(mid, a.y + 8 * s), ImVec2(mid, b.y - 8 * s), Alpha(kSteel, alpha), 2.0f * s);
+            const float cut = 10 * s;
+            const ImVec2 box[6] = { ImVec2(a.x + cut, a.y), ImVec2(b.x, a.y), ImVec2(b.x, b.y - cut), ImVec2(b.x - cut, b.y), ImVec2(a.x, b.y), ImVec2(a.x, a.y + cut) };
+            d->AddConvexPolyFilled(box, 6, pal::Alpha(pal::HALO, 0.14f * alpha));
+            NeonPolyline(d, box, 6, true, pal::NEON, (held ? 2.8f : 2.2f) * s, alpha, true);
+            const float cy = (a.y + b.y) * 0.5f, mid = (a.x + b.x) * 0.5f, half = (b.x - a.x) * 0.5f - 16 * s;
+            for (int k = -4; k <= 4; k++)
+            {
+                const float x = mid + half * float(k) / 4.0f;
+                d->AddLine(ImVec2(x, cy - (k == 0 ? 12 : 6) * s), ImVec2(x, cy + (k == 0 ? 12 : 6) * s), pal::Alpha(pal::NEON, (k == 0 ? 0.7f : 0.35f) * alpha), 1.5f * s);
+            }
             const float kx = mid + s_steerOut * half;
-            d->AddRectFilled(ImVec2(std::min(mid, kx), cy - 5 * s), ImVec2(std::max(mid, kx), cy + 5 * s), Alpha(kNeon, 0.7f * alpha));
-            Slant(d, ImVec2(kx - 14 * s, a.y + 6 * s), ImVec2(kx + 14 * s, b.y - 6 * s), 6 * s, Alpha(held ? kNeon : kSteelHi, alpha), 0);
+            d->AddRectFilled(ImVec2(std::min(mid, kx), cy - 3 * s), ImVec2(std::max(mid, kx), cy + 3 * s), pal::Alpha(pal::NEON, 0.7f * alpha));
+            NeonLine(d, ImVec2(kx, a.y + 7 * s), ImVec2(kx, b.y - 7 * s), std::fabs(s_steerOut) > 0.85f ? pal::WARM : pal::NEON, 4.0f * s, alpha, true);
         }
 
         void DrawPedal(ImDrawList* d, const Control& c, float alpha)
@@ -340,52 +537,73 @@ namespace port::touch
             Rect(c, a, b);
             const float s = S();
             const bool gas = c.kind == Kind::Gas;
-            const ImU32 lit = gas ? kNeon : kHot;
-            Plate(d, a, b, 14 * s, c.held, alpha);
-            // Grip ridges, then the depth as a fill from the bottom.
-            for (int k = 1; k < 7; k++)
-            {
-                const float y = a.y + (b.y - a.y) * float(k) / 7.0f;
-                d->AddLine(ImVec2(a.x + 10 * s, y), ImVec2(b.x - 10 * s, y - 6 * s), Alpha(kSteel, 0.45f * alpha), 3.0f * s);
-            }
+            const ImU32 lit = Lit(c);
+            const Fx& f = FxOf(c);
+            const float cut = 16 * s;
+            const ImVec2 box[6] = { ImVec2(a.x + cut, a.y), ImVec2(b.x, a.y), ImVec2(b.x, b.y - cut), ImVec2(b.x - cut, b.y), ImVec2(a.x, b.y), ImVec2(a.x, a.y + cut) };
+            d->AddConvexPolyFilled(box, 6, pal::Alpha(pal::HALO, 0.16f * alpha));
+            // The depth, from the bottom up, and its edge.
             if (c.held)
             {
                 const float top = b.y - (b.y - a.y) * c.value;
-                d->AddRectFilledMultiColor(ImVec2(a.x + 4 * s, top), ImVec2(b.x - 4 * s, b.y - 4 * s), Alpha(lit, 0.15f * alpha),
-                    Alpha(lit, 0.15f * alpha), Alpha(lit, 0.55f * alpha), Alpha(lit, 0.55f * alpha));
-                d->AddLine(ImVec2(a.x + 4 * s, top), ImVec2(b.x - 4 * s, top), Alpha(lit, alpha), 3.0f * s);
+                d->PushClipRect(ImVec2(a.x, top), b, true);
+                d->AddConvexPolyFilled(box, 6, pal::Alpha(lit, 0.10f * alpha));
+                d->AddRectFilledMultiColor(ImVec2(a.x, top), b, pal::Alpha(lit, 0.08f * alpha), pal::Alpha(lit, 0.08f * alpha), pal::Alpha(lit, 0.40f * alpha),
+                    pal::Alpha(lit, 0.40f * alpha));
+                d->PopClipRect();
+                NeonLine(d, ImVec2(a.x + 5 * s, top), ImVec2(b.x - 5 * s, top), lit, 2.4f * s, alpha, true);
             }
-            const char* t = Label(c);
-            const ImVec2 te = TextExtent(13, t);
-            Text(d, ImVec2((a.x + b.x - te.x) * 0.5f, b.y + 4 * s), 13, Alpha(c.held ? lit : kTextDim, alpha), t);
-            Chevrons(d, ImVec2((a.x + b.x) * 0.5f - 9 * s, a.y + 12 * s), 16 * s, 1, Alpha(lit, alpha));
+            // Grip ridges.
+            for (int k = 1; k < 7; k++)
+            {
+                const float y = a.y + (b.y - a.y) * (0.24f + 0.68f * float(k) / 7.0f);
+                d->AddLine(ImVec2(a.x + 12 * s, y), ImVec2(b.x - 12 * s, y - 5 * s), pal::Alpha(lit, 0.32f * alpha), 1.6f * s);
+            }
+            NeonPolyline(d, box, 6, true, lit, (2.2f + 0.8f * f.glow) * s, alpha, true);
+            // Its sign at the top: chevrons up for the gas, down for the brake.
+            const float cx = (a.x + b.x) * 0.5f, w = (b.x - a.x) * 0.24f, y0 = a.y + (b.y - a.y) * 0.12f;
+            for (int k = 0; k < 2; k++)
+            {
+                const float y = y0 + float(k) * w * 0.62f;
+                const ImVec2 up[3] = { ImVec2(cx - w, y + w * 0.5f), ImVec2(cx, y - w * 0.1f), ImVec2(cx + w, y + w * 0.5f) };
+                const ImVec2 dn[3] = { ImVec2(cx - w, y - w * 0.1f), ImVec2(cx, y + w * 0.5f), ImVec2(cx + w, y - w * 0.1f) };
+                NeonPolyline(d, gas ? up : dn, 3, false, c.held ? pal::Mix(lit, pal::NEON_CORE, 0.5f) : lit, 2.4f * s, alpha * (k == (gas ? 0 : 1) ? 1.0f : 0.55f), true);
+            }
+            if (f.ripple < 1.0f)
+            {
+                const float t = f.ripple, e = 1.0f - (1.0f - t) * (1.0f - t), g = 10 * s * e;
+                ImVec2 out[6] = { ImVec2(box[0].x, box[0].y - g), ImVec2(box[1].x + g, box[1].y - g), ImVec2(box[2].x + g, box[2].y), ImVec2(box[3].x, box[3].y + g),
+                    ImVec2(box[4].x - g, box[4].y + g), ImVec2(box[5].x - g, box[5].y) };
+                NeonPolyline(d, out, 6, true, lit, 2.0f * s, alpha * (1.0f - t) * 0.8f);
+            }
         }
 
         void DrawButton(ImDrawList* d, const Control& c, float alpha)
         {
             const ImVec2 o(c.x * W(), c.y * H());
             const float r = Radius(c), s = S();
-            const ImU32 ring = c.id[0] == 'n' || c.gasToo ? kHot : kNeon;
-            // An octagon with a steel rim; lit while held.
-            ImVec2 p[8];
-            for (int k = 0; k < 8; k++)
+            const Fx& f = FxOf(c);
+            const float g = f.glow;
+            // A clear face, a lit ring with ticks, the icon; held: lit through.
+            d->AddCircleFilled(o, r, pal::Alpha(pal::HALO, (0.15f - 0.05f * g) * alpha), 48);
+            if (g > 0.01f)
             {
-                const float a = IM_PI / 8.0f + float(k) * IM_PI / 4.0f;
-                p[k] = ImVec2(o.x + std::cos(a) * r, o.y + std::sin(a) * r);
+                d->AddCircleFilled(o, r, pal::Alpha(pal::NEON, 0.24f * g * alpha), 48);
+                d->AddCircleFilled(o, r * 1.18f, pal::Alpha(pal::NEON, 0.06f * g * alpha), 48);
             }
-            d->AddConvexPolyFilled(p, 8, Alpha(c.held ? Alpha(ring, 0.45f) : IM_COL32(12, 14, 18, 170), alpha));
-            d->AddPolyline(p, 8, Alpha(c.held ? ring : kSteelHi, alpha), ImDrawFlags_Closed, (c.held ? 3.0f : 2.0f) * s);
-            if (c.held)
-                Glow(d, ImVec2(o.x - r, o.y - r), ImVec2(o.x + r, o.y + r), ring, 9 * s);
-            if (strcmp(c.id, "pause") == 0)
+            NeonCircle(d, o, r, pal::NEON, (2.2f + 1.2f * g) * s, alpha, true);
+            d->AddCircle(o, r * 0.84f, pal::Alpha(pal::NEON, (0.28f + 0.3f * g) * alpha), 48, 1.0f * s);
+            for (int k = 0; k < 4; k++)
             {
-                const float h = r * 0.42f, w = r * 0.16f;
-                d->AddRectFilled(ImVec2(o.x - w * 2.2f, o.y - h), ImVec2(o.x - w * 0.6f, o.y + h), Alpha(kText, alpha));
-                d->AddRectFilled(ImVec2(o.x + w * 0.6f, o.y - h), ImVec2(o.x + w * 2.2f, o.y + h), Alpha(kText, alpha));
-                return;
+                const float a = IM_PI * 0.25f + float(k) * IM_PI * 0.5f;
+                const ImVec2 dir(std::cos(a), std::sin(a));
+                d->AddLine(ImVec2(o.x + dir.x * (r + 3 * s), o.y + dir.y * (r + 3 * s)), ImVec2(o.x + dir.x * (r + 8 * s), o.y + dir.y * (r + 8 * s)),
+                    pal::Alpha(pal::HALO, 0.5f * alpha), 3.5f * s);
+                d->AddLine(ImVec2(o.x + dir.x * (r + 3 * s), o.y + dir.y * (r + 3 * s)), ImVec2(o.x + dir.x * (r + 8 * s), o.y + dir.y * (r + 8 * s)),
+                    pal::Alpha(pal::NEON, 0.7f * alpha), 1.5f * s);
             }
-            const float pts = std::clamp(r / s * 0.30f, 10.0f, 20.0f);
-            TextCentered(d, ImVec2(o.x - r, o.y - r), ImVec2(o.x + r, o.y + r), pts, Alpha(kText, alpha), Label(c));
+            Icon(d, c, o, r, g > 0.5f ? pal::NEON_CORE : pal::NEON, alpha);
+            Ripple(d, o, r, f, pal::NEON, alpha);
         }
 
         void DrawControl(ImDrawList* d, const Control& c, float alpha)
@@ -394,20 +612,28 @@ namespace port::touch
             {
             case Kind::Steer:
                 if (P().steer == Steer::Wheel)
-                    DrawWheel(d, c, alpha, c.held);
+                    DrawWheel(d, c, alpha);
                 else if (P().steer == Steer::Buttons)
                     DrawArrows(d, c, alpha);
                 else if (P().steer == Steer::Slider)
                     DrawSlider(d, c, alpha, c.held);
                 else
                 {
-                    // Tilt: a small gauge of the angle where the wheel would be.
+                    // Tilt: a gauge of the angle where the wheel would be.
                     const ImVec2 o(c.x * W(), c.y * H());
-                    const float r = Radius(c) * 0.6f, s = S();
-                    d->AddCircle(o, r, Alpha(kSteel, alpha), 48, 2.0f * s);
+                    const float r = Radius(c) * 0.62f, s = S();
+                    NeonArc(d, o, r, -IM_PI * 0.5f - 1.2f, -IM_PI * 0.5f + 1.2f, pal::NEON, 2.0f * s, alpha * 0.6f, true);
+                    for (int k = -3; k <= 3; k++)
+                    {
+                        const float a = -IM_PI * 0.5f + float(k) * 0.4f;
+                        d->AddLine(ImVec2(o.x + std::cos(a) * (r - 8 * s), o.y + std::sin(a) * (r - 8 * s)), ImVec2(o.x + std::cos(a) * r, o.y + std::sin(a) * r),
+                            pal::Alpha(pal::NEON, (k == 0 ? 0.9f : 0.45f) * alpha), 1.5f * s);
+                    }
                     const float a = -IM_PI * 0.5f + s_steerOut * 1.2f;
-                    d->AddLine(o, ImVec2(o.x + std::cos(a) * r, o.y + std::sin(a) * r), Alpha(kNeon, alpha), 4.0f * s);
-                    TextCentered(d, ImVec2(o.x - r, o.y + r * 0.3f), ImVec2(o.x + r, o.y + r * 0.9f), 12, Alpha(kTextDim, alpha), L("INCLINAR", "TILT"));
+                    NeonLine(d, o, ImVec2(o.x + std::cos(a) * r * 0.95f, o.y + std::sin(a) * r * 0.95f), std::fabs(s_steerOut) > 0.85f ? pal::WARM : pal::NEON,
+                        3.0f * s, alpha, true);
+                    NeonCircle(d, o, 5 * s, pal::NEON, 2.0f * s, alpha, true);
+                    Caption(d, ImVec2(o.x, o.y + 12 * s), L("INCLINAR", "TILT"), pal::TEXT_DIM, alpha);
                 }
                 break;
             case Kind::Gas:
@@ -416,26 +642,69 @@ namespace port::touch
             }
         }
 
+        // A dashed rectangle (the editor's idle and hidden marks).
+        void Dashed(ImDrawList* d, ImVec2 a, ImVec2 b, ImU32 col, float thick)
+        {
+            const float s = S(), on = 7 * s, period = 12 * s;
+            for (float x = a.x; x < b.x; x += period)
+            {
+                d->AddLine(ImVec2(x, a.y), ImVec2(std::min(x + on, b.x), a.y), col, thick);
+                d->AddLine(ImVec2(x, b.y), ImVec2(std::min(x + on, b.x), b.y), col, thick);
+            }
+            for (float y = a.y; y < b.y; y += period)
+            {
+                d->AddLine(ImVec2(a.x, y), ImVec2(a.x, std::min(y + on, b.y)), col, thick);
+                d->AddLine(ImVec2(b.x, y), ImVec2(b.x, std::min(y + on, b.y)), col, thick);
+            }
+        }
+
         void DrawEditor()
         {
             ImDrawList* d = ImGui::GetBackgroundDrawList();
-            const float s = S();
-            d->AddRectFilled(ImVec2(0, 0), ImVec2(W(), H()), IM_COL32(4, 6, 9, 200));
-            // A grid to line things up.
-            for (float x = 0; x < W(); x += W() / 16.0f)
-                d->AddLine(ImVec2(x, 0), ImVec2(x, H()), IM_COL32(0, 229, 255, 14));
-            for (float y = 0; y < H(); y += H() / 9.0f)
-                d->AddLine(ImVec2(0, y), ImVec2(W(), y), IM_COL32(0, 229, 255, 14));
+            const float s = S(), t = Time();
+            StepFx();
+            d->AddRectFilled(ImVec2(0, 0), ImVec2(W(), H()), pal::Alpha(pal::VOID_, 0.86f));
+            // A grid to line things up: every 4th line brighter, the centre lit.
+            for (int i = 0; i <= 32; i++)
+            {
+                const float x = W() * float(i) / 32.0f;
+                d->AddLine(ImVec2(x, 0), ImVec2(x, H()), pal::Alpha(pal::NEON, i == 16 ? 0.22f : i % 4 == 0 ? 0.09f : 0.035f), 1.0f);
+            }
+            for (int j = 0; j <= 18; j++)
+            {
+                const float y = H() * float(j) / 18.0f;
+                d->AddLine(ImVec2(0, y), ImVec2(W(), y), pal::Alpha(pal::NEON, j == 9 ? 0.22f : j % 3 == 0 ? 0.09f : 0.035f), 1.0f);
+            }
             for (size_t i = 0; i < s_controls.size(); i++)
             {
                 const Control& c = s_controls[i];
-                DrawControl(d, c, (c.visible ? 1.0f : 0.3f) * std::max(c.alpha, 0.35f));
+                DrawControl(d, c, (c.visible ? 1.0f : 0.35f) * std::max(c.alpha, 0.35f));
                 ImVec2 a, b;
                 Rect(c, a, b);
+                a = ImVec2(a.x - 8 * s, a.y - 8 * s);
+                b = ImVec2(b.x + 8 * s, b.y + 8 * s);
                 const bool sel = int(i) == s_selected;
-                d->AddRect(ImVec2(a.x - 4 * s, a.y - 4 * s), ImVec2(b.x + 4 * s, b.y + 4 * s), sel ? kNeon : Alpha(kSteel, 0.5f), 0, 0, sel ? 2.5f : 1.0f);
-                if (!c.visible)
-                    d->AddLine(a, b, Alpha(kHot, 0.8f), 2.0f * s);
+                char tag[64];
+                if (sel)
+                {
+                    const float len = 14 * s + 4 * s * std::sin(t * 5.0f);
+                    Brackets(d, a, b, len, pal::Alpha(pal::HALO, 0.6f), 5.0f * s);
+                    Brackets(d, a, b, len, pal::NEON, 2.2f * s);
+                    d->AddRectFilled(a, b, pal::Alpha(pal::NEON, 0.06f));
+                    snprintf(tag, sizeof(tag), "%s  %.0f%%  %s %.0f%%", Label(c), c.size * 100.0f, L("OPAC.", "OPAC."), c.alpha * 100.0f);
+                }
+                else if (!c.visible)
+                {
+                    Dashed(d, a, b, pal::Alpha(pal::WARM, 0.85f), 1.3f * s);
+                    NeonLine(d, a, b, pal::WARM, 2.0f * s, 0.8f, true);
+                    snprintf(tag, sizeof(tag), "%s  ·  %s", Label(c), L("OCULTO", "HIDDEN"));
+                }
+                else
+                {
+                    Dashed(d, a, b, pal::Alpha(pal::NEON, 0.32f), 1.0f * s);
+                    snprintf(tag, sizeof(tag), "%s", Label(c));
+                }
+                Caption(d, ImVec2((a.x + b.x) * 0.5f, b.y + 4 * s), tag, sel ? pal::NEON : !c.visible ? pal::WARM_SOFT : pal::TEXT_DIM, 1.0f);
             }
             // The toolbar: two rows, at the top or the bottom (⇅), hidden while a
             // control is dragged; the second row is the selected control's
@@ -463,7 +732,7 @@ namespace port::touch
             char title[96];
             snprintf(title, sizeof(title), "%s  ·  %s", L("EDITOR", "EDITOR"),
                 s_profilesRow ? L("perfiles", "profiles") : sel ? Label(*sel) : L("tocá un control y arrastralo", "touch a control and drag it"));
-            Text(ImGui::GetWindowDrawList(), ImVec2(ImGui::GetCursorScreenPos().x + 6 * s, ImGui::GetCursorScreenPos().y + 10 * s), 16, kText, title);
+            Hud(ImGui::GetWindowDrawList(), ImVec2(ImGui::GetCursorScreenPos().x + 8 * s, ImGui::GetCursorScreenPos().y + 10 * s), 16, kText, title, 0.4f, 0.08f);
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + inner - 3 * bs.x - 12 * s);
             if (Button(s_barBottom ? L("Barra arriba", "Bar up") : L("Barra abajo", "Bar down"), bs))
                 s_barBottom = !s_barBottom;
@@ -760,6 +1029,7 @@ namespace port::touch
             return;
         ImDrawList* d = ImGui::GetBackgroundDrawList();
         std::lock_guard lock(s_mutex);
+        StepFx();
         for (const Control& c : s_controls)
             if (c.visible)
                 DrawControl(d, c, P().opacity * c.alpha);
