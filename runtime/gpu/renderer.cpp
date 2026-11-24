@@ -135,6 +135,10 @@ namespace gpu::renderer
         const video::VulkanContext* s_vk = nullptr;
         std::atomic<bool> s_spirv13{ false };  // Android port: shaders for a Vulkan 1.1 device
         bool s_decodeBC = false;  // Android port: no BC textures (or NFSMW_DECODE_BC=1): DXT decoded to RGBA8
+        // Android port: a phone with less than 6 GB (the 4 GB ones, where the system closed the game in a race):
+        // a mipmapped texture of 256 texels or more loads from its first mip, half the size and a quarter of the
+        // memory (a race's decoded textures: ~580 MB -> ~200 MB). NFSMW_TEXTURE_DROP=0/1.
+        bool s_dropTopMip = false;
         bool s_extraBC = false;   // NFSMW_EXTRA_BC=1: DXT5A, DXT3A and CTX1 decoded too
         bool s_noLinearFilter[64] = {};  // Android port: Xenos texture formats whose host format this GPU can't filter
         VkDevice s_dev = VK_NULL_HANDLE;
@@ -222,11 +226,14 @@ namespace gpu::renderer
             return t;
         }
 
+        void DumpRecentSubmits(const char* why);
         void Check(VkResult r, const char* what)
         {
             if (r != VK_SUCCESS)
             {
                 fprintf(stderr, "[renderer] %s failed: %d\n", what, int(r));
+                if (r == VK_ERROR_DEVICE_LOST)
+                    DumpRecentSubmits(what);
                 abort();
             }
         }
@@ -1018,10 +1025,90 @@ namespace gpu::renderer
         bool s_submitAfterDraw = false;  // mid-batch submit to a starving GPU (eager writes)
         double s_queueLockUs = 0, s_queueSubmitUs = 0;  // waiting for the queue lock, in vkQueueSubmit
 
+        // The shaders each recent submission drew, in order (a pair once per run of draws), for a lost device
+        // (VK_ERROR_DEVICE_LOST: the GPU hung on one of the last submissions; Adreno at the menu's 3D scene).
+        // "loop" marks a shader with the translator's state machine (cfpc), "for" one with structured loops.
+        // NFSMW_SUBMIT_LOG=1: every submission's list in the log as it goes (slow). With NFSMW_SKIP_PS /
+        // NFSMW_SKIP_VS=<hash>,... (draws left out) the culprit is found in a few starts.
+        struct SubmitDraws
+        {
+            uint64_t number = 0, frame = 0;
+            uint32_t draws = 0;
+            std::vector<std::pair<uint64_t, uint64_t>> pairs;  // vs, ps
+            std::vector<uint32_t> counts;
+            std::vector<uint32_t> targets;  // pitch << 8 | color format, at the run's first draw
+        };
+        SubmitDraws s_submitDraws[4];
+        uint32_t s_submitDrawsAt = 0;
+        std::unordered_map<uint64_t, const char*> s_shaderKind;  // hash -> "loop" / "for" / ""
+        const bool s_submitLog = [] { const char* v = std::getenv("NFSMW_SUBMIT_LOG"); return v && v[0] == '1'; }();
+
+        const char* ShaderKind(uint64_t hash, const std::string& glsl)
+        {
+            auto [it, made] = s_shaderKind.try_emplace(hash, "");
+            if (made)
+                it->second = glsl.find("while (cfpc") != std::string::npos ? " loop" : glsl.find("for (uint it") != std::string::npos ? " for" : "";
+            return it->second;
+        }
+
+        void NoteSubmitDraw(uint64_t vs, uint64_t ps, uint32_t target)
+        {
+            SubmitDraws& d = s_submitDraws[s_submitDrawsAt & 3];
+            d.draws++;
+            if (!d.pairs.empty() && d.pairs.back() == std::make_pair(vs, ps))
+            {
+                d.counts.back()++;
+                return;
+            }
+            if (d.pairs.size() >= 96)  // (the last ones matter most: drop the oldest half)
+            {
+                d.pairs.erase(d.pairs.begin(), d.pairs.begin() + 48);
+                d.counts.erase(d.counts.begin(), d.counts.begin() + 48);
+                d.targets.erase(d.targets.begin(), d.targets.begin() + 48);
+            }
+            d.pairs.emplace_back(vs, ps);
+            d.counts.push_back(1);
+            d.targets.push_back(target);
+        }
+
+        void PrintSubmitDraws(const SubmitDraws& d)
+        {
+            fprintf(stderr, "[renderer]   submission %llu (frame %llu): %u draws%s\n", (unsigned long long)d.number,
+                (unsigned long long)d.frame, d.draws, d.pairs.size() >= 48 ? " (the last runs)" : "");
+            for (size_t i = 0; i < d.pairs.size(); i++)
+            {
+                auto kind = [](uint64_t h) { auto it = s_shaderKind.find(h); return it == s_shaderKind.end() ? "" : it->second; };
+                fprintf(stderr, "[renderer]     vs_%016llx%s ps_%016llx%s x%u, target pitch %u format %u\n", (unsigned long long)d.pairs[i].first,
+                    kind(d.pairs[i].first), (unsigned long long)d.pairs[i].second, kind(d.pairs[i].second), d.counts[i],
+                    d.targets[i] >> 8, d.targets[i] & 0xFF);
+            }
+        }
+
+        void DumpRecentSubmits(const char* why)
+        {
+            fprintf(stderr, "[renderer] device lost (%s): the last submissions' draws, oldest first; the GPU hung on one of these\n", why);
+            for (int i = 3; i >= 0; i--)  // (the four, oldest first: the one being recorded last)
+            {
+                const SubmitDraws& d = s_submitDraws[(s_submitDrawsAt - uint32_t(i)) & 3];
+                if (d.number || d.draws)
+                    PrintSubmitDraws(d);
+            }
+            fflush(stderr);
+        }
+
         void SubmitRecorded(int why = 0)
         {
             if (!s_recording)
                 return;
+            {
+                SubmitDraws& d = s_submitDraws[s_submitDrawsAt & 3];
+                d.number = s_submissionCounter;
+                d.frame = s_frame;
+                if (s_submitLog)
+                    PrintSubmitDraws(d);
+                s_submitDrawsAt++;
+                s_submitDraws[s_submitDrawsAt & 3] = SubmitDraws{};
+            }
             s_submitWhy[why]++;
             timeline::Mark(timeline::SubmitBegin, why);
             EndPass();
@@ -1939,6 +2026,29 @@ namespace gpu::renderer
             return vs.module;
         }
 
+        // Android port: the game's 16-tap blur (its bloom, and the picture behind the pause menu) with each tap
+        // fetched where it is used. As translated all 16 results are live at once (64 registers), which Mali
+        // spills to memory: ~50-80 ns a pixel, 50 ms a frame at 1280x720 behind the pause menu. The same
+        // arithmetic in the same order. NFSMW_BLUR_INTERLEAVE=0: as translated.
+        std::string BlurInterleaved(const std::string& g)
+        {
+            const size_t begin = g.find("    {\n        vec4 vres = (r[0].xyyy + u.c[pc.psConstBase + 1u].xyyy);");
+            const size_t end = g.find("#ifdef ALPHA_TEST");
+            if (begin == std::string::npos || end == std::string::npos || end < begin)
+                return {};
+            auto c = [](int i) { return std::format("u.c[pc.psConstBase + {}u]", i); };
+            std::string b = "    {\n        vec2 uv = r[0].xy;\n        float bias = fetchLodBias(0u);\n";
+            b += std::format("        vec4 acc = xmul(texture(t2d_0, uv + {}.xy, bias).wzyx, {}.wzyx);\n", c(0), c(15));
+            for (int k = 14; k >= 2; k--)
+            {
+                const char* w = k % 2 == 0 ? "xzwy" : "yzxw";
+                const char* a = k >= 13 || k % 2 == 1 ? "wyxz" : "zywx";
+                b += std::format("        acc = xmul(texture(t2d_0, uv + {}.xy, bias).{}, {}.{}) + acc.{};\n", c(15 - k), w, c(30 - k), w, a);
+            }
+            b += std::format("        o_color[0] = xmul(texture(t2d_0, uv + {}.xy, bias), {}) + acc.xwyz;\n    }}\n", c(14), c(29));
+            return g.substr(0, begin) + b + g.substr(end);
+        }
+
         VkShaderModule PixelVariant(Shader& ps, uint32_t outputs, uint32_t inputs, bool alphaTest)
         {
             uint32_t key = (outputs & 0xF) | ((inputs & 0xFFFF) << 4) | (alphaTest ? 1u << 20 : 0);
@@ -2010,6 +2120,16 @@ namespace gpu::renderer
                 glsl = ps.info.glsl;
                 glsl.insert(glsl.rfind("#ifdef OUT0"), inject);
             }
+#ifdef __ANDROID__
+            static const bool blurInterleave = [] { const char* v = std::getenv("NFSMW_BLUR_INTERLEAVE"); return !v || v[0] != '0'; }();
+            if (glsl.empty() && blurInterleave && ps.hash == 0xcacf5e555122683bull)
+            {
+                glsl = BlurInterleaved(ps.info.glsl);
+                if (ps.variants.empty())
+                    fprintf(stderr, "[renderer] ps_cacf5e555122683b: %s\n", glsl.empty() ? "not the blur expected: as translated"
+                        : "the 16-tap blur with its taps fetched where used");
+            }
+#endif
             auto spirv = CompileGlsl(glsl.empty() ? ps.info.glsl : glsl, GLSLANG_STAGE_FRAGMENT, log, preamble);
             VkShaderModule module = VK_NULL_HANDLE;
             if (spirv.empty())
@@ -4378,6 +4498,7 @@ void main()
             uint32_t mipStart = 0, mipSize = 0;  // the mip levels' guest memory (size 0: none)
             bool scaled = false;  // host resolution, from the scaled resolve memory
             bool shadowMap = false;
+            uint32_t dropped = 0;  // s_dropTopMip: the guest's levels not loaded (the image's level 0 is the guest's this one)
             uint32_t guestWidth = 0, guestHeight = 0;  // scaled: its guest size (width, height are the host's)
             uint64_t scaledSig = 0;  // scaled: ScaledSignature
             VkImageView storeView = VK_NULL_HANDLE;  // scaled: R32_UINT, stored into by the untile (if the device can)
@@ -4929,6 +5050,7 @@ void main()
             }
             const bool shadowMap = !cube && !volume && format == 22 && width == 1600 && height == 1600 &&
                 pitchTexels == 1600 && maxLevel == 0;
+            const uint32_t dropLevels = s_dropTopMip && !volume && maxLevel >= 1 && std::max(width, height) >= 256 ? 1u : 0u;
             if (shadowMap)
             {
                 auto it = s_shadowTargetsByResolve.find(base);
@@ -4986,7 +5108,13 @@ void main()
                 t.volume = volume;
                 t.layers = layers;
                 t.depth = depth;
-                t.levels = maxLevel + 1;
+                t.levels = maxLevel + 1 - dropLevels;
+                t.dropped = dropLevels;
+                if (dropLevels)
+                {
+                    t.width = std::max(width >> dropLevels, 1u);
+                    t.height = std::max(height >> dropLevels, 1u);
+                }
                 t.mipStart = mipBase;
                 t.mipSize = mipSize;
                 t.scaled = scaled;
@@ -5152,7 +5280,13 @@ void main()
                         rowWords = (bw + perWord - 1) / perWord;
                         rowTexels = rowWords * perWord;
                     }
-                    for (uint32_t slice = 0; slice < layers * depth; slice++)
+                    if (t.dropped && !t.uploaded)
+                    {
+                        EndPass();
+                        Begin();
+                        ToGeneral(t.image.image, VK_IMAGE_ASPECT_COLOR_BIT, layers);
+                    }
+                    for (uint32_t slice = 0; slice < layers * depth && !t.dropped; slice++)
                     {
                         if (t.storeView)  // stored directly (one 2D slice, or a cube's face: see s_untileStorePipeline)
                         {
@@ -5270,7 +5404,7 @@ void main()
                             VkBufferImageCopy region{};
                             region.bufferOffset = staging;
                             region.bufferRowLength = levelRowTexels;
-                            region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, layer, 1 };
+                            region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level - t.dropped, layer, 1 };
                             region.imageExtent = { lw, lh, 1 };
                             if (!(s_exp & 16))  // NFSMW_GPU_EXP bit 16: no staging copy (upload cost experiment)
                                 vkCmdCopyBufferToImage(s_cmd, s_ring, t.image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
@@ -9007,7 +9141,12 @@ void main()
             {
                 const char* v = std::getenv("NFSMW_SERIAL_PIPELINES");
                 s_serialPipelines = v ? v[0] == '1' : DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY;
+#ifdef __ANDROID__
+                // (Every phone GPU: Adreno lost the device on the menu's shaders too, a loop that never ended.)
+                gpu::SetStructuredLoopsDefault(true);
+#else
                 gpu::SetStructuredLoopsDefault(DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY);
+#endif
                 const char* env = std::getenv("NFSMW_ENV_THROTTLE");
 #ifdef __ANDROID__
                 s_envThrottle = env ? uint32_t(std::clamp(std::atoi(env), 1, 6)) : port::LowEndActive() ? 3u : 1u;
@@ -9631,6 +9770,15 @@ void main()
             const char* force = std::getenv("NFSMW_DECODE_BC");
             const bool hasBC = features.textureCompressionBC && (bc1.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
             s_decodeBC = !hasBC || (force && force[0] == '1');
+#ifdef __ANDROID__
+            {
+                const double gb = double(sysconf(_SC_PHYS_PAGES)) * double(sysconf(_SC_PAGESIZE)) / double(1ull << 30);
+                const char* drop = std::getenv("NFSMW_TEXTURE_DROP");
+                s_dropTopMip = drop ? drop[0] == '1' : gb < 6.0;
+                fprintf(stderr, "[renderer] %.1f GB of memory: %s\n", gb,
+                    s_dropTopMip ? "mipmapped textures from their first mip (half size, a quarter of the memory)" : "textures whole");
+            }
+#endif
             const char* extra = std::getenv("NFSMW_EXTRA_BC");
             s_extraBC = extra && extra[0] == '1';
             if (s_decodeBC || s_extraBC)
@@ -10111,6 +10259,20 @@ void main()
             return out;
         }();
         if (!skipPs.empty() && std::find(skipPs.begin(), skipPs.end(), s_ps->hash) != skipPs.end())
+            return;
+        // NFSMW_SKIP_VS=<hex hash>[,<hash>...]: the same by vertex shader (a lost device's suspects, see SubmitDraws).
+        static const std::vector<uint64_t> skipVs = [] {
+            std::vector<uint64_t> out;
+            if (const char* v = std::getenv("NFSMW_SKIP_VS"))
+                for (const char* p = v; *p;)
+                {
+                    char* end = nullptr;
+                    out.push_back(std::strtoull(p, &end, 16));
+                    p = (end && *end == ',') ? end + 1 : (end && *end ? end : p + std::strlen(p));
+                }
+            return out;
+        }();
+        if (!skipVs.empty() && std::find(skipVs.begin(), skipVs.end(), s_vs->hash) != skipVs.end())
             return;
         uint32_t count = initiator.num_indices;
         if (count == 0)
@@ -11956,6 +12118,9 @@ void main()
                     scissor.extent.height, scissor.offset.x, scissor.offset.y);
             }
         }
+        ShaderKind(s_vs->hash, s_vs->info.glsl);
+        ShaderKind(s_ps->hash, s_ps->info.glsl);
+        NoteSubmitDraw(s_vs->hash, s_ps->hash, pitch << 8 | (uint32_t(Reg<reg::RB_COLOR_INFO>().color_format) & 0xFF));
         if (useIndices)
         {
             vkCmdBindIndexBuffer(s_cmd, s_ring, indexOffset, indices16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);

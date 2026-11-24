@@ -1004,8 +1004,15 @@ float xmul(float a, float b)
                 Line("int cfpc = 0;");
                 Line("int loopDepth = 0; int loopCounter[4]; int loopAl[4];");
                 Line("int callDepth = 0; int callStack[4];");
+                // With StructuredLoops (the phones), a bound on the machine's steps too: a shader whose counters
+                // go wrong ends with a wrong pixel instead of hanging the GPU (Adreno: VK_ERROR_DEVICE_LOST).
+                const bool guard = StructuredLoops();
+                if (guard)
+                    Line("int cfSteps = 0;");
                 Line("while (cfpc >= 0) {");
                 indent++;
+                if (guard)
+                    Line("if (++cfSteps > 16384) break;");
                 Line("switch (cfpc) {");
                 for (size_t i = 0; i < cf.size(); i++)
                 {
