@@ -697,6 +697,12 @@ namespace port
             if (ActionRow(L("Verificar archivos del juego", "Verify the game's files"), L("Verificar", "Verify"),
                     L("Compara los 78 archivos con el disco conocido (SHA-256).", "Checks the 78 files against the known disc (SHA-256).")))
                 menu::StartVerify();
+            Section(L("RENDERER", "RENDERER"));
+            Toggle(L("Renderer compatible", "Compatible renderer"), &P().compatRenderer,
+                L("El camino que usan los Mali: sin push descriptors y con las texturas BC decodificadas. Si el juego se cierra, "
+                  "probalo. Se aplica al reiniciar (el modo seguro lo usa solo).",
+                  "The path Mali GPUs use: no push descriptors, BC textures decoded. If the game closes, try it. Applies at the next "
+                  "start (safe mode uses it by itself)."));
             Section(L("REGISTRO", "LOG"));
             if (ActionRow(L("Compartir registro", "Share the log"), L("Compartir", "Share"),
                     L("El registro de esta sesión, para un reporte de error.", "This session's log, for a bug report.")))

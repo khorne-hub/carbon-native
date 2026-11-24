@@ -92,6 +92,7 @@ namespace port
             else if (k == "fps_counter") p.fpsCounter = i != 0;
             else if (k == "low_end") p.lowEnd = i;
             else if (k == "low_end_applied") p.lowEndApplied = i != 0;
+            else if (k == "compat_renderer") p.compatRenderer = i != 0;
             else if (k == "sustained") p.sustained = i != 0;
             else if (k == "keep_on") p.keepOn = i != 0;
             else if (k == "touch") p.touch = i != 0;
@@ -149,7 +150,7 @@ namespace port
         static const char* steer[] = { "wheel", "buttons", "slider", "tilt" };
         o << "# nfsc-android: the port's options (the runtime's are in settings.toml)\n"
           << "lang=" << (p.lang == Lang::En ? "en" : "es") << "\nfps=" << p.fps << "\nfps_counter=" << p.fpsCounter << "\nsustained=" << p.sustained << "\nkeep_on=" << p.keepOn
-          << "\nlow_end=" << p.lowEnd << "\nlow_end_applied=" << p.lowEndApplied
+          << "\nlow_end=" << p.lowEnd << "\nlow_end_applied=" << p.lowEndApplied << "\ncompat_renderer=" << p.compatRenderer
           << "\ntouch=" << p.touch << "\nsteer=" << steer[int(p.steer)] << "\ntilt_range=" << p.tiltRange
           << "\ntilt_deadzone=" << p.tiltDeadzone << "\ntilt_center=" << p.tiltCenter << "\nsteer_smooth=" << p.steerSmooth
           << "\nsteer_speed=" << p.steerSpeed << "\nopacity=" << p.opacity << "\nhaptics=" << p.haptics

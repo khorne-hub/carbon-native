@@ -130,6 +130,8 @@ public class NfscActivity extends SDLActivity {
                                 capMb = Integer.parseInt(line.substring(11).trim());
                             else if (line.startsWith("logs_kept="))
                                 kept = Integer.parseInt(line.substring(10).trim());
+                            else if (line.startsWith("compat_renderer="))
+                                compatRenderer = line.substring(16).trim().equals("1");
                         }
                     } catch (Exception e) {
                         Log.w(TAG, "nfsc-port.ini: " + e);
@@ -187,6 +189,7 @@ public class NfscActivity extends SDLActivity {
     }
 
     boolean hasGame;
+    boolean compatRenderer;  // Settings > System > Compatible renderer (nfsc-port.ini compat_renderer)
     boolean safeMode;
     String crashedLog;  // the native log of the start that ended early
 
@@ -206,6 +209,17 @@ public class NfscActivity extends SDLActivity {
                 jlog("setenv: " + e);
             }
             jlog("the last start ended early (" + crashedLog + "): safe mode");
+        }
+        if (safeMode || compatRenderer) {
+            // The renderer's compatible path (the one Mali runs): ordinary descriptor sets instead of push
+            // descriptors, DXT textures decoded to RGBA8 instead of sampled as BC.
+            try {
+                Os.setenv("NFSMW_PUSH_FALLBACK", "1", true);
+                Os.setenv("NFSMW_DECODE_BC", "1", true);
+                jlog("compatible renderer (" + (safeMode ? "safe mode" : "setting") + "): no push descriptors, BC decoded");
+            } catch (Exception e) {
+                jlog("setenv: " + e);
+            }
         }
         try (FileOutputStream o = new FileOutputStream(marker)) {
             o.write(Long.toString(System.currentTimeMillis()).getBytes("UTF-8"));

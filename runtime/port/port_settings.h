@@ -31,6 +31,7 @@ namespace port
         // Low-end mode: 0 Auto (on with a Mali GPU), 1 on, 2 off (LowEndActive). At the next start.
         int lowEnd = 0;
         bool lowEndApplied = false; // its one-time choices (the game's motion blur off) made
+        bool compatRenderer = false; // the renderer's compatible path (NfscActivity sets its variables at the start)
         // Touch controls.
         bool touch = true;
         Steer steer = Steer::Buttons;  // arrows, as mobile racing games
