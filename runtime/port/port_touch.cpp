@@ -330,15 +330,23 @@ namespace port::touch
 
         uint64_t NowMs() { return SDL_GetTicks(); }
 
+        // How long a short press must last for the game to see it: it reads the pad once a frame, so at least two
+        // and a bit of its frames (a 4 GB Mali phone's menus ran at 6-8 fps: 130 ms presses were lost), 130-600 ms.
+        uint64_t PressMs(uint64_t least)
+        {
+            return std::clamp<uint64_t>(uint64_t(ui::RecentFrameMs() * 2.3f), least, 600);
+        }
+
         // A press for a moment, after the same button's last one and a gap (two presses, not one long one).
         void QueuePulse(uint16_t bits, float gas = 0, float brake = 0)  // s_mutex held
         {
             uint64_t from = NowMs();
+            const uint64_t press = PressMs(130), gap = std::clamp<uint64_t>(uint64_t(ui::RecentFrameMs() * 1.5f), 90, 400);
             for (const Pulse& p : s_pulses)
                 if ((p.bits & bits) || (gas > 0 && p.gas > 0) || (brake > 0 && p.brake > 0))
-                    from = std::max(from, p.to + 90);
+                    from = std::max(from, p.to + gap);
             if (s_pulses.size() < 16)
-                s_pulses.push_back({ bits, gas, brake, from, from + 130 });
+                s_pulses.push_back({ bits, gas, brake, from, from + press });
             if (P().haptics)
                 jni::Vibrate(8);
         }
@@ -1390,7 +1398,7 @@ namespace port::touch
             {
                 // A tap shorter than a game frame or two (10-20 fps on a Mali) would be missed: a button let go
                 // sooner than kMinHoldMs stays pressed until then.
-                constexpr uint64_t kMinHoldMs = 160;
+                const uint64_t kMinHoldMs = PressMs(160);
                 const uint64_t now = SDL_GetTicks();
                 if (c.kind == Kind::Button && (c.bits || c.gasToo) && now - c.downAt < kMinHoldMs && s_pulses.size() < 16)
                     s_pulses.push_back({ c.bits, c.gasToo ? 1.0f : 0.0f, 0.0f, now, c.downAt + kMinHoldMs });

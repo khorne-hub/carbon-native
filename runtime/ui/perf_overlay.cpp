@@ -37,6 +37,15 @@ namespace ui
         s_lastFrame = now;
     }
 
+    float RecentFrameMs()
+    {
+        const int n = std::min(s_frameCount, 8);
+        float sum = 0.0f;
+        for (int i = 1; i <= n; i++)
+            sum += s_frameMs[(s_frameNext - i + kHistory) % kHistory];
+        return n ? sum / float(n) : 0.0f;
+    }
+
     void DrawPerfOverlay()
     {
 #ifdef __ANDROID__

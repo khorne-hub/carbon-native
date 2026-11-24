@@ -90,6 +90,8 @@ namespace ui
 
     // The presenter showed a new game frame (the performance overlay counts them).
     void NoteGameFrame();
+    // The last 8 game frames' average interval in ms (0 before any): touch presses last a few of them.
+    float RecentFrameMs();
 
     // Any thread: a one-line notice at the bottom of the screen for a few
     // seconds (a settings file that didn't load, a save that failed, where a
