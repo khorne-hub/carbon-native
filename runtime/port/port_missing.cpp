@@ -241,6 +241,21 @@ namespace port
             ImGui::PopStyleColor();
         }
 
+        // A status line with its light.
+        void StatusLine(ImU32 col, const char* text)
+        {
+            const float s = S();
+            ImDrawList* d = ImGui::GetWindowDrawList();
+            const ImVec2 a = ImGui::GetCursorScreenPos();
+            const ImVec2 c(a.x + 7 * s, a.y + 10 * s);
+            d->AddCircleFilled(c, 9 * s, pal::Alpha(col, 0.12f));
+            d->AddCircleFilled(c, 5 * s, col);
+            Glow(d, ImVec2(c.x - 4 * s, c.y - 4 * s), ImVec2(c.x + 4 * s, c.y + 4 * s), col, 7 * s);
+            ImGui::SetCursorScreenPos(ImVec2(a.x + 22 * s, a.y));
+            Note(text, col == pal::WARM ? pal::WARM_SOFT : kText);
+            ImGui::SetCursorScreenPos(ImVec2(a.x, ImGui::GetCursorScreenPos().y + 2 * s));
+        }
+
         void DrawPage(bool& quit)
         {
             const ImGuiIO& io = ImGui::GetIO();
@@ -289,6 +304,9 @@ namespace port
             }
             static std::string folder;
             folder = std::format("{} {}", L("Carpeta:", "Folder:"), GameDir().string());
+            StatusLine(pal::NEON, L("Código del juego (libspeedbreaker.so): listo", "The game's code (libspeedbreaker.so): ready"));
+            StatusLine(ok ? pal::NEON : pal::WARM, ok ? L("Archivos del disco: verificados", "The disc's files: verified")
+                                                      : L("Archivos del disco: faltan o no se verificaron", "The disc's files: missing or not verified"));
             Note(folder.c_str());
             if (s_work.running)
             {
