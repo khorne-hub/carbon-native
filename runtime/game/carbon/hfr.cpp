@@ -349,6 +349,21 @@ namespace
 
     using Original = void (*)(PPCContext&, uint8_t*);
 
+    // The cars' render connections (hc::Addresses::carList: a vector, +4 its
+    // first pointer, +12 its count).
+    template <typename F>
+    [[maybe_unused]] void ForEachListedCar(uint8_t* base, F&& fn)
+    {
+        if (!kAddr.carList)
+            return;
+        const uint32_t first = PPC_LOAD_U32(kAddr.carList + 4), count = PPC_LOAD_U32(kAddr.carList + 12);
+        if (!first || count > 256)
+            return;
+        for (uint32_t i = 0; i < count; i++)
+            if (const uint32_t object = PPC_LOAD_U32(first + 4 * i))
+                fn(object);
+    }
+
     // The frame's render entry (hc: RENDER_ENTRY), after the world's steps
     // and the cameras' and cars' updates: the step's in-between pictures, then
     // its own (game/hfr.cpp's hook of sub_823AFC68, line for line).
@@ -361,6 +376,13 @@ namespace
         if (s_render2 && renders)
         {
             s_step = hc::WorldSteps();
+#ifndef SB_CARBON_HFR_CAR_UPDATE
+            // No car update hook: each car's matrix as drawn now (the world's
+            // step done) is its pose after; its pose before was kept after the
+            // last real picture (ForEachListedCar below).
+            if (s_enabled)
+                ForEachListedCar(base, [&](uint32_t object) { s_poses.CarAfter(M(base), object, s_step); });
+#endif
             if (s_enabled)
             {
                 const game::FrameTimeStats ft = game::GetFrameTimeStats();
@@ -440,6 +462,10 @@ namespace
         original(ctx, base);
         if (ownFraction < 1.0f)
             EndOwn(base);
+#ifndef SB_CARBON_HFR_CAR_UPDATE
+        if (s_enabled && renders)
+            ForEachListedCar(base, [&](uint32_t object) { s_poses.CarBefore(M(base), object); });
+#endif
         LogLine();
     }
 
@@ -521,7 +547,7 @@ namespace
         {
             auto factor = [](const char* name) {
                 const char* v = std::getenv(name);
-                return v ? uint32_t(std::clamp(std::atoi(v), 1, 8)) : 4u;
+                return v ? uint32_t(std::clamp(std::atoi(v), 1, 8)) : 2u;  // Carbon asks for 6 MB in 96 segments already (MW: 2 MB, x4)
             };
             const uint32_t secondary = PPC_LOAD_U32(params + 12), segments = PPC_LOAD_U32(params + 20), primary = PPC_LOAD_U32(params + 4);
             if (const uint32_t f = factor("NFSMW_HFR_SECONDARY"); f > 1 && !PPC_LOAD_U32(params + 16))
@@ -681,6 +707,9 @@ namespace hfr::carbon
             return;
         std::lock_guard lock(s_swapMutex);
         s_swaps.push_back({ frontVirtual & 0x1FFFF000u, between });
+        static int logged = 0;
+        if (logged < 6 && ++logged)
+            fprintf(stderr, "[hfr] swap recorded: front %08X%s\n", frontVirtual, between ? " (in-between)" : "");
         while (s_swaps.size() > 16)
             s_swaps.pop_front();
     }
@@ -703,12 +732,17 @@ namespace hfr::carbon
         bool between = false, found = false;
         {
             std::lock_guard lock(s_swapMutex);
+            // Carbon's game passes 0 as the frame's address (the argument is
+            // 0x100: interval ONE, threshold 0; measured), so the callbacks
+            // are paired with the VdSwaps in order: one each, both in the
+            // order the ring has them. A frame address, when there is one,
+            // still has to match.
             const uint32_t frame = argument & 0x1FFFF000u;
             while (!s_swaps.empty())
             {
                 const SwapRecord r = s_swaps.front();
                 s_swaps.pop_front();
-                if (r.frame == frame)
+                if (frame == 0 || r.frame == frame)
                 {
                     between = r.between;
                     found = true;
@@ -718,7 +752,8 @@ namespace hfr::carbon
         }
         if (!found)
         {
-            s_unmatchedSwaps.fetch_add(1, std::memory_order_relaxed);
+            if (s_unmatchedSwaps.fetch_add(1, std::memory_order_relaxed) < 6)
+                fprintf(stderr, "[hfr] swap callback %08X (frame %08X) matches no recorded swap\n", argument, argument & 0x1FFFF000u);
             return;
         }
         if (!between)
@@ -774,7 +809,9 @@ namespace hfr::carbon
     }
 
 SB_CHFR_HOOK(SB_CARBON_HFR_RENDER_ENTRY, RenderEntry)
+#ifdef SB_CARBON_HFR_CAR_UPDATE
 SB_CHFR_HOOK(SB_CARBON_HFR_CAR_UPDATE, CarUpdate)
+#endif
 SB_CHFR_HOOK(SB_CARBON_HFR_VIEW_SETUP, ViewSetup)
 SB_CHFR_HOOK(SB_CARBON_HFR_CAMERA_UPDATE, CameraUpdate)
 #ifdef SB_CARBON_HFR_DEVICE_CREATE
