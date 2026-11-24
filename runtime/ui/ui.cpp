@@ -21,6 +21,7 @@
 #include <imgui_internal.h>
 #ifdef __ANDROID__
 #include <port/port.h>  // the Android port's menu, touch controls and screens
+#include <port/port_theme.h>  // its colours for our windows, the toast
 #endif
 #if defined(__APPLE__) && TARGET_OS_IOS
 #include <platform/ios_ui.h>
@@ -92,6 +93,10 @@ namespace ui
 
         void DrawToast(const std::string& text)
         {
+#ifdef __ANDROID__
+            port::theme::DrawToast(text.c_str());  // the port's neon look
+            return;
+#endif
             float s = s_scale;
             ImGuiViewport* viewport = ImGui::GetMainViewport();
             ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x * 0.5f, viewport->WorkPos.y + viewport->WorkSize.y - kSpaceL * s),
@@ -541,6 +546,9 @@ namespace ui
             c[ImGuiCol_NavCursor] = kAccent;
             c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.55f);
             c[ImGuiCol_TextSelectedBg] = fill(0.35f);
+#ifdef __ANDROID__
+            port::theme::ApplyImGuiColors(style);  // the port's neon look for any of our windows
+#endif
             s_baseStyle = style;
         }
 

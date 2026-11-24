@@ -9,6 +9,9 @@
 #include <gpu/renderer.h>
 
 #include <imgui.h>
+#ifdef __ANDROID__
+#include <port/port_theme.h>  // the Android port draws it its way
+#endif
 
 namespace ui
 {
@@ -36,6 +39,24 @@ namespace ui
 
     void DrawPerfOverlay()
     {
+#ifdef __ANDROID__
+        {
+            float sum = 0.0f, worst = 0.0f, ordered[kHistory];
+            int n = 0;
+            for (int i = 1; i <= s_frameCount && sum < 1000.0f; i++)
+            {
+                const float ms = s_frameMs[(s_frameNext - i + kHistory) % kHistory];
+                sum += ms;
+                worst = std::max(worst, ms);
+                n++;
+            }
+            for (int i = 0; i < s_frameCount; i++)
+                ordered[i] = s_frameMs[(s_frameNext - s_frameCount + i + kHistory) % kHistory];
+            const gpu::renderer::PerfNumbers perf = gpu::renderer::GetPerfNumbers();
+            port::theme::DrawPerfHud(ordered, s_frameCount, n ? sum / n : 0.0f, worst, perf.cpMs, perf.gpuMs, perf.draws);
+            return;
+        }
+#endif
         float s = Scale();
         const ImVec2 work = ImGui::GetMainViewport()->WorkPos;  // the safe area's corner
         ImGui::SetNextWindowPos(ImVec2(work.x + kSpaceL * s, work.y + kSpaceL * s), ImGuiCond_Always);
