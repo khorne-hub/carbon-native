@@ -141,7 +141,7 @@ public class NfscActivity extends SDLActivity {
                 startActivity(i);
             }
             Runtime.getRuntime().exit(0);
-        }, this::finish);
+        }, this::finish, this::pickGameLib);
         addContentView(missingPage, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
@@ -295,9 +295,93 @@ public class NfscActivity extends SDLActivity {
 
     public void cancelCopy() { cancelCopy = true; }
 
+    static final int REQ_GAME_LIB = 0x4E80;
+
+    /** The missing page's IMPORTAR CÓDIGO DEL JUEGO: libspeedbreaker.so picked with SAF (any type: Downloads, Drive...),
+     *  for phones where Android/data can't be reached. */
+    void pickGameLib() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*");
+        try {
+            startActivityForResult(i, REQ_GAME_LIB);
+        } catch (Exception e) {
+            if (missingPage != null)
+                missingPage.codeStatus(-1, Look.L("No hay selector de archivos: ", "No file picker: ") + e.getMessage());
+        }
+    }
+
+    /** The picked file, on a thread: copied to the private folder as libspeedbreaker.so if it is an ELF for arm64
+     *  (64-bit, little-endian, e_machine 183); its size and date on the page. */
+    void importPickedLib(Uri uri) {
+        String name = displayName(uri);
+        long size = -1, modified = 0;
+        try (Cursor c = getContentResolver().query(uri, new String[] {OpenableColumns.SIZE, DocumentsContract.Document.COLUMN_LAST_MODIFIED},
+                null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                if (!c.isNull(0)) size = c.getLong(0);
+                if (c.getColumnCount() > 1 && !c.isNull(1)) modified = c.getLong(1);
+            }
+        } catch (Exception ignored) {
+        }
+        final long knownSize = size, date = modified;
+        missingPage.codeStatus(0, Look.L("Copiando ", "Copying ") + name + "…");
+        new Thread(() -> {
+            File dst = gameLib(), tmp = new File(getFilesDir(), GAME_LIB + ".new");
+            String error = null;
+            long copied = 0;
+            try (InputStream in = getContentResolver().openInputStream(uri); OutputStream out = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[1 << 20];
+                byte[] head = new byte[20];
+                int got = 0;
+                for (int n; (n = in.read(buf)) > 0; ) {
+                    if (got < 20) {
+                        int k = Math.min(20 - got, n);
+                        System.arraycopy(buf, 0, head, got, k);
+                        got += k;
+                    }
+                    out.write(buf, 0, n);
+                    copied += n;
+                }
+                boolean elf = got >= 20 && head[0] == 0x7F && head[1] == 'E' && head[2] == 'L' && head[3] == 'F';
+                int machine = (head[18] & 0xFF) | ((head[19] & 0xFF) << 8);
+                if (!elf)
+                    error = Look.L("no es una biblioteca de Android (ELF)", "not an Android library (ELF)");
+                else if (head[4] != 2 || head[5] != 1 || machine != 183)
+                    error = Look.L("es un ELF, pero no para arm64 (aarch64)", "an ELF, but not for arm64 (aarch64)");
+                else if (copied < (1 << 20))
+                    error = Look.L("demasiado chico para ser el código del juego", "too small to be the game's code");
+            } catch (Exception e) {
+                error = e.toString();
+            }
+            if (error == null && !tmp.renameTo(dst))
+                error = Look.L("no se pudo guardar en la carpeta de la app", "couldn't save it in the app's folder");
+            if (error != null)
+                tmp.delete();
+            final String err = error;
+            final long bytes = copied;
+            runOnUiThread(() -> {
+                if (missingPage == null)
+                    return;
+                if (err != null) {
+                    missingPage.codeStatus(-1, name + ": " + err);
+                    return;
+                }
+                String when = date > 0 ? " · " + new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new java.util.Date(date)) : "";
+                missingPage.codeStatus(1, Look.L("Código del juego: listo (", "The game's code: ready (") + name + ", "
+                    + String.format(Locale.US, "%.1f MB", bytes / 1048576.0) + when + ")");
+                Log.i(TAG, "imported " + dst + " from " + uri + " (" + bytes + " bytes" + (knownSize >= 0 ? ", " + knownSize + " announced" : "") + ")");
+            });
+        }, "nfsc-import-lib").start();
+    }
+
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == REQ_GAME_LIB) {
+            Uri uri = data != null ? data.getData() : null;
+            if (result == RESULT_OK && uri != null && missingPage != null)
+                importPickedLib(uri);
+            return;
+        }
         int kind = request - 0x4E00;
         if (kind < PICK_ISO || kind > PICK_LAYOUT)
             return;

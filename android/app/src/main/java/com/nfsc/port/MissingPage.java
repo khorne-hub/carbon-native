@@ -23,8 +23,9 @@ import android.widget.TextView;
  * neon; Back or SALIR closes the app.
  */
 final class MissingPage extends FrameLayout {
-    final TextView gpu, xex;
-    final Light xexLight;
+    final TextView gpu, xex, code;
+    final Light xexLight, codeLight;
+    final Button again, importLib;
 
     /** The carbon backdrop: a horizon of turquoise haze, a track's grid, streaks. */
     static final class Backdrop extends View {
@@ -109,7 +110,7 @@ final class MissingPage extends FrameLayout {
         return l;
     }
 
-    MissingPage(Activity a, Runnable retry, Runnable quit) {
+    MissingPage(Activity a, Runnable retry, Runnable quit, Runnable pickLib) {
         super(a);
         setClickable(true);  // the surface under it gets no touches
         addView(new Backdrop(a), new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
@@ -148,8 +149,10 @@ final class MissingPage extends FrameLayout {
                 + "Collector's Edition de Xbox 360, USA. La herramienta: tools/build_game_code.sh <tu disco> --push.",
                 "Build the game's code (libspeedbreaker.so) from YOUR disc's default.xex: Need for Speed: Carbon Collector's Edition for "
                 + "Xbox 360, USA. The tool: tools/build_game_code.sh <your disc> --push.")},
-            {"02", Look.L("Al teléfono", "To the phone"), Look.L("Copialo a Android/data/com.nfsc.native/files/ (la app lo pasa a su carpeta privada al abrirse).",
-                "Copy it to Android/data/com.nfsc.native/files/ (the app moves it to its private folder when it opens).")},
+            {"02", Look.L("Al teléfono", "To the phone"), Look.L("Pasalo al teléfono (Descargas, Drive, un cable) y tocá IMPORTAR CÓDIGO DEL JUEGO: la app lo "
+                + "copia a su carpeta privada. También sirve copiarlo a Android/data/com.nfsc.native/files/ desde la PC.",
+                "Put it on the phone (Downloads, Drive, a cable) and tap IMPORT THE GAME'S CODE: the app copies it to its private folder. "
+                + "Copying it to Android/data/com.nfsc.native/files/ from a PC works too.")},
             {"03", Look.L("Los archivos del disco", "The disc's files"), Look.L("Los 78 archivos extraídos van en .../files/game/files/, o importalos desde la app "
                 + "(ISO / XISO o carpeta) una vez que esté el código.",
                 "The 78 extracted files go in .../files/game/files/, or import them from the app (ISO / XISO or a folder) once the code is there.")},
@@ -169,10 +172,11 @@ final class MissingPage extends FrameLayout {
         }
         steps.addView(Look.hud(a, Look.L("Estado", "Status"), 15, Look.NEON, false));
         LinearLayout l1 = row(a);
-        Light codeLight = new Light(a);
+        codeLight = new Light(a);
         codeLight.set(Look.WARM);
         l1.addView(codeLight, light(a));
-        l1.addView(Look.text(a, Look.L("Código del juego (libspeedbreaker.so): no está", "The game's code (libspeedbreaker.so): missing"), 16, Look.WARM_SOFT));
+        code = Look.text(a, Look.L("Código del juego (libspeedbreaker.so): no está", "The game's code (libspeedbreaker.so): missing"), 16, Look.WARM_SOFT);
+        l1.addView(code, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         steps.addView(l1);
         LinearLayout l2 = row(a);
         xexLight = new Light(a);
@@ -193,11 +197,16 @@ final class MissingPage extends FrameLayout {
         side.setOrientation(LinearLayout.VERTICAL);
         side.setPadding(Look.pti(a, 18), 0, 0, 0);
         body.addView(side, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
-        Button again = Look.button(a, Look.L("Volver a buscar", "Look again"), true, false);
+        importLib = Look.button(a, Look.L("Importar código del juego (.so)", "Import the game's code (.so)"), true, false);
+        importLib.setOnClickListener(v -> pickLib.run());
+        side.addView(importLib, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 54)));
+        View gap = new View(a);
+        side.addView(gap, new LinearLayout.LayoutParams(1, Look.pti(a, 10)));
+        again = Look.button(a, Look.L("Volver a buscar", "Look again"), false, false);
         again.setOnClickListener(v -> retry.run());
-        side.addView(again, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 54)));
-        TextView hint = Look.text(a, Look.L("Después de copiar el archivo: la app lo toma al abrirse otra vez.",
-                "After copying the file: the app takes it when it opens again."), 13, Look.TEXT_DIM);
+        side.addView(again, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 50)));
+        TextView hint = Look.text(a, Look.L("Elegí libspeedbreaker.so donde lo hayas guardado (Descargas, Drive…). Copiado a mano: la app lo toma al abrirse otra vez.",
+                "Pick libspeedbreaker.so wherever you saved it (Downloads, Drive…). Copied by hand: the app takes it when it opens again."), 13, Look.TEXT_DIM);
         hint.setPadding(Look.pti(a, 6), Look.pti(a, 8), 0, Look.pti(a, 18));
         side.addView(hint);
         View fill = new View(a);
@@ -205,7 +214,19 @@ final class MissingPage extends FrameLayout {
         Button exit = Look.button(a, Look.L("Salir", "Quit"), false, false);
         exit.setOnClickListener(v -> quit.run());
         side.addView(exit, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 50)));
-        again.requestFocus();
+        importLib.requestFocus();
+    }
+
+    /** The import's state: copying (dim), ready (lit, the play button), or an error (warm). */
+    void codeStatus(int state, String text) {
+        code.setText(text);
+        code.setTextColor(state == 1 ? Look.TEXT : state < 0 ? Look.WARM_SOFT : Look.TEXT_DIM);
+        codeLight.set(state == 1 ? Look.NEON : state < 0 ? Look.WARM : Look.AMBER);
+        importLib.setEnabled(state != 0);
+        if (state == 1) {
+            again.setText(Look.L("JUGAR", "PLAY"));
+            again.requestFocus();
+        }
     }
 
     /** The launcher's report: the GPU line, and whether default.xex is in the game folder. */
