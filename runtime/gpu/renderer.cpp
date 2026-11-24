@@ -2535,11 +2535,13 @@ namespace gpu::renderer
         gpu::RenderScale s_sceneScale;  // 1x: off
         int s_scenePercent = 100;
         bool s_lowPhase = false;
-        // NFSMW_LOW_GRADE=1: the colour grade drawn at the 3D resolution too,
-        // its resolve a low copy (see LowLend), and its target carried up to
-        // 1x for the draw after it (LowCarry), where the low phase ends.
-        // Else (the default) the grade at 1x, as before.
-        const bool s_lowGrade = [] { const char* v = std::getenv("NFSMW_LOW_GRADE"); return v && v[0] == '1'; }();
+        // The colour grade drawn at the 3D resolution too, its resolve a low
+        // copy (see LowLend), and its target carried up to 1x for the draw
+        // after it (LowCarry, a blit), where the low phase ends: the HUD is
+        // drawn after that, at 1x. Moto g06 at 25 %: the grade 2.1 -> 0.5 ms,
+        // its resolve 2.7 -> 0.3, the blit 1.2. NFSMW_LOW_GRADE=0: the grade
+        // at 1x, as before.
+        const bool s_lowGrade = [] { const char* v = std::getenv("NFSMW_LOW_GRADE"); return !(v && v[0] == '0'); }();
         bool s_lowGradeDrawn = false;
         struct RenderTarget* s_lowGradeTarget = nullptr;  // the low target the grade drew into
         Rect s_lowGradeRect{};                     // and where (guest pixels)
@@ -3314,6 +3316,15 @@ namespace gpu::renderer
             if (!low || !hi || low == hi || r.x1 <= r.x0 || r.y1 <= r.y0)
                 return;
             EndPass();
+            // The 1x image's pending clears inside the rectangle: the blit
+            // writes over them (a 1280x720 clear was ~1.8 ms of a G52's frame).
+            const int32_t hx0 = hi->scale.x.EdgeAt(r.x0), hy0 = hi->scale.y.EdgeAt(r.y0);
+            const int32_t hx1 = std::min<int32_t>(hi->scale.x.EdgeAt(r.x1), int32_t(hi->width));
+            const int32_t hy1 = std::min<int32_t>(hi->scale.y.EdgeAt(r.y1), int32_t(hi->height));
+            std::erase_if(s_pendingClears, [&](const PendingClear& pc) {
+                return pc.rt == hi && pc.rect.offset.x >= hx0 && pc.rect.offset.y >= hy0 &&
+                    pc.rect.offset.x + int32_t(pc.rect.extent.width) <= hx1 && pc.rect.offset.y + int32_t(pc.rect.extent.height) <= hy1;
+            });
             FlushPendingClears(hi);
             FlushPendingClears(low);
             EndPass();
