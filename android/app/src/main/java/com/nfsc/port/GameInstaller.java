@@ -1,0 +1,282 @@
+// nfsc-android: the game's files from the player's disc, in Java (no game code needed). GPL-3.0-or-later (see COPYING).
+package com.nfsc.port;
+
+import android.content.ContentResolver;
+import android.content.Context;
+import android.net.Uri;
+import android.os.ParcelFileDescriptor;
+import android.os.StatFs;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * Copies the game's 78 files (assets/carbon_manifest.txt: names, sizes, SHA-256) into the game folder from an
+ * Xbox 360 disc image (XDVDFS, read through the picker's own descriptor with positional reads: no /proc/self/fd,
+ * offsets past 4 GB) or from an extracted disc picked as a folder, hashing each file as it is copied (one pass:
+ * copy and verify). Lives in the APK, so it works whatever libspeedbreaker.so is there (or none).
+ */
+final class GameInstaller {
+    interface Progress { void step(float fraction, String line); }
+
+    static final class Entry {
+        final String path, sha;
+        final long size;
+        Entry(String path, long size, String sha) { this.path = path; this.size = size; this.sha = sha; }
+    }
+
+    static final int SECTOR = 2048;
+    static final long[] PARTITIONS = { 0x0L, 0xFB20L, 0x20600L, 0x2080000L, 0xFD90000L };
+    static final byte[] MAGIC = "MICROSOFT*XBOX*MEDIA".getBytes(StandardCharsets.US_ASCII);
+
+    final List<Entry> manifest = new ArrayList<>();
+    long totalBytes;
+
+    GameInstaller(Context c) throws Exception {
+        try (BufferedReader r = new BufferedReader(new InputStreamReader(c.getAssets().open("carbon_manifest.txt"), StandardCharsets.UTF_8))) {
+            for (String line; (line = r.readLine()) != null; ) {
+                if (line.startsWith("#") || line.isEmpty())
+                    continue;
+                String[] f = line.split("\t");
+                Entry e = new Entry(f[0], Long.parseLong(f[1]), f[2]);
+                manifest.add(e);
+                totalBytes += e.size;
+            }
+        }
+    }
+
+    // ---- the image ---------------------------------------------------------------------------------------------
+    static final class Located { final long start, size; Located(long s, long z) { start = s; size = z; } }
+
+    /** The image's files: path (as on the disc) -> where its data is. Null with `why[0]` when it isn't a disc. */
+    static Map<String, Located> listImage(FileChannel ch, String[] why) throws Exception {
+        long length = ch.size();
+        for (long base : PARTITIONS) {
+            long volume = base + 32L * SECTOR;
+            if (volume + 28 > length)
+                continue;
+            ByteBuffer v = read(ch, volume, 28);
+            boolean ok = true;
+            for (int i = 0; i < MAGIC.length; i++)
+                ok &= v.get(i) == MAGIC[i];
+            if (!ok)
+                continue;
+            long rootSector = v.getInt(20) & 0xFFFFFFFFL, rootSize = v.getInt(24) & 0xFFFFFFFFL;
+            Map<String, Located> out = new HashMap<>();
+            walk(ch, base, rootSector, rootSize, "", out, 0);
+            if (out.containsKey("default.xex"))
+                return out;
+        }
+        why[0] = Look.L("no es una imagen de un disco de Xbox 360", "not an Xbox 360 disc image");
+        return null;
+    }
+
+    static ByteBuffer read(FileChannel ch, long at, int n) throws Exception {
+        ByteBuffer b = ByteBuffer.allocate(n).order(ByteOrder.LITTLE_ENDIAN);
+        while (b.hasRemaining()) {
+            int got = ch.read(b, at + b.position());
+            if (got < 0)
+                throw new Exception(Look.L("la imagen está cortada (termina antes)", "the image is cut short"));
+        }
+        b.flip();
+        return b;
+    }
+
+    static void walk(FileChannel ch, long base, long sector, long size, String prefix, Map<String, Located> out, int depth) throws Exception {
+        if (depth > 32 || size == 0 || size > (1 << 20))
+            return;
+        ByteBuffer t = read(ch, base + sector * SECTOR, (int) size);
+        java.util.HashSet<Integer> seen = new java.util.HashSet<>();
+        java.util.ArrayDeque<Integer> todo = new java.util.ArrayDeque<>();
+        todo.push(0);
+        while (!todo.isEmpty()) {
+            int off = todo.pop();
+            if (!seen.add(off) || off + 14 > t.limit())
+                continue;
+            int left = t.getShort(off) & 0xFFFF, right = t.getShort(off + 2) & 0xFFFF;
+            if (left == 0xFFFF && right == 0xFFFF)
+                continue;
+            long start = t.getInt(off + 4) & 0xFFFFFFFFL, length = t.getInt(off + 8) & 0xFFFFFFFFL;
+            int attr = t.get(off + 12) & 0xFF, nlen = t.get(off + 13) & 0xFF;
+            if (off + 14 + nlen > t.limit())
+                continue;
+            byte[] nb = new byte[nlen];
+            for (int i = 0; i < nlen; i++)
+                nb[i] = t.get(off + 14 + i);
+            String path = prefix + new String(nb, StandardCharsets.ISO_8859_1);
+            if ((attr & 0x10) != 0)
+                walk(ch, base, start, length, path + "/", out, depth + 1);
+            else
+                out.put(path, new Located(base + start * SECTOR, length));
+            if (left != 0 && left != 0xFFFF)
+                todo.push(left * 4);
+            if (right != 0 && right != 0xFFFF)
+                todo.push(right * 4);
+        }
+    }
+
+    /** From an image through its descriptor. Null when it worked, else the error. */
+    String installImage(ParcelFileDescriptor pfd, String name, File dst, Progress p) {
+        try (FileInputStream fin = new FileInputStream(pfd.getFileDescriptor()); FileChannel ch = fin.getChannel()) {
+            p.step(0, Look.L("Leyendo la imagen ", "Reading the image ") + name);
+            String[] why = new String[1];
+            Map<String, Located> files = listImage(ch, why);
+            if (files == null)
+                return name + ": " + why[0];
+            Map<String, Located> byLower = new HashMap<>();
+            for (Map.Entry<String, Located> e : files.entrySet())
+                byLower.put(e.getKey().toLowerCase(Locale.US), e.getValue());
+            return copyAll(dst, p, e -> {
+                Located l = byLower.get(e.path.toLowerCase(Locale.US));
+                if (l == null)
+                    return null;
+                long end = l.start + l.size;
+                if (end > ch.size())
+                    throw new Exception(Look.L("la imagen está incompleta (", "the image is incomplete (") + e.path + ")");
+                return new Source() {
+                    long at = l.start;
+                    public long size() { return l.size; }
+                    public int read(byte[] buf) throws Exception {
+                        int n = (int) Math.min(buf.length, end - at);
+                        if (n <= 0)
+                            return -1;
+                        ByteBuffer b = ByteBuffer.wrap(buf, 0, n);
+                        while (b.hasRemaining()) {
+                            int got = ch.read(b, at + b.position());
+                            if (got < 0)
+                                throw new Exception(Look.L("la imagen está cortada", "the image is cut short"));
+                        }
+                        at += n;
+                        return n;
+                    }
+                    public void close() {}
+                };
+            });
+        } catch (Exception e) {
+            return e.getMessage() != null ? e.getMessage() : e.toString();
+        }
+    }
+
+    /** From an extracted disc picked as a folder: `files` maps each path under the disc's root to its document. */
+    String installFolder(ContentResolver cr, Map<String, Uri> files, Map<String, Long> sizes, File dst, Progress p) {
+        Map<String, String> byLower = new HashMap<>();
+        for (String k : files.keySet())
+            byLower.put(k.toLowerCase(Locale.US), k);
+        return copyAll(dst, p, e -> {
+            String key = byLower.get(e.path.toLowerCase(Locale.US));
+            if (key == null)
+                return null;
+            InputStream in = cr.openInputStream(files.get(key));
+            long size = sizes.get(key);
+            return new Source() {
+                public long size() { return size; }
+                public int read(byte[] buf) throws Exception { return in.read(buf); }
+                public void close() throws Exception { in.close(); }
+            };
+        });
+    }
+
+    // ---- copy and verify ---------------------------------------------------------------------------------------
+    interface Source {
+        long size();
+        int read(byte[] buf) throws Exception;
+        void close() throws Exception;
+    }
+
+    interface Opener { Source open(Entry e) throws Exception; }
+
+    String copyAll(File dst, Progress p, Opener opener) {
+        try {
+            // Everything there first (the edition, missing files, sizes), then the room for it, then the copy.
+            for (Entry e : manifest) {
+                Source s = opener.open(e);
+                if (s == null)
+                    return Look.L("Falta ", "Missing: ") + e.path + Look.L(" (¿es la Collector's Edition de USA?)", " (is it the USA Collector's Edition?)");
+                long size = s.size();
+                s.close();
+                if (size != e.size)
+                    return e.path + Look.L(" no tiene el tamaño del disco conocido: ", " isn't the known disc's size: ") + size + " / " + e.size
+                        + (e.path.equals("default.xex") ? Look.L(" (otra edición del juego: hace falta la Collector's Edition de USA)",
+                            " (another edition: the USA Collector's Edition is needed)") : "");
+            }
+            dst.mkdirs();
+            long need = totalBytes;
+            for (Entry e : manifest) {
+                File f = new File(dst, e.path);
+                if (f.length() == e.size)
+                    need -= e.size;  // (overwritten anyway: just the room)
+            }
+            long free = new StatFs(dst.getAbsolutePath()).getAvailableBytes();
+            if (free < need + (64L << 20))
+                return String.format(Locale.US, Look.L("No hay lugar: hacen falta %.1f GB libres y hay %.1f GB.", "Not enough room: %.1f GB needed, %.1f GB free."),
+                    (need + (64L << 20)) / 1e9, free / 1e9);
+            byte[] buf = new byte[1 << 20];
+            long done = 0, t0 = System.currentTimeMillis(), lastUi = 0;
+            int index = 0;
+            for (Entry e : manifest) {
+                index++;
+                File out = new File(dst, e.path), part = new File(dst, e.path + ".part");
+                out.getParentFile().mkdirs();
+                MessageDigest sha = MessageDigest.getInstance("SHA-256");
+                Source s = opener.open(e);
+                try (FileOutputStream o = new FileOutputStream(part)) {
+                    for (int n; (n = s.read(buf)) > 0; ) {
+                        sha.update(buf, 0, n);
+                        o.write(buf, 0, n);
+                        done += n;
+                        long now = System.currentTimeMillis();
+                        if (now - lastUi > 250) {
+                            lastUi = now;
+                            double secs = (now - t0) / 1000.0, rate = secs > 1 ? done / secs : 0;
+                            String eta = rate > 0 && totalBytes > done ? String.format(Locale.US, " · %s %s", Look.L("faltan", "left"),
+                                fmtTime((totalBytes - done) / rate)) : "";
+                            p.step((float) ((double) done / totalBytes), String.format(Locale.US, "%s %d/%d · %.2f / %.2f GB%s · %s",
+                                Look.L("Copiando y verificando", "Copying and verifying"), index, manifest.size(), done / 1e9, totalBytes / 1e9, eta, e.path));
+                        }
+                    }
+                } finally {
+                    s.close();
+                }
+                String got = hex(sha.digest());
+                if (!got.equals(e.sha)) {
+                    part.delete();
+                    return e.path + Look.L(" no coincide con el disco conocido (SHA-256 distinto): la imagen está dañada o es otra edición.",
+                        " doesn't match the known disc (another SHA-256): the image is damaged or another edition.");
+                }
+                out.delete();
+                if (!part.renameTo(out))
+                    return Look.L("No se pudo guardar ", "Couldn't save ") + e.path;
+            }
+            p.step(1, String.format(Locale.US, Look.L("Listo: %d archivos copiados y verificados (%.2f GB)", "Done: %d files copied and verified (%.2f GB)"),
+                manifest.size(), totalBytes / 1e9));
+            return null;
+        } catch (Exception ex) {
+            return ex.getMessage() != null ? ex.getMessage() : ex.toString();
+        }
+    }
+
+    static String fmtTime(double secs) {
+        return secs < 60 ? String.format(Locale.US, "%.0f s", secs) : String.format(Locale.US, "%.0f min", Math.ceil(secs / 60));
+    }
+
+    static String hex(byte[] d) {
+        StringBuilder b = new StringBuilder(d.length * 2);
+        for (byte x : d)
+            b.append(String.format(Locale.US, "%02x", x & 0xFF));
+        return b.toString();
+    }
+}

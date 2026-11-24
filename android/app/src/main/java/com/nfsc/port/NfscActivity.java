@@ -310,6 +310,31 @@ public class NfscActivity extends SDLActivity {
     static native void nativePicked(int kind, int fd, String name, String path, String text, String error);
     static native void nativeCopyProgress(boolean running, long done, long total, String file);
 
+    /** The game's native side, guarded: a game's code from another version may lack a method (UnsatisfiedLinkError);
+     *  that is logged and shown instead of closing the app. */
+    void picked(int kind, int fd, String name, String path, String text, String error) {
+        try {
+            nativePicked(kind, fd, name, path, text, error);
+        } catch (Throwable t) {
+            nativeMissing(t);
+        }
+    }
+
+    void copyProgress(boolean running, long done, long total, String file) {
+        try {
+            nativeCopyProgress(running, done, total, file);
+        } catch (Throwable t) {
+            nativeMissing(t);
+        }
+    }
+
+    void nativeMissing(Throwable t) {
+        jlog("native call: " + t);
+        runOnUiThread(() -> android.widget.Toast.makeText(this, Look.L("Este código del juego es de otra versión: importá el libspeedbreaker.so "
+            + "que vino con esta app (Ajustes > Sistema > Compartir registro).", "This game's code is from another version: import the "
+            + "libspeedbreaker.so that came with this app."), android.widget.Toast.LENGTH_LONG).show());
+    }
+
     static final int PICK_ISO = 1, PICK_FOLDER = 2, PICK_LAYOUT = 3;
     volatile boolean cancelCopy;
 
@@ -371,7 +396,7 @@ public class NfscActivity extends SDLActivity {
             try {
                 startActivityForResult(i, 0x4E00 + kind);
             } catch (Exception e) {
-                nativePicked(kind, -1, "", "", "", "No file picker: " + e);
+                picked(kind, -1, "", "", "", "No file picker: " + e);
             }
         });
     }
@@ -410,7 +435,6 @@ public class NfscActivity extends SDLActivity {
     void pickGameLib() { pickWith(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_GAME_LIB); }
     void pickImage() { pickWith(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), REQ_IMAGE); }
 
-    static native String nativeInstall(int fd, String name);
     static NfscActivity current;
     static int loggedTenth = -1;
 
@@ -441,12 +465,23 @@ public class NfscActivity extends SDLActivity {
         try (InputStream in = getContentResolver().openInputStream(uri); OutputStream out = new FileOutputStream(tmp)) {
             byte[] buf = new byte[1 << 20];
             byte[] head = new byte[20];
-            int got = 0;
+            int got = 0, match = 0, abi = -1;
             for (int n; (n = in.read(buf)) > 0; ) {
                 if (got < 20) {
                     int k = Math.min(20 - got, n);
                     System.arraycopy(buf, 0, head, got, k);
                     got += k;
+                }
+                // The version marker (its digits right after it).
+                for (int i = 0; i < n && abi < 0; i++) {
+                    if (match == ABI_MARK.length) {
+                        if (buf[i] >= '0' && buf[i] <= '9')
+                            abi = buf[i] - '0';
+                        match = 0;
+                    } else if (buf[i] == ABI_MARK[match])
+                        match++;
+                    else
+                        match = buf[i] == ABI_MARK[0] ? 1 : 0;
                 }
                 out.write(buf, 0, n);
                 copied += n;
@@ -459,6 +494,10 @@ public class NfscActivity extends SDLActivity {
                 error = Look.L("es un ELF, pero no para arm64 (aarch64)", "an ELF, but not for arm64 (aarch64)");
             else if (copied < MIN_GAME_LIB)
                 error = Look.L("es un código de prueba, no el del juego", "a test runtime, not the game's code");
+            else if (abi != PORT_ABI)
+                error = Look.L("este código del juego es de otra versión: usá el libspeedbreaker.so que vino con esta app",
+                    "this game's code is from another version: use the libspeedbreaker.so that came with this app")
+                    + (abi < 0 ? "" : " (" + abi + " / " + PORT_ABI + ")");
         } catch (Exception e) {
             error = e.toString();
         }
@@ -479,6 +518,9 @@ public class NfscActivity extends SDLActivity {
     }
 
     static boolean libLoaded;
+    /** The game's code this APK goes with: libspeedbreaker.so carries "NFSC_PORT_ABI=<n>" (runtime/port/port.cpp). */
+    static final int PORT_ABI = 3;
+    static final byte[] ABI_MARK = "NFSC_PORT_ABI=".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
 
     /** The one flow, on its own thread: what the folder (or the single pick) holds, then the code, then the game's
      *  files (an image through the runtime's installer, or an extracted disc copied and verified), then the game. */
@@ -542,22 +584,26 @@ public class NfscActivity extends SDLActivity {
                         "The code is ready. The game image (.iso) is missing: import the folder with it."), true));
                     return;
                 }
-                if (!libLoaded) {
-                    System.load(gameLib().getAbsolutePath());
-                    libLoaded = true;
-                }
                 loggedTenth = -1;
                 String error;
+                GameInstaller installer = new GameInstaller(this);
+                File gameDir = new File(getExternalFilesDir(null), "game/files");
                 if (image != null) {
-                    ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(image, "r");
-                    jlog("image " + imageName + ": " + pfd.getStatSize() + " bytes");
-                    error = nativeInstall(pfd.detachFd(), imageName);
+                    try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(image, "r")) {
+                        jlog("image " + imageName + ": " + pfd.getStatSize() + " bytes");
+                        error = installer.installImage(pfd, imageName, gameDir, NfscActivity::installProgress);
+                    }
                 } else {
-                    error = copyDisc(tree, discRoot, discFiles);
-                    if (error == null)
-                        error = nativeInstall(-1, "");
+                    java.util.Map<String, Uri> docs = new java.util.HashMap<>();
+                    java.util.Map<String, Long> sizes = new java.util.HashMap<>();
+                    for (String[] f : discFiles) {
+                        String rel = f[1].substring(discRoot.length());
+                        docs.put(rel, DocumentsContract.buildDocumentUriUsingTree(tree, f[0]));
+                        sizes.put(rel, Long.parseLong(f[2]));
+                    }
+                    error = installer.installFolder(getContentResolver(), docs, sizes, gameDir, NfscActivity::installProgress);
                 }
-                jlog("import result: " + (error == null || error.isEmpty() ? "ok" : error));
+                jlog("import result: " + (error == null ? "ok" : error));
                 if (error != null && !error.isEmpty()) {
                     final String err = error;
                     ui(() -> missingPage.filesStatus(-1, Look.L("Archivos del juego: ", "The game's files: ") + err));
@@ -566,7 +612,7 @@ public class NfscActivity extends SDLActivity {
                 }
                 done();
             } catch (Throwable t) {
-                jlog("import: " + t);
+                jlog("import: " + android.util.Log.getStackTraceString(t));
                 fail(t.toString());
             }
         }, "nfsc-import").start();
@@ -646,7 +692,7 @@ public class NfscActivity extends SDLActivity {
             return;
         Uri uri = data != null ? data.getData() : null;
         if (result != RESULT_OK || uri == null) {
-            nativePicked(kind, -1, "", "", "", "");
+            picked(kind, -1, "", "", "", "");
             return;
         }
         String name = displayName(uri);
@@ -654,20 +700,20 @@ public class NfscActivity extends SDLActivity {
         try {
             if (kind == PICK_ISO) {
                 ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r");
-                nativePicked(kind, pfd.detachFd(), name, "", "", "");
+                picked(kind, pfd.detachFd(), name, "", "", "");
             } else if (kind == PICK_LAYOUT) {
                 try (InputStream in = getContentResolver().openInputStream(uri)) {
                     ByteArrayOutputStream b = new ByteArrayOutputStream();
                     byte[] buf = new byte[8192];
                     for (int n; (n = in.read(buf)) > 0 && b.size() < (1 << 20); )
                         b.write(buf, 0, n);
-                    nativePicked(kind, -1, name, "", b.toString("UTF-8"), "");
+                    picked(kind, -1, name, "", b.toString("UTF-8"), "");
                 }
             } else
                 copyTree(uri);
         } catch (Throwable e) {
             jlog("picked " + name + ": " + e);
-            nativePicked(kind, -1, name, "", "", e.toString());
+            picked(kind, -1, name, "", "", e.toString());
         }
     }
 
@@ -705,7 +751,7 @@ public class NfscActivity extends SDLActivity {
                         for (int n; (n = in.read(buf)) > 0; ) {
                             o.write(buf, 0, n);
                             done += n;
-                            nativeCopyProgress(true, done, total, f[1]);
+                            copyProgress(true, done, total, f[1]);
                             if (cancelCopy)
                                 throw new Exception("Cancelled");
                         }
@@ -714,8 +760,8 @@ public class NfscActivity extends SDLActivity {
             } catch (Exception e) {
                 error = e.getMessage() != null ? e.getMessage() : e.toString();
             }
-            nativeCopyProgress(false, 0, 0, "");
-            nativePicked(PICK_FOLDER, -1, "", dst.getAbsolutePath(), "", error);
+            copyProgress(false, 0, 0, "");
+            picked(PICK_FOLDER, -1, "", dst.getAbsolutePath(), "", error);
         }, "nfsc-copy").start();
     }
 

@@ -16,6 +16,10 @@
 #include <chrono>
 #include <cstdio>
 
+// The version of the APK's side this code goes with: the APK checks it when the code is imported
+// (NfscActivity.PORT_ABI). Raise both together when the JNI between them changes.
+extern "C" __attribute__((used, visibility("default"))) const char nfsc_port_abi[] = "NFSC_PORT_ABI=3";
+
 namespace port
 {
     namespace
