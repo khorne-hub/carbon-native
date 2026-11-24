@@ -171,6 +171,7 @@ public class NfscActivity extends SDLActivity {
             jlog("the game's files aren't in the game folder yet: the import page");
         } else if (lib.isFile()) {
             try {
+                startMarker(ext);
                 System.load(lib.getAbsolutePath());
                 libLoaded = true;
                 hasGame = true;
@@ -181,9 +182,52 @@ public class NfscActivity extends SDLActivity {
         fullscreen();
         if (!hasGame)
             showMissingPage();
+        else if (safeMode)
+            showSafeModeNotice();
     }
 
     boolean hasGame;
+    boolean safeMode;
+    String crashedLog;  // the native log of the start that ended early
+
+    /** The game is about to start: a marker the native side removes a minute in (port.cpp). Still there now: the last
+     *  start ended before that (a crash, the system closing it), so this one is in safe mode (NFSC_SAFE_MODE: 60 FPS,
+     *  the low-end mode, no Smooth Motion) and says so, with its log to share. */
+    void startMarker(File ext) {
+        if (ext == null)
+            return;
+        File marker = new File(ext, "data/speedbreaker-carbon/launch_pending");
+        if (marker.isFile()) {
+            safeMode = true;
+            crashedLog = newestNativeLog();
+            try {
+                Os.setenv("NFSC_SAFE_MODE", "1", true);
+            } catch (Exception e) {
+                jlog("setenv: " + e);
+            }
+            jlog("the last start ended early (" + crashedLog + "): safe mode");
+        }
+        try (FileOutputStream o = new FileOutputStream(marker)) {
+            o.write(Long.toString(System.currentTimeMillis()).getBytes("UTF-8"));
+        } catch (Exception e) {
+            jlog("marker: " + e);
+        }
+    }
+
+    void showSafeModeNotice() {
+        Look.Choice[] choices = {
+            new Look.Choice(Look.L("Compartir registro", "Share the log"), false, () -> shareFile(crashedLog, "text/plain")),
+            new Look.Choice(Look.L("Seguir", "Go on"), true, () -> {}),
+        };
+        try {
+            Look.notice(this, Look.L("Modo seguro", "Safe mode"), Look.L("El juego se cerró la vez pasada antes de llegar al menú. "
+                + "Esta vez arranca en modo seguro: 60 FPS, gama baja y sin Smooth Motion. Si vuelve a pasar, compartí el registro.",
+                "The game closed last time before reaching the menu. This time it starts in safe mode: 60 FPS, low end and no "
+                + "Smooth Motion. If it happens again, share the log."), false, choices);
+        } catch (Throwable t) {
+            jlog("safe mode notice: " + t);
+        }
+    }
     long testRuntime;  // the size of a test runtime found instead of the game's code, else 0
     MissingPage missingPage;
 
@@ -371,6 +415,27 @@ public class NfscActivity extends SDLActivity {
                 try (InputStream in = new FileInputStream(jlogFile)) {
                     for (int n; (n = in.read(buf)) > 0; )
                         out.write(buf, 0, n);
+                }
+            }
+            // The reports of the last crashes and hangs, and the session before this one (a start that ended early).
+            File[] logs = jlogFile != null ? jlogFile.getParentFile().listFiles() : null;
+            if (logs != null) {
+                java.util.Arrays.sort(logs, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+                int reports = 0, sessions = 0;
+                for (File f : logs) {
+                    String n = f.getName();
+                    boolean report = (n.startsWith("crash-") || n.startsWith("hang-")) && n.endsWith(".txt") && reports < 4;
+                    boolean session = n.endsWith(".log") && path != null && !f.getAbsolutePath().equals(new File(path).getAbsolutePath()) && sessions < 1;
+                    if (!report && !session)
+                        continue;
+                    if (report) reports++; else sessions++;
+                    out.write(("\n==== " + n + " ====\n").getBytes("UTF-8"));
+                    try (java.io.RandomAccessFile in = new java.io.RandomAccessFile(f, "r")) {
+                        long from = Math.max(0, in.length() - (2L << 20));  // the last 2 MB
+                        in.seek(from);
+                        for (int k; (k = in.read(buf)) > 0; )
+                            out.write(buf, 0, k);
+                    }
                 }
             }
         } catch (Exception e) {

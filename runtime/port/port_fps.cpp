@@ -41,6 +41,7 @@
 #include <user/settings.h>
 
 #include <cstdio>
+#include <cstdlib>
 
 namespace port
 {
@@ -51,7 +52,10 @@ namespace port::fps
 {
     bool HighRateReady()
     {
-        return hfr::carbon::kHooksReady;  // phase 2: Carbon's hooks (game/carbon/hfr_carbon.h)
+        // Carbon's Smooth Motion hooks are found but not yet verified with the game on a 120 Hz phone: until they
+        // are, above 60 only asks the display for its rate (no in-between pictures). NFSMW_HFR_CARBON=1 tries them.
+        const char* v = std::getenv("NFSMW_HFR_CARBON");
+        return hfr::carbon::kHooksReady && v && v[0] == '1' && !std::getenv("NFSC_SAFE_MODE");
     }
 
     void Apply()

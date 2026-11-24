@@ -695,7 +695,9 @@ namespace hfr
 {
     void Init()
     {
-        const bool asked = settings::GetBool(settings::Id::SmoothMotion);
+        // Not verified with the game yet: only with NFSMW_HFR_CARBON=1 (port/port_fps.cpp says the same).
+        const char* verified = std::getenv("NFSMW_HFR_CARBON");
+        const bool asked = settings::GetBool(settings::Id::SmoothMotion) && verified && verified[0] == '1' && !std::getenv("NFSC_SAFE_MODE");
         s_enabled = hc::kHooksReady && asked;
         if (asked && !hc::kHooksReady)
             fprintf(stderr, "[hfr] Smooth Motion asked for, but NFS: Carbon's hooks aren't connected yet (game/carbon/hfr_carbon.h, "

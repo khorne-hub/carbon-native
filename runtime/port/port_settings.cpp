@@ -38,7 +38,7 @@ namespace port
             LoadPrefs();  // (the device is made before port::Init)
         snprintf(s_gpu, sizeof(s_gpu), "%s", name ? name : "");
         const bool mali = std::strstr(s_gpu, "Mali") != nullptr;
-        s_lowEnd = P().lowEnd == 1 || (P().lowEnd == 0 && mali);
+        s_lowEnd = P().lowEnd == 1 || (P().lowEnd == 0 && mali) || std::getenv("NFSC_SAFE_MODE") != nullptr;
         fprintf(stderr, "[port] low-end mode %s (%s, %s)\n", s_lowEnd ? "on" : "off", P().lowEnd == 0 ? "Auto" : "chosen", s_gpu);
         if (s_lowEnd && !P().lowEndApplied)
         {

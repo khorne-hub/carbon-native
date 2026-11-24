@@ -15,6 +15,7 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 
 // The version of the APK's side this code goes with: the APK checks it when the code is imported
 // (NfscActivity.PORT_ABI). Raise both together when the JNI between them changes.
@@ -34,6 +35,14 @@ namespace port
     void Init()
     {
         LoadPrefs();
+        // Safe mode (the app saw the last start end before the game got going: NfscActivity): 60 FPS, the
+        // low-end mode, no Smooth Motion (port_fps.cpp, hfr.cpp read NFSC_SAFE_MODE too).
+        if (std::getenv("NFSC_SAFE_MODE"))
+        {
+            P().fps = 60;
+            SavePrefs();
+            fprintf(stderr, "[port] safe mode: the last start ended early; 60 FPS, the low-end mode, no Smooth Motion\n");
+        }
         touch::Init();
         fps::Apply();
         fprintf(stderr, "[port] ready: language %s, touch %s, frame rate %d\n", P().lang == Lang::Es ? "es" : "en",
@@ -95,6 +104,16 @@ namespace port
         const double dt = std::min(std::chrono::duration<double>(now - s_last).count(), 0.1);
         s_last = now;
         touch::Update(dt);
+        // A minute in, the start went well: the marker NfscActivity left at the start goes (a start that ends
+        // before this leaves it, and the next one is in safe mode).
+        static const auto started = now;
+        static bool startOk = false;
+        if (!startOk && now - started > std::chrono::seconds(60))
+        {
+            startOk = true;
+            std::error_code ec;
+            std::filesystem::remove(DataDir() / "launch_pending", ec);
+        }
         // The display's rate, once a second: the presenter's guest vblank
         // multiple and Smooth Motion follow it (SDL keeps the surface's first).
         static std::chrono::steady_clock::time_point lastRate{};
