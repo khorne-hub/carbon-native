@@ -805,7 +805,7 @@ namespace gpu::renderer
         // Per profiled pass, also what was recorded in the gap before it:
         // resolves, texture uploads, submissions, guest memory synced to the
         // GPU copy (KB).
-        struct PassInfo { std::string desc; uint32_t draws = 0; uint32_t slot, query; uint32_t resolves = 0, uploads = 0, submits = 0; uint64_t shadowKB = 0; };
+        struct PassInfo { std::string desc; uint32_t draws = 0; uint32_t slot, query; uint32_t resolves = 0, uploads = 0, submits = 0; uint64_t shadowKB = 0; uint64_t vertices = 0; };
         struct GapCounters { uint64_t resolves = 0, uploads = 0, submits = 0, shadowBytes = 0; } s_gapLast;
         std::vector<PassInfo> s_passInfos;
         bool s_profiling = false;
@@ -7020,7 +7020,12 @@ void main()
         std::vector<LowLend> s_lowLends;
         std::vector<std::unique_ptr<LowImage>> s_lowGraveyard;  // low images of an old 3D resolution
         struct LowCounts { uint64_t copies, guestRuns, ups, superseded, cpuDropped, lost, made; } s_lowCounts{};
-        const bool s_lowResolve = [] { const char* v = std::getenv("NFSMW_LOW_RESOLVE"); return !(v && v[0] == '0'); }();
+        // NFSMW_LOW_RESOLVE=0: off; =alt: in odd 120-frame [perf] windows only (A/B in one run).
+        const int s_lowResolveMode = [] {
+            const char* v = std::getenv("NFSMW_LOW_RESOLVE");
+            return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
+        }();
+        bool LowResolveOn() { return s_lowResolveMode == 1 || (s_lowResolveMode == 2 && s_frame / 120 % 2 == 1); }
 
         void DestroyLowImage(LowImage& low)
         {
@@ -8402,7 +8407,7 @@ void main()
                     int32_t lowX = 0, lowY = 0, lowSrcX = 0, lowSrcY = 0;
                     uint32_t lowW = 0, lowH = 0;
 #ifdef __ANDROID__
-                    if (s_lowResolve && s_lowPhase && fused && !source->scale.IsOne() && source->scale == s_sceneScale)
+                    if (LowResolveOn() && s_lowPhase && fused && !source->scale.IsOne() && source->scale == s_sceneScale)
                     {
                         const gpu::RenderScale& sc = source->scale;
                         auto exact = [](const gpu::AxisScale& a, int64_t g) { return g >= 0 && (uint64_t(g) * a.num) % a.den == 0; };
@@ -9896,6 +9901,10 @@ void main()
 #ifdef __ANDROID__
                 // (Every phone GPU: Adreno lost the device on the menu's shaders too, a loop that never ended.)
                 gpu::SetStructuredLoopsDefault(true);
+                // (Adreno: lookups kept finite, see gpu::SafeSampling.)
+                gpu::SetSafeSamplingDefault(DriverId(props) == VK_DRIVER_ID_QUALCOMM_PROPRIETARY);
+                // (Mali: SM3 multiplies as dot products, see gpu::SetXmulDefault.)
+                gpu::SetXmulDefault(DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY ? 2 : 0);
 #else
                 gpu::SetStructuredLoopsDefault(DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY);
 #endif
@@ -11988,6 +11997,7 @@ void main()
         if (s_profiling && !s_passInfos.empty())
         {
             PassInfo& pi = s_passInfos.back();
+            pi.vertices += vertexCount;
             if (pi.draws++ < 3)
                 pi.desc += std::format(" [vs_{:016x} ps_{:016x} n{}]", s_vs->hash, s_ps->hash, vertexCount);
         }
@@ -13845,8 +13855,9 @@ void main()
             between += gap;
             if (ts[1] > ts[0])
                 lastEnd = ts[1];
-            fprintf(stderr, "[profile] %8.1f us  %4u draws  (+%7.1f us before: %u resolves, %u uploads, %u submits, %llu KB synced)  %s\n",
-                us, pi.draws, gap, pi.resolves, pi.uploads, pi.submits, (unsigned long long)pi.shadowKB, pi.desc.c_str());
+            fprintf(stderr, "[profile] %8.1f us  %4u draws  (+%7.1f us before: %u resolves, %u uploads, %u submits, %llu KB synced) %llu vertices  %s\n",
+                us, pi.draws, gap, pi.resolves, pi.uploads, pi.submits, (unsigned long long)pi.shadowKB, (unsigned long long)pi.vertices,
+                pi.desc.c_str());
         }
         fprintf(stderr, "[profile] total %.1f us in passes, %.1f us between them\n", total, between);
         if (s_profileEvery > 0)
