@@ -68,7 +68,7 @@ namespace port::theme
     void Header(const char* title, const char* subtitle);
     void Section(const char* text);
     void Note(const char* text, ImU32 col = kTextDim);
-    bool Button(const char* label, ImVec2 size, bool primary = false, bool enabled = true);
+    bool Button(const char* label, ImVec2 size, bool primary = false, bool enabled = true, float pts = 17.0f);
     // A tab's icon: drawn round c, radius r, in col.
     using TabIcon = void (*)(ImDrawList* d, ImVec2 c, float r, ImU32 col);
     bool Tab(const char* label, bool active, ImVec2 size, TabIcon icon = nullptr);

@@ -318,7 +318,7 @@ namespace port::theme
         const float s = S();
         const ImDrawFlags f = closed ? ImDrawFlags_Closed : ImDrawFlags_None;
         if (halo)
-            d->AddPolyline(p, n, Alpha(HALO, 0.5f * alpha), f, thick + 3.5f * s);
+            d->AddPolyline(p, n, Alpha(HALO, 0.62f * alpha), f, thick + 4.0f * s);
         d->AddPolyline(p, n, Alpha(col, 0.07f * alpha), f, thick + 9.0f * s);
         d->AddPolyline(p, n, Alpha(col, 0.17f * alpha), f, thick + 4.0f * s);
         d->AddPolyline(p, n, Alpha(col, alpha), f, thick);
@@ -338,7 +338,7 @@ namespace port::theme
             return;
         const float s = S();
         if (halo)
-            d->AddCircle(c, r, Alpha(HALO, 0.5f * alpha), 0, thick + 3.5f * s);
+            d->AddCircle(c, r, Alpha(HALO, 0.62f * alpha), 0, thick + 4.0f * s);
         d->AddCircle(c, r, Alpha(col, 0.07f * alpha), 0, thick + 9.0f * s);
         d->AddCircle(c, r, Alpha(col, 0.17f * alpha), 0, thick + 4.0f * s);
         d->AddCircle(c, r, Alpha(col, alpha), 0, thick);
@@ -357,7 +357,7 @@ namespace port::theme
             d->PathStroke(k, ImDrawFlags_None, t);
         };
         if (halo)
-            stroke(Alpha(HALO, 0.5f * alpha), thick + 3.5f * s);
+            stroke(Alpha(HALO, 0.62f * alpha), thick + 4.0f * s);
         stroke(Alpha(col, 0.07f * alpha), thick + 9.0f * s);
         stroke(Alpha(col, 0.17f * alpha), thick + 4.0f * s);
         stroke(Alpha(col, alpha), thick);
@@ -544,7 +544,7 @@ namespace port::theme
         ImGui::PopStyleColor();
     }
 
-    bool Button(const char* label, ImVec2 size, bool primary, bool enabled)
+    bool Button(const char* label, ImVec2 size, bool primary, bool enabled, float pts)
     {
         const float s = S();
         ImGui::PushID(label);
@@ -613,7 +613,7 @@ namespace port::theme
             d->AddConvexPolyFilled(band, 4, Alpha(IM_COL32(255, 255, 255, 255), 0.10f * (1.0f - std::fabs(sheen * 2.0f - 1.0f))));
         }
         const ImU32 ink = !enabled ? TEXT_OFF : primary ? INK : press > 0.5f ? NEON_CORE : TEXT;
-        HudCentered(d, a, b, 17, ink, label, 0.0f, 0.09f);
+        HudCentered(d, a, b, pts, ink, label, 0.0f, 0.09f);
         return pressed && enabled;
     }
 

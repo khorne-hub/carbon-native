@@ -9,6 +9,7 @@
 #include "port.h"
 #include "port_fps.h"
 #include "port_jni.h"
+#include "port_look.h"
 #include "port_menu.h"
 #include "port_settings.h"
 #include "port_theme.h"
@@ -20,6 +21,7 @@
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
+#include <imgui_internal.h>  // IM_PI
 
 #include <algorithm>
 #include <cstdio>
@@ -42,6 +44,7 @@ namespace port
         float s_scrollY = 0;
         bool s_dragging = false;
         bool s_resetScroll = false;
+        float s_pendingScroll = -1.0f;  // menu::OpenAt's
 
         const char* TabName(int t)
         {
@@ -57,6 +60,85 @@ namespace port
             }
         }
 
+        // Each tab's line icon, in a circle of radius r round c.
+        void IconGraphics(ImDrawList* d, ImVec2 c, float r, ImU32 col)
+        {
+            const float s = S();
+            const ImVec2 box[4] = { ImVec2(c.x - r, c.y - r * 0.75f), ImVec2(c.x + r, c.y - r * 0.75f), ImVec2(c.x + r, c.y + r * 0.45f),
+                ImVec2(c.x - r, c.y + r * 0.45f) };
+            NeonPolyline(d, box, 4, true, col, 1.5f * s, 1.0f);
+            NeonLine(d, ImVec2(c.x, c.y + r * 0.45f), ImVec2(c.x, c.y + r * 0.85f), col, 1.5f * s);
+            NeonLine(d, ImVec2(c.x - r * 0.5f, c.y + r * 0.9f), ImVec2(c.x + r * 0.5f, c.y + r * 0.9f), col, 1.5f * s);
+        }
+        void IconPerformance(ImDrawList* d, ImVec2 c, float r, ImU32 col)
+        {
+            const float s = S();
+            NeonArc(d, ImVec2(c.x, c.y + r * 0.3f), r, IM_PI * 1.0f, IM_PI * 2.0f, col, 1.5f * s);
+            NeonLine(d, ImVec2(c.x, c.y + r * 0.3f), ImVec2(c.x + r * 0.6f, c.y - r * 0.4f), col, 1.8f * s);
+            d->AddCircleFilled(ImVec2(c.x, c.y + r * 0.3f), 2.2f * s, col);
+        }
+        void IconTouch(ImDrawList* d, ImVec2 c, float r, ImU32 col)
+        {
+            const float s = S();
+            d->AddCircleFilled(c, r * 0.28f, col);
+            NeonArc(d, c, r * 0.62f, -IM_PI * 0.85f, -IM_PI * 0.15f, col, 1.5f * s);
+            NeonArc(d, c, r * 0.98f, -IM_PI * 0.8f, -IM_PI * 0.2f, col, 1.5f * s, 0.6f);
+            NeonArc(d, c, r * 0.62f, IM_PI * 0.15f, IM_PI * 0.85f, col, 1.5f * s);
+        }
+        void IconController(ImDrawList* d, ImVec2 c, float r, ImU32 col)
+        {
+            const float s = S();
+            d->PathRect(ImVec2(c.x - r * 1.1f, c.y - r * 0.55f), ImVec2(c.x + r * 1.1f, c.y + r * 0.6f), r * 0.5f);
+            std::vector<ImVec2> p(d->_Path.begin(), d->_Path.end());
+            d->PathClear();
+            NeonPolyline(d, p.data(), int(p.size()), true, col, 1.5f * s);
+            NeonLine(d, ImVec2(c.x - r * 0.72f, c.y), ImVec2(c.x - r * 0.28f, c.y), col, 1.4f * s);
+            NeonLine(d, ImVec2(c.x - r * 0.5f, c.y - r * 0.22f), ImVec2(c.x - r * 0.5f, c.y + r * 0.22f), col, 1.4f * s);
+            d->AddCircleFilled(ImVec2(c.x + r * 0.42f, c.y - r * 0.12f), 1.8f * s, col);
+            d->AddCircleFilled(ImVec2(c.x + r * 0.7f, c.y + r * 0.14f), 1.8f * s, col);
+        }
+        void IconSound(ImDrawList* d, ImVec2 c, float r, ImU32 col)
+        {
+            const float s = S();
+            const ImVec2 cone[6] = { ImVec2(c.x - r, c.y - r * 0.3f), ImVec2(c.x - r * 0.55f, c.y - r * 0.3f), ImVec2(c.x - r * 0.05f, c.y - r * 0.75f),
+                ImVec2(c.x - r * 0.05f, c.y + r * 0.75f), ImVec2(c.x - r * 0.55f, c.y + r * 0.3f), ImVec2(c.x - r, c.y + r * 0.3f) };
+            NeonPolyline(d, cone, 6, true, col, 1.5f * s);
+            NeonArc(d, ImVec2(c.x - r * 0.05f, c.y), r * 0.5f, -IM_PI * 0.3f, IM_PI * 0.3f, col, 1.5f * s);
+            NeonArc(d, ImVec2(c.x - r * 0.05f, c.y), r * 0.95f, -IM_PI * 0.3f, IM_PI * 0.3f, col, 1.5f * s, 0.6f);
+        }
+        void IconSystem(ImDrawList* d, ImVec2 c, float r, ImU32 col)
+        {
+            const float s = S();
+            ImVec2 p[16];
+            for (int k = 0; k < 16; k++)
+            {
+                const float a = float(k) * IM_PI / 8.0f + IM_PI / 16.0f, rr = (k / 1) % 2 ? r * 0.72f : r;
+                p[k] = ImVec2(c.x + std::cos(a) * rr, c.y + std::sin(a) * rr);
+            }
+            NeonPolyline(d, p, 16, true, col, 1.4f * s);
+            NeonCircle(d, c, r * 0.32f, col, 1.4f * s);
+        }
+        void IconCredits(ImDrawList* d, ImVec2 c, float r, ImU32 col)
+        {
+            const float s = S();
+            NeonCircle(d, c, r * 0.95f, col, 1.4f * s);
+            d->AddCircleFilled(ImVec2(c.x, c.y - r * 0.45f), 1.8f * s, col);
+            NeonLine(d, ImVec2(c.x, c.y - r * 0.12f), ImVec2(c.x, c.y + r * 0.55f), col, 1.8f * s);
+        }
+        theme::TabIcon IconOfTab(int t)
+        {
+            switch (t)
+            {
+            case 0: return IconGraphics;
+            case 1: return IconPerformance;
+            case 2: return IconTouch;
+            case 3: return IconController;
+            case 4: return IconSound;
+            case 5: return IconSystem;
+            default: return IconCredits;
+            }
+        }
+
         // Spanish for the runtime's option labels and enum entries we show.
         const char* Es(const char* en)
         {
@@ -65,7 +147,7 @@ namespace port
                 { "Sharpening", "Nitidez (FSR)" }, { "Anti-Aliasing", "Antialiasing" }, { "Anisotropic Filtering", "Filtrado anisotrópico" },
                 { "Anisotropy", "Filtrado anisotrópico" }, { "Mipmaps", "Mipmaps" }, { "Shadow Resolution", "Resolución de sombras" },
                 { "Aspect Ratio", "Relación de aspecto" }, { "Brightness", "Brillo" }, { "Display Gamma", "Gamma de la 360" },
-                { "Cooler Colors", "Colores más fríos" }, { "V-Sync", "Sincronía vertical (V-Sync)" }, { "VSync", "Sincronía vertical (V-Sync)" },
+                { "Cooler Colors", "Colores más fríos" }, { "Xbox 360 Display Gamma", "Gamma de la Xbox 360" }, { "Bilinear", "Lineal" }, { "Upscaling", "Escalado" }, { "V-Sync", "Sincronía vertical (V-Sync)" }, { "VSync", "Sincronía vertical (V-Sync)" },
                 { "Performance Overlay", "Contador de rendimiento" }, { "Async Shaders", "Shaders asíncronos" },
                 { "Asynchronous Shaders", "Shaders asíncronos" }, { "Master Volume", "Volumen general" }, { "Volume", "Volumen general" },
                 { "Mute", "Silencio" }, { "Mute in Background", "Silenciar en segundo plano" }, { "Stick Deadzone", "Zona muerta del stick" },
@@ -180,50 +262,288 @@ namespace port
             ImGui::EndDisabled();
         }
 
+        // The look's presets: contrast, saturation, gamma, temperature.
+        struct LookPreset { float c, s, g, t; };
+        constexpr LookPreset kPresets[] = { { 1.0f, 1.0f, 1.0f, 0.0f }, { 1.10f, 1.30f, 1.0f, 0.0f }, { 1.15f, 0.88f, 0.95f, 0.15f },
+            { 1.10f, 1.15f, 1.05f, -0.35f }, { 1.05f, 1.08f, 1.0f, 0.40f }, { 1.12f, 0.0f, 1.0f, 0.0f } };
+        bool s_lookPreview = false;  // the picture alone, the preview bar over it
+        int s_previewScene = 1;      // 1 night, 2 day (no game: the test picture)
+
+        void PresetNames(const char* const*& names, int& count)
+        {
+            static const char* es[] = { "Original", "Vivo", "Cine", "Noche neón", "Cálido", "Blanco y negro", "Personalizado" };
+            static const char* en[] = { "Original", "Vivid", "Cinema", "Neon night", "Warm", "Black and white", "Custom" };
+            names = P().lang == Lang::Es ? es : en;
+            count = 7;
+        }
+
+        void ApplyPreset(int k)
+        {
+            P().lookPreset = k;
+            if (k >= 0 && k < 6)
+            {
+                P().contrast = kPresets[k].c;
+                P().saturation = kPresets[k].s;
+                P().gamma = kPresets[k].g;
+                P().temperature = kPresets[k].t;
+            }
+        }
+
+        // A slider over a percentage of a factor (100% = 1).
+        bool PercentSlider(const char* label, float* factor, float lo, float hi, const char* help)
+        {
+            float pct = *factor * 100.0f;
+            if (!Slider(label, &pct, lo * 100.0f, hi * 100.0f, 5.0f, "%.0f%%", help))
+                return false;
+            *factor = pct / 100.0f;
+            return true;
+        }
+
+        void PreviewRow()
+        {
+            if (ActionRow(L("Vista previa", "Preview"), L("Ver", "View"),
+                    L("La imagen sola, con una barra para cambiar el color y el modo PS1 y ver el efecto. Sin el juego: una escena de prueba (noche o día).",
+                      "The picture alone, with a bar to change the colour and the PS1 mode and see them. Without the game: a test scene (night or day).")))
+            {
+                s_lookPreview = true;
+                ResetFocusHelp();
+            }
+        }
+
         void TabGraphics()
         {
             Section(L("IMAGEN", "PICTURE"));
             SbRow(Id::InternalResolution);
-            SbRow(Id::Scaling);
+            {
+                // The filter: the runtime's upscaling, and our sharp pixels.
+                static const char* es[] = { "Bicúbico", "Lineal", "Píxeles nítidos", "FSR 1" };
+                static const char* en[] = { "Bicubic", "Linear", "Sharp pixels", "FSR 1" };
+                const int mode = settings::GetInt(Id::Scaling);
+                int cur = P().sharpPixels ? 2 : mode == int(settings::ScalingMode::Linear) ? 1 : mode == int(settings::ScalingMode::Fsr1) ? 3 : 0;
+                if (Choice(L("Filtro de escalado", "Scaling filter"), &cur, P().lang == Lang::Es ? es : en, 4,
+                        L("Cómo se agranda la imagen hasta la pantalla. Bicúbico: nítido y suave. Lineal: más blando. Píxeles nítidos: cada píxel un "
+                          "cuadrado nítido (lindo con resolución baja). FSR 1: bordes nítidos cuando la pantalla es mucho más grande que la resolución "
+                          "interna (un poco más de GPU).",
+                          "How the picture is enlarged to the screen. Bicubic: sharp and smooth. Linear: softer. Sharp pixels: each pixel a crisp "
+                          "square (nice at a low resolution). FSR 1: sharp edges when the screen is much larger than the internal resolution (a little "
+                          "more GPU).")))
+                {
+                    P().sharpPixels = cur == 2;
+                    settings::Set(Id::Scaling, double(cur == 3 ? int(settings::ScalingMode::Fsr1) : cur == 0 ? int(settings::ScalingMode::Bicubic)
+                                                                                                           : int(settings::ScalingMode::Linear)));
+                }
+            }
             SbRow(Id::Sharpening);
             SbRow(Id::AntiAliasing);
+            Note(L("MSAA: el renderer resuelve las superficies de la 360 sin multimuestreo; el antialiasing es un pase de posproceso (arriba).",
+                   "MSAA: the renderer resolves the 360's surfaces without multisampling; anti-aliasing is a post-processing pass (above)."));
             SbRow(Id::AspectRatio);
+
+            Section(L("PRESENTACIÓN", "PRESENTATION"));
+            {
+                static const int values[] = { -1, 30, 60, 90, 120, 144, 0 };
+                static const char* names[] = { "Auto (30 si calienta)", "30", "60", "90", "120", "144", "Sin tope" };
+                static const char* namesEn[] = { "Auto (30 when hot)", "30", "60", "90", "120", "144", "No cap" };
+                int cur = 2;
+                for (int i = 0; i < 7; i++)
+                    if (values[i] == P().fps)
+                        cur = i;
+                static std::string help;
+                help = std::string(L("El juego corre su mundo a 60 pasos por segundo. Por encima de 60 se pide esa frecuencia a la pantalla y "
+                                     "se dibujan cuadros intermedios (movimiento suave: 120 en una pantalla de 120 Hz; se aplica al reiniciar; "
+                                     "conectado con el juego en la fase 2). Pantalla: ",
+                                     "The game runs its world at 60 steps a second. Above 60 the display is asked for that rate and pictures in "
+                                     "between are drawn (smooth motion: 120 on a 120 Hz screen; applies at the next start; connected with the "
+                                     "game in phase 2). Display: ")) + jni::RefreshRates() + " Hz.";
+                if (Choice(L("FPS objetivo", "Target FPS"), &cur, P().lang == Lang::Es ? names : namesEn, 7, help.c_str()))
+                {
+                    P().fps = values[cur];
+                    fps::Apply();
+                }
+            }
+            SbRow(Id::VSync);
+
             Section(L("TEXTURAS Y SOMBRAS", "TEXTURES AND SHADOWS"));
             SbRow(Id::Anisotropy);
             SbRow(Id::Mipmaps);
             SbRow(Id::ShadowResolution);
-            Phase2Row("Calidad de reflejos", "Reflection quality");
-            Phase2Row("Desenfoque de movimiento", "Motion blur");
+
             Section(L("COLOR", "COLOUR"));
+            {
+                const char* const* names;
+                int count;
+                PresetNames(names, count);
+                int k = std::clamp(P().lookPreset, 0, 6);
+                if (Choice(L("Estilo de color", "Colour style"), &k, names, count,
+                        L("Ajustes de color listos: Vivo (más saturado), Cine (contraste, algo cálido), Noche neón (frío, vivo), Cálido, Blanco y negro. "
+                          "Personalizado: lo que dejes en los controles de abajo.",
+                          "Ready colour settings: Vivid (more saturated), Cinema (contrast, a little warm), Neon night (cool, vivid), Warm, Black and "
+                          "white. Custom: what you set below.")))
+                    ApplyPreset(k);
+            }
             SbRow(Id::Brightness);
+            bool custom = false;
+            custom |= PercentSlider(L("Contraste", "Contrast"), &P().contrast, 0.5f, 1.5f,
+                L("Más contraste: negros más hondos y blancos más fuertes.", "More contrast: deeper blacks, stronger whites."));
+            custom |= PercentSlider(L("Saturación", "Saturation"), &P().saturation, 0.0f, 2.0f,
+                L("0%: blanco y negro. 100%: los colores del juego.", "0%: black and white. 100%: the game's colours."));
+            custom |= Slider(L("Gamma", "Gamma"), &P().gamma, 0.6f, 1.6f, 0.05f, "%.2f",
+                L("Más de 1: medios tonos más claros (se ve más en lo oscuro). Menos de 1: más oscuros.",
+                  "Above 1: lighter mid-tones (more shows in the dark). Below 1: darker."));
+            {
+                float t = P().temperature * 100.0f;
+                if (Slider(L("Temperatura", "Temperature"), &t, -100.0f, 100.0f, 5.0f, "%+.0f",
+                        L("Negativa: más fría (azul). Positiva: más cálida (naranja).", "Negative: cooler (blue). Positive: warmer (orange).")))
+                {
+                    P().temperature = t / 100.0f;
+                    custom = true;
+                }
+            }
+            if (custom)
+                P().lookPreset = 6;
             SbRow(Id::DisplayGamma);
-            SbRow(Id::CoolerColors);
+            PreviewRow();
+
+            Section(L("MODO PS1", "PS1 MODE"));
+            Toggle(L("Modo PS1", "PS1 mode"), &P().ps1,
+                L("Como en la PS1: la imagen en una grilla de baja resolución (cada celda un color, bordes nítidos), colores de 15 bits con "
+                  "tramado ordenado y líneas de barrido opcionales. Se dibuja en el último pase: casi no cuesta.",
+                  "As on the PS1: the picture on a low-resolution grid (each cell one colour, crisp edges), 15-bit colour with an ordered dither "
+                  "and optional scanlines. Drawn in the last pass: it costs almost nothing."));
+            ImGui::BeginDisabled(!P().ps1);
+            {
+                static const int lines[] = { 480, 360, 240, 200, 160 };
+                static const char* names[] = { "480", "360", "240 (PS1)", "200", "160" };
+                int cur = 2;
+                for (int i = 0; i < 5; i++)
+                    if (lines[i] == P().ps1Lines)
+                        cur = i;
+                if (Choice(L("Resolución (líneas)", "Resolution (lines)"), &cur, names, 5,
+                        L("Cuántas filas de celdas tiene la imagen. La PS1 dibujaba casi siempre 240.", "How many rows of cells the picture has. The PS1 mostly drew 240.")))
+                    P().ps1Lines = lines[cur];
+                static const char* depth[] = { "15 bits (PS1)", "12 bits", "9 bits" };
+                int bits = std::clamp(5 - P().ps1Bits, 0, 2);
+                if (Choice(L("Profundidad de color", "Colour depth"), &bits, depth, 3,
+                        L("Cuántos tonos por canal: 15 bits son 32 (como la PS1); menos, más bandas.", "Shades a channel: 15 bits is 32 (as the PS1); fewer, more bands.")))
+                    P().ps1Bits = 5 - bits;
+            }
+            {
+                float d = P().ps1Dither * 100.0f;
+                if (Slider(L("Tramado", "Dither"), &d, 0.0f, 100.0f, 10.0f, "%.0f%%",
+                        L("El patrón de puntos 4x4 que disimula las bandas de color (la PS1 lo usaba en todo).",
+                          "The 4x4 dot pattern that hides the colour bands (the PS1 used it everywhere).")))
+                    P().ps1Dither = d / 100.0f;
+                float sl = P().ps1Scan * 100.0f;
+                if (Slider(L("Líneas de barrido", "Scanlines"), &sl, 0.0f, 100.0f, 10.0f, "%.0f%%",
+                        L("Oscurece suavemente entre filas, como un televisor de tubo.", "Darkens gently between rows, as a tube TV.")))
+                    P().ps1Scan = sl / 100.0f;
+            }
+            {
+                static const char* noYes[] = { "No", "Sí" };
+                static const char* noYesEn[] = { "No", "Yes" };
+                int wob = P().ps1Wobble ? 1 : 0, aff = P().ps1Affine ? 1 : 0;
+                if (PendingChoice(L("Temblor de vértices", "Vertex wobble"), &wob, P().lang == Lang::Es ? noYes : noYesEn, 2,
+                        L("Los vértices pegados a la grilla de la PS1 (los polígonos tiemblan). Va en los shaders del juego: se conecta con el disco.",
+                          "Vertices snapped to the PS1's grid (polygons wobble). It goes in the game's shaders: connected with the disc.")))
+                    P().ps1Wobble = wob != 0;
+                if (PendingChoice(L("Texturas sin perspectiva", "Affine textures"), &aff, P().lang == Lang::Es ? noYes : noYesEn, 2,
+                        L("Texturas sin corrección de perspectiva (se deforman de cerca). Va en los shaders del juego: se conecta con el disco.",
+                          "Textures without perspective correction (they warp up close). It goes in the game's shaders: connected with the disc.")))
+                    P().ps1Affine = aff != 0;
+            }
+            ImGui::EndDisabled();
+            PreviewRow();
+
+            Section(L("DEL JUEGO", "THE GAME'S"));
+            {
+                const char* help = L("Una opción del propio juego: se elige y se guarda ya, y se aplica cuando se conecte con su código (fase 2, con el disco).",
+                                     "One of the game's own options: chosen and saved now, applied once it is connected with its code (phase 2, with the disc).");
+                static const char* shadows[] = { "No", "Baja", "Alta", "Máxima" };
+                static const char* shadowsEn[] = { "Off", "Low", "High", "Highest" };
+                static const char* quality[] = { "No", "Baja", "Media", "Alta" };
+                static const char* qualityEn[] = { "Off", "Low", "Medium", "High" };
+                static const char* onOff[] = { "No", "Sí" };
+                static const char* onOffEn[] = { "Off", "On" };
+                static const char* amount[] = { "Pocas", "Normales", "Muchas" };
+                static const char* amountEn[] = { "Few", "Normal", "Many" };
+                const bool es = P().lang == Lang::Es;
+                P().gameShadows = std::clamp(P().gameShadows, 0, 3);
+                P().gameReflections = std::clamp(P().gameReflections, 0, 3);
+                P().gameMotionBlur = std::clamp(P().gameMotionBlur, 0, 1);
+                P().gameBloom = std::clamp(P().gameBloom, 0, 1);
+                P().gameParticles = std::clamp(P().gameParticles, 0, 2);
+                PendingChoice(L("Sombras", "Shadows"), &P().gameShadows, es ? shadows : shadowsEn, 4, help);
+                PendingChoice(L("Reflejos", "Reflections"), &P().gameReflections, es ? quality : qualityEn, 4, help);
+                PendingChoice(L("Desenfoque de movimiento", "Motion blur"), &P().gameMotionBlur, es ? onOff : onOffEn, 2, help);
+                PendingChoice(L("Resplandor (bloom)", "Bloom"), &P().gameBloom, es ? onOff : onOffEn, 2, help);
+                PendingChoice(L("Partículas", "Particles"), &P().gameParticles, es ? amount : amountEn, 3, help);
+            }
+        }
+
+        // The preview: the picture alone, a bar along the bottom.
+        void DrawPreviewBar()
+        {
+            const ImGuiIO& io = ImGui::GetIO();
+            const float s = S();
+            const bool test = MenuInModal();  // no game: the test picture
+            look::SetPreviewScene(test ? s_previewScene : 0);
+            const ImGuiViewport* vp = ImGui::GetMainViewport();
+            const float h = 76 * s;
+            const ImVec2 a(vp->WorkPos.x + 16 * s, vp->WorkPos.y + vp->WorkSize.y - h - 10 * s), b(vp->WorkPos.x + vp->WorkSize.x - 16 * s, a.y + h);
+            ImGui::SetNextWindowPos(ImVec2(0, 0));
+            ImGui::SetNextWindowSize(io.DisplaySize);
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(0, 0, 0, 0));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+            ImGui::Begin("##port_preview", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                ImGuiWindowFlags_NoBringToFrontOnFocus);
+            ImDrawList* d = ImGui::GetWindowDrawList();
+            Plate(d, a, b, 12 * s, true, 0.9f);
+            Hud(d, ImVec2(a.x + 20 * s, a.y + 12 * s), 16, kText, L("VISTA PREVIA", "PREVIEW"), 0.6f, 0.1f);
+            Hud(d, ImVec2(a.x + 20 * s, a.y + 34 * s), 12, kTextDim, test ? L("ESCENA DE PRUEBA · SIN EL JUEGO", "TEST SCENE · NO GAME") : L("EL JUEGO, EN PAUSA", "THE GAME, PAUSED"),
+                0.0f, 0.12f);
+            const char* const* names;
+            int count;
+            PresetNames(names, count);
+            char scene[64], color[64], ps1[64], filter[64];
+            snprintf(scene, sizeof(scene), "%s · %s##sc", L("ESCENA", "SCENE"), s_previewScene == 2 ? L("DÍA", "DAY") : L("NOCHE", "NIGHT"));
+            snprintf(color, sizeof(color), "%s##co", names[std::clamp(P().lookPreset, 0, 6)]);
+            snprintf(ps1, sizeof(ps1), "PS1 · %s##ps", P().ps1 ? L("SÍ", "ON") : L("NO", "OFF"));
+            snprintf(filter, sizeof(filter), "%s##fi", P().sharpPixels ? L("PÍXELES NÍTIDOS", "SHARP PIXELS") : L("FILTRO SUAVE", "SMOOTH FILTER"));
+            const float bw = std::min(168 * s, (b.x - a.x - 220 * s) / 5.0f - 8 * s), bh = 44 * s, y = a.y + (h - bh) * 0.5f;
+            float x = b.x - 5 * (bw + 8 * s) - 6 * s;
+            ImGui::SetCursorScreenPos(ImVec2(x, y));
+            if (test && Button(scene, ImVec2(bw, bh), false, true, 14))
+                s_previewScene = s_previewScene == 1 ? 2 : 1;
+            x += bw + 8 * s;
+            ImGui::SetCursorScreenPos(ImVec2(x, y));
+            if (Button(color, ImVec2(bw, bh), false, true, 14))
+                ApplyPreset((std::clamp(P().lookPreset, 0, 5) + 1) % 6);
+            x += bw + 8 * s;
+            ImGui::SetCursorScreenPos(ImVec2(x, y));
+            if (Button(ps1, ImVec2(bw, bh), false, true, 14))
+                P().ps1 = !P().ps1;
+            x += bw + 8 * s;
+            ImGui::SetCursorScreenPos(ImVec2(x, y));
+            if (Button(filter, ImVec2(bw, bh), false, true, 14))
+                P().sharpPixels = !P().sharpPixels;
+            x += bw + 8 * s;
+            ImGui::SetCursorScreenPos(ImVec2(x, y));
+            if (Button(L("VOLVER##pvb", "BACK##pvb"), ImVec2(bw, bh), true, true, 14) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight) ||
+                ImGui::IsKeyPressed(ImGuiKey_Escape))
+            {
+                s_lookPreview = false;
+                look::SetPreviewScene(0);
+            }
+            ImGui::End();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
         }
 
         void TabPerformance()
         {
-            Section(L("CUADROS POR SEGUNDO", "FRAME RATE"));
-            static const int values[] = { -1, 30, 60, 90, 120, 144, 0 };
-            static const char* names[] = { "Auto (30 si calienta)", "30", "60", "90", "120", "144", "Sin tope" };
-            static const char* namesEn[] = { "Auto (30 when hot)", "30", "60", "90", "120", "144", "No cap" };
-            int cur = 2;
-            for (int i = 0; i < 7; i++)
-                if (values[i] == P().fps)
-                    cur = i;
-            static std::string help;
-            help = std::string(L("El juego corre su mundo a 60 pasos por segundo. Por encima de 60 se pide esa frecuencia a la pantalla y "
-                                 "se dibujan cuadros intermedios (movimiento suave: 120 en una pantalla de 120 Hz; se aplica al reiniciar; "
-                                 "conectado con el juego en la fase 2). Pantalla: ",
-                                 "The game runs its world at 60 steps a second. Above 60 the display is asked for that rate and pictures in "
-                                 "between are drawn (smooth motion: 120 on a 120 Hz screen; applies at the next start; connected with the "
-                                 "game in phase 2). Display: ")) + jni::RefreshRates() + " Hz.";
-            if (Choice(L("FPS objetivo", "Target FPS"), &cur, P().lang == Lang::Es ? names : namesEn, 7, help.c_str()))
-            {
-                P().fps = values[cur];
-                fps::Apply();
-            }
-            SbRow(Id::VSync);
+            Section(L("CONTADOR", "COUNTER"));
             SbRow(Id::PerformanceOverlay);
+            Note(L("FPS objetivo y V-Sync están en Gráficos > Presentación.", "Target FPS and V-Sync are in Graphics > Presentation."));
             Section(L("TELÉFONO", "PHONE"));
             if (Toggle(L("Rendimiento sostenido", "Sustained performance"), &P().sustained,
                     L("Frecuencias estables que el teléfono puede mantener sin calentarse (algo menos de pico).",
@@ -430,15 +750,32 @@ namespace port
         }
     }
 
+    namespace menu
+    {
+        void OpenAt(int tab, float scroll, bool preview, int scene)
+        {
+            s_tab = std::clamp(tab, 0, int(kTabs) - 1);
+            s_pendingScroll = scroll;
+            s_lookPreview = preview;
+            s_previewScene = scene == 2 ? 2 : 1;
+        }
+    }
+
     void MenuOpened()
     {
         s_licenses = false;
+        s_lookPreview = false;
         touch::ReleaseAll();
         ResetFocusHelp();
     }
 
     void DrawMenu()
     {
+        if (s_lookPreview)
+        {
+            DrawPreviewBar();
+            return;
+        }
         const ImGuiIO& io = ImGui::GetIO();
         const float s = S();
         ImGui::SetNextWindowPos(ImVec2(0, 0));
@@ -484,7 +821,7 @@ namespace port
         for (int t = 0; t < kTabs; t++)
         {
             ImGui::SetCursorScreenPos(ImVec2(wa.x, top + float(t) * (tabH + 8 * s)));
-            if (theme::Tab(TabName(t), s_tab == t, ImVec2(tabW, tabH)) && s_tab != t)
+            if (theme::Tab(TabName(t), s_tab == t, ImVec2(tabW, tabH), IconOfTab(t)) && s_tab != t)
             {
                 s_tab = t;
                 s_licenses = false;
@@ -514,6 +851,11 @@ namespace port
             ImGui::SetScrollY(0.0f);
             s_resetScroll = false;
         }
+        if (s_pendingScroll >= 0.0f)
+        {
+            ImGui::SetScrollY(s_pendingScroll * s);
+            s_pendingScroll = -1.0f;
+        }
         if (s_licenses)
         {
             ImGui::PushFont(nullptr, TextSize(14));
@@ -541,19 +883,42 @@ namespace port
             const ImVec2 ca = ImGui::GetWindowPos(), cs = ImGui::GetWindowSize();
             const float frac = cs.y / (cs.y + maxY), pos = ImGui::GetScrollY() / maxY;
             const float h = std::max(30 * s, cs.y * frac), y = ca.y + (cs.y - h) * pos;
-            ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(ca.x + cs.x - 4 * s, y), ImVec2(ca.x + cs.x, y + h), Alpha(kNeon, 0.7f));
+            ImDrawList* cd = ImGui::GetWindowDrawList();
+            cd->AddLine(ImVec2(ca.x + cs.x - 2 * s, ca.y), ImVec2(ca.x + cs.x - 2 * s, ca.y + cs.y), Alpha(pal::LINE, 0.8f), 1.0f * s);
+            NeonLine(cd, ImVec2(ca.x + cs.x - 2 * s, y), ImVec2(ca.x + cs.x - 2 * s, y + h), pal::NEON, 3.0f * s, 0.85f);
         }
         ImGui::EndChild();
         ImGui::PopStyleVar();
 
-        // The focused row's help.
+        // The focused row's help, and a controller's hints.
         const ImVec2 ha(la.x - 8 * s, wb.y - helpH), hb(wb.x, wb.y);
-        Slant(d, ha, hb, 14 * s, IM_COL32(0, 0, 0, 150), Alpha(kSteel, 0.6f), 1.0f);
+        Slant(d, ha, hb, 14 * s, Alpha(pal::WELL, 0.9f), Alpha(pal::LINE, 1.0f), 1.0f * s);
+        NeonLine(d, ImVec2(ha.x + 14 * s, ha.y), ImVec2(ha.x + 120 * s, ha.y), pal::NEON, 1.6f * s);
+        {
+            const ImVec2 c(ha.x + 30 * s, (ha.y + hb.y) * 0.5f);
+            const ImVec2 dm[4] = { ImVec2(c.x - 6 * s, c.y), ImVec2(c.x, c.y - 6 * s), ImVec2(c.x + 6 * s, c.y), ImVec2(c.x, c.y + 6 * s) };
+            d->AddPolyline(dm, 4, pal::NEON, ImDrawFlags_Closed, 1.5f * s);
+            d->AddCircleFilled(c, 1.8f * s, pal::NEON);
+        }
+        float hintsW = 0.0f;
+        if (PadNav())
+        {
+            const char* hints[3][2] = { { "A", L("ELEGIR", "SELECT") }, { "B", L("CERRAR", "CLOSE") }, { "<>", L("CAMBIAR", "CHANGE") } };
+            float w = 0.0f;
+            for (const auto& h : hints)
+                w += 2 * 10 * s + 6 * s + HudExtent(13, h[1], 0.1f).x + 16 * s;
+            float x = hb.x - w - 12 * s;
+            for (const auto& h : hints)
+                x += PadHint(d, ImVec2(x, (ha.y + hb.y) * 0.5f - 10 * s), h[0], h[1]);
+            hintsW = w + 20 * s;
+        }
         const char* help = FocusedHelp();
+        if (!help || !*help)
+            help = L("Tocá una opción (o elegila con el mando) para ver acá qué hace.", "Touch an option (or pick it with a controller) to see here what it does.");
         if (help && *help)
         {
-            ImGui::SetCursorScreenPos(ImVec2(ha.x + 24 * s, ha.y + 6 * s));
-            ImGui::PushTextWrapPos(hb.x - 20 * s);
+            ImGui::SetCursorScreenPos(ImVec2(ha.x + 48 * s, ha.y + 6 * s));
+            ImGui::PushTextWrapPos(hb.x - 20 * s - hintsW);
             ImGui::PushFont(nullptr, TextSize(15));
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kTextDim));
             ImGui::TextUnformatted(help);

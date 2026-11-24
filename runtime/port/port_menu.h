@@ -10,6 +10,10 @@ namespace port::menu
     // A verify or an import under way: its line for the screen ("" none).
     const char* WorkLine();
     float WorkFraction();  // 0..1, < 0: none
+    // Development (NFSC_UI_START, the missing-game screen): the menu at a tab
+    // (0 graphics .. 6 credits), scrolled to `scroll` points, or its preview
+    // with a scene (1 night, 2 day).
+    void OpenAt(int tab, float scroll, bool preview, int scene);
 }
 
 namespace port

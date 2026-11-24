@@ -8,6 +8,7 @@
 #ifdef __ANDROID__
 #include "port.h"
 #include "port_jni.h"
+#include "port_look.h"
 #include "port_menu.h"
 #include "port_settings.h"
 #include "port_theme.h"
@@ -17,7 +18,9 @@
 #include <install/installer.h>
 #include <install/manifest.h>
 #include <ui/ui.h>
+#include <user/settings.h>
 
+#include <SDL3/SDL.h>
 #include <imgui.h>
 #include <unistd.h>
 
@@ -45,6 +48,7 @@ namespace port
         } s_work;
         std::thread s_thread;
         bool s_preview = false;
+        int s_testScene = 1;  // the controls test's backdrop: 0 none, 1 night, 2 day
 
         void SetLine(std::string text)
         {
@@ -154,6 +158,37 @@ namespace port
             }
         }
 
+        // A HUD gauge: a label, then a bar from the middle (signed) or the left.
+        void Gauge(ImDrawList* d, ImVec2 a, float w, const char* label, float v, bool signed_, ImU32 col)
+        {
+            const float s = S(), h = 14 * s;
+            Hud(d, a, 13, kTextDim, label, 0.0f, 0.12f);
+            char num[16];
+            snprintf(num, sizeof(num), signed_ ? "%+.2f" : "%.2f", v);
+            const ImVec2 ne = HudExtent(15, num, 0.04f);
+            Hud(d, ImVec2(a.x + w - ne.x, a.y - 2 * s), 15, col, num, 0.0f, 0.04f);
+            const ImVec2 ba(a.x, a.y + 20 * s), bb(a.x + w, a.y + 20 * s + h);
+            d->AddRectFilled(ba, bb, pal::WELL);
+            const int seg = 24;
+            const float sw = w / float(seg);
+            for (int i = 0; i < seg; i++)
+            {
+                const float c0 = float(i) / float(seg), c1 = float(i + 1) / float(seg);
+                bool lit;
+                if (signed_)
+                {
+                    const float m0 = c0 * 2 - 1, m1 = c1 * 2 - 1;
+                    lit = v > 0 ? (m0 >= 0 && m0 < v) : v < 0 ? (m1 <= 0 && m1 > v) : false;
+                }
+                else
+                    lit = c0 < v;
+                Slant(d, ImVec2(ba.x + float(i) * sw, ba.y + 2 * s), ImVec2(ba.x + float(i + 1) * sw - 2 * s, bb.y - 2 * s), 3 * s,
+                    lit ? col : pal::Alpha(pal::LINE, 0.6f), 0);
+            }
+            if (signed_)
+                d->AddLine(ImVec2((ba.x + bb.x) * 0.5f, ba.y - 3 * s), ImVec2((ba.x + bb.x) * 0.5f, bb.y + 3 * s), pal::NEON, 1.5f * s);
+        }
+
         void DrawPreview(bool& back)
         {
             // The controls live, with what the game would get.
@@ -161,24 +196,48 @@ namespace port
             uint16_t buttons = 0;
             float lx = 0, ly = 0, rx = 0, ry = 0, lt = 0, rt = 0;
             touch::Merge(buttons, lx, ly, rx, ry, lt, rt);
-            ImGui::SetNextWindowPos(ImVec2(ImGui::GetIO().DisplaySize.x * 0.45f, ImGui::GetIO().DisplaySize.y * 0.36f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+            const ImVec2 size(520 * s, 178 * s);
+            ImGui::SetNextWindowPos(ImVec2(ImGui::GetIO().DisplaySize.x * 0.46f, ImGui::GetIO().DisplaySize.y * 0.40f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+            ImGui::SetNextWindowSize(size);
             ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(0, 0, 0, 0));
-            ImGui::Begin("##preview", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings);
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+            ImGui::Begin("##preview", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings);
             const ImVec2 a = ImGui::GetWindowPos();
-            Plate(ImGui::GetWindowDrawList(), a, ImVec2(a.x + ImGui::GetWindowSize().x, a.y + ImGui::GetWindowSize().y), 10 * s, true, 0.9f);
-            char line[160];
-            snprintf(line, sizeof(line), "%s %+.2f   %s %.2f   %s %.2f   %s %04X", L("dirección", "steer"), lx, L("gas", "gas"), rt,
-                L("freno", "brake"), lt, L("botones", "buttons"), buttons);
-            ImGui::Dummy(ImVec2(1, 4 * s));
-            ImGui::Indent(14 * s);
-            ImGui::PushFont(nullptr, TextSize(17));
-            ImGui::TextUnformatted(line);
-            ImGui::PopFont();
-            if (Button(L("Volver##pv", "Back##pv"), ImVec2(200 * s, 44 * s), true))
+            ImDrawList* d = ImGui::GetWindowDrawList();
+            Plate(d, a, ImVec2(a.x + size.x, a.y + size.y), 12 * s, true, 0.86f);
+            Hud(d, ImVec2(a.x + 18 * s, a.y + 10 * s), 16, kText, L("PRUEBA DE CONTROLES", "CONTROLS TEST"), 0.5f, 0.1f);
+            Hud(d, ImVec2(a.x + 18 * s, a.y + 30 * s), 12, kTextDim, L("LO QUE RECIBE EL JUEGO", "WHAT THE GAME GETS"), 0.0f, 0.12f);
+            const float gw = size.x - 36 * s;
+            Gauge(d, ImVec2(a.x + 18 * s, a.y + 52 * s), gw, L("DIRECCIÓN", "STEERING"), lx, true, pal::NEON);
+            Gauge(d, ImVec2(a.x + 18 * s, a.y + 92 * s), gw * 0.48f, L("ACELERADOR", "GAS"), rt, false, pal::NEON);
+            Gauge(d, ImVec2(a.x + 18 * s + gw * 0.52f, a.y + 92 * s), gw * 0.48f, L("FRENO", "BRAKE"), lt, false, pal::WARM);
+            // The buttons, lit while pressed.
+            static const struct { uint16_t bit; const char* name; } kBits[] = { { 0x1000, "A" }, { 0x2000, "B" }, { 0x4000, "X" }, { 0x8000, "Y" },
+                { 0x0100, "LB" }, { 0x0200, "RB" }, { 0x0020, "BACK" }, { 0x0010, "START" } };
+            float x = a.x + 18 * s;
+            const float y = a.y + 138 * s;
+            for (const auto& k : kBits)
+            {
+                const bool on = (buttons & k.bit) != 0;
+                const float w = std::max(30 * s, HudExtent(13, k.name, 0.1f).x + 16 * s);
+                Slant(d, ImVec2(x, y), ImVec2(x + w, y + 22 * s), 5 * s, on ? pal::NEON : pal::WELL, on ? pal::NEON : pal::LINE, 1.0f * s);
+                if (on)
+                    Glow(d, ImVec2(x, y), ImVec2(x + w, y + 22 * s), pal::NEON, 8 * s);
+                HudCentered(d, ImVec2(x, y), ImVec2(x + w, y + 22 * s), 13, on ? pal::INK : kTextDim, k.name, 0.0f, 0.1f);
+                x += w + 5 * s;
+            }
+            ImGui::SetCursorScreenPos(ImVec2(a.x + size.x - 136 * s, a.y + 10 * s));
+            if (Button(L("VOLVER##pv", "BACK##pv"), ImVec2(120 * s, 34 * s), true))
                 back = true;
-            ImGui::Unindent(14 * s);
-            ImGui::Dummy(ImVec2(1, 6 * s));
+            char scene[64];
+            snprintf(scene, sizeof(scene), "%s · %s##tsc", L("FONDO", "BACKDROP"),
+                s_testScene == 1 ? L("NOCHE", "NIGHT") : s_testScene == 2 ? L("DÍA", "DAY") : L("NEGRO", "BLACK"));
+            ImGui::SetCursorScreenPos(ImVec2(a.x + size.x - 136 * s - 128 * s, a.y + 10 * s));
+            if (Button(scene, ImVec2(122 * s, 34 * s)))
+                s_testScene = (s_testScene + 1) % 3;
+            look::SetPreviewScene(s_testScene);
             ImGui::End();
+            ImGui::PopStyleVar();
             ImGui::PopStyleColor();
         }
 
@@ -238,13 +297,21 @@ namespace port
                 const ImVec2 pa = ImGui::GetCursorScreenPos();
                 const float w = ImGui::GetContentRegionAvail().x;
                 const int seg = 30;
+                int tip = -1;
                 for (int i = 0; i < seg; i++)
+                {
+                    const bool lit = (float(i) + 0.5f) / seg <= f;
+                    if (lit)
+                        tip = i;
                     Slant(ImGui::GetWindowDrawList(), ImVec2(pa.x + w * float(i) / seg, pa.y), ImVec2(pa.x + w * float(i + 1) / seg - 3 * s, pa.y + 16 * s), 3 * s,
-                        (float(i) + 0.5f) / seg <= f ? (i < 22 ? kNeon : i < 27 ? kAmber : kHot) : IM_COL32(255, 255, 255, 18), 0);
+                        lit ? pal::Mix(pal::NEON_DEEP, pal::NEON, float(i) / seg) : pal::Alpha(pal::LINE, 0.6f), 0);
+                }
+                if (tip >= 0)
+                    Glow(ImGui::GetWindowDrawList(), ImVec2(pa.x + w * float(tip) / seg, pa.y), ImVec2(pa.x + w * float(tip + 1) / seg - 3 * s, pa.y + 16 * s), pal::NEON, 8 * s);
                 ImGui::Dummy(ImVec2(w, 22 * s));
             }
             else if (!result.empty())
-                Note(result.c_str(), ok ? kGood : kHot);
+                Note(result.c_str(), ok ? pal::NEON : pal::WARM_SOFT);
             ImGui::EndChild();
 
             ImGui::SetCursorScreenPos(ImVec2(split + 6 * s, top + 4 * s));
@@ -317,12 +384,68 @@ namespace port
         float WorkFraction() { return s_work.running ? s_work.fraction.load() : -1.0f; }
     }
 
+    void DrawModal(bool& quit);
+
     std::optional<std::filesystem::path> RunMissingGame(const std::function<bool()>& runFrame)
     {
         fprintf(stderr, "[port] the game isn't installed: the missing-game screen\n");
         bool quit = false;
         touch::SetActive(false);
+        // Development: NFSC_UI_START opens a screen at once (the phones'
+        // captures): menu:<tab>[:<scroll>], preview:<scene>, controls:<scene>, editor.
+        if (const char* start = std::getenv("NFSC_UI_START"))
+        {
+            const std::string v = start;
+            const int a = std::atoi(v.c_str() + v.find(':') + 1);
+            const size_t second = v.find(':', v.find(':') + 1);
+            const float scroll = second == std::string::npos ? 0.0f : float(std::atof(v.c_str() + second + 1));
+            fprintf(stderr, "[port] NFSC_UI_START=%s\n", start);
+            if (v.rfind("menu", 0) == 0 || v.rfind("preview", 0) == 0)
+            {
+                MenuOpened();
+                MenuInModal(true);
+                menu::OpenAt(v.rfind("menu", 0) == 0 ? a : 0, scroll, v.rfind("preview", 0) == 0, a);
+            }
+            else if (v.rfind("controls", 0) == 0)
+            {
+                s_preview = true;
+                s_testScene = std::clamp(a, 0, 2);
+            }
+            else if (v == "editor")
+                touch::BeginEdit();
+            else if (v == "toast")
+                ui::Toast(L("Verificando los archivos del juego… 12 / 78 · default.xex OK", "Verifying the game's files… 12 / 78 · default.xex OK"), 60.0);
+            else if (v == "notice")  // SDL's message box, as the runtime's errors show it (NfscActivity draws it)
+                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, L("No se pudo iniciar el renderer", "The renderer couldn't start"),
+                    L("Ejemplo de aviso: así se ven los errores del runtime (Vulkan, archivos, memoria). Tocá Aceptar para seguir.",
+                      "A sample notice: the runtime's errors (Vulkan, files, memory) look like this. Tap OK to go on."), nullptr);
+        }
         ui::SetModal([&quit] {
+            look::SetPreviewScene(0);  // the menu's preview or the controls test set it again below
+            DrawModal(quit);
+            look::UpdatePreview();
+        });
+        while (!quit && !s_work.installed && runFrame())
+        {
+        }
+        look::SetPreviewScene(0);
+        look::UpdatePreview();
+        ui::SetModal(nullptr);
+        touch::SetActive(true);
+        s_work.cancel = true;
+        if (s_thread.joinable())
+            s_thread.join();
+        if (s_work.installed)
+        {
+            fprintf(stderr, "[port] the game is installed: %s\n", GameDir().string().c_str());
+            return GameDir();
+        }
+        return std::nullopt;
+    }
+
+    void DrawModal(bool& quit)
+    {
+        {
             Poll();
             const jni::Copy copy = jni::FolderCopy();
             if (copy.running)
@@ -348,6 +471,12 @@ namespace port
             {
                 bool back = false;
                 touch::SetActive(true);
+                // The in-game counter too, as it looks over the game (it counts our frames here).
+                if (settings::GetBool(settings::Id::PerformanceOverlay))
+                {
+                    ui::NoteGameFrame();
+                    ui::DrawPerfOverlay();
+                }
                 DrawPreview(back);
                 if (back)
                 {
@@ -358,21 +487,7 @@ namespace port
                 return;
             }
             DrawPage(quit);
-        });
-        while (!quit && !s_work.installed && runFrame())
-        {
         }
-        ui::SetModal(nullptr);
-        touch::SetActive(true);
-        s_work.cancel = true;
-        if (s_thread.joinable())
-            s_thread.join();
-        if (s_work.installed)
-        {
-            fprintf(stderr, "[port] the game is installed: %s\n", GameDir().string().c_str());
-            return GameDir();
-        }
-        return std::nullopt;
     }
 }
 #endif
