@@ -65,9 +65,16 @@ namespace hostcpu
             read.clear();
             for (int cpu = 0; cpu < CPU_SETSIZE; cpu++)
                 if (CPU_ISSET(cpu, &allowed))
+#ifdef __ANDROID__
+                    // Android phones have no SMT, and their core_id counts within a cluster (the Moto g06's cpu 1, a
+                    // Cortex-A55, and cpu 7, an A75, are both core 1 of package 0): each CPU is a core of its own, or
+                    // the command processor got a little core with its big one ("cpus 1,7") and ran there.
+                    read.push_back({ cpu, ReadCpuValue(cpu, file), uint64_t(cpu), ReadCpuValue(cpu, "cpu_capacity") });
+#else
                     read.push_back({ cpu, ReadCpuValue(cpu, file),
                         ReadCpuValue(cpu, "topology/physical_package_id") << 32 | ReadCpuValue(cpu, "topology/core_id"),
                         ReadCpuValue(cpu, "cpu_capacity") });
+#endif
             if (std::all_of(read.begin(), read.end(), [](const Cpu& c) { return c.speed == 0; }))
                 continue;
             cpus = read;

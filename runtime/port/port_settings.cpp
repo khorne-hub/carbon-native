@@ -3,6 +3,7 @@
 #ifdef __ANDROID__
 #include "port_settings.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -37,6 +38,7 @@ namespace port
         if (!s_loaded)
             LoadPrefs();  // (the device is made before port::Init)
         snprintf(s_gpu, sizeof(s_gpu), "%s", name ? name : "");
+        ApplyDiagnostics();
         const bool mali = std::strstr(s_gpu, "Mali") != nullptr;
         s_lowEnd = P().lowEnd == 1 || (P().lowEnd == 0 && mali) || std::getenv("NFSC_SAFE_MODE") != nullptr;
         fprintf(stderr, "[port] low-end mode %s (%s, %s)\n", s_lowEnd ? "on" : "off", P().lowEnd == 0 ? "Auto" : "chosen", s_gpu);
@@ -50,6 +52,73 @@ namespace port
     }
 
     bool LowEndActive() { return s_lowEnd == 1; }
+
+    std::filesystem::path LostShadersFile() { return DataDir() / "lost_shaders.txt"; }
+
+    void ApplyDiagnostics()
+    {
+        static bool applied = false;
+        if (applied)
+            return;
+        applied = true;
+        const Prefs& p = P();
+        std::string ps;
+        auto add = [&](const char* list) {
+            if (!ps.empty())
+                ps += ',';
+            ps += list;
+        };
+        if (const char* v = std::getenv("NFSMW_SKIP_PS"); v && *v)
+            add(v);
+        // (Hashes from the race and menu frames' profiles, MALI.md.)
+        if (p.diagNoPost)
+            add("40aabd2c2cd47faa,d434a5333859e425,cacf5e555122683b,9e654f11dd7768ec");
+        if (p.diagNoGrade)
+            add("e1db6ca59e1163be");
+        if (p.diagNoShadow)
+            add("b0537700dc8d4ac6");
+        int lost = 0;
+        if (p.diagSkipLost)
+        {
+            std::ifstream in(LostShadersFile());
+            std::string line;
+            while (std::getline(in, line))
+                if (line.rfind("ps_", 0) == 0 && line.size() >= 19)
+                {
+                    add(line.substr(3, 16).c_str());
+                    lost++;
+                }
+        }
+        if (!ps.empty())
+            setenv("NFSMW_SKIP_PS", ps.c_str(), 1);
+        if (p.diagNoReflect)
+            setenv("NFSMW_SKIP_PITCH", "280", 1);
+        if (p.diagRobust)
+            setenv("NFSMW_ROBUST", "1", 1);
+        if (p.diagNoOcclusion)
+            setenv("NFSMW_OCCLUSION", "0", 1);
+        if (p.diagNoPost || p.diagNoGrade || p.diagNoReflect || p.diagNoShadow || p.diagSkipLost || p.diagRobust || p.diagNoOcclusion)
+            fprintf(stderr, "[port] diagnostics: no post %d, no grade %d, no reflections %d, no shadows %d, last lost device's shaders %d (%d), "
+                "robust buffer access %d, no occlusion queries %d; NFSMW_SKIP_PS=%s\n", p.diagNoPost, p.diagNoGrade, p.diagNoReflect,
+                p.diagNoShadow, p.diagSkipLost, lost, p.diagRobust, p.diagNoOcclusion, ps.c_str());
+    }
+
+    // Auto's 3D resolution: 100 % unless the low-end mode is on; then by the GPU, measured racing (MALI.md, round 2).
+    int SceneScaleAuto()
+    {
+        if (!LowEndActive() || !std::strstr(s_gpu, "Mali"))
+            return 100;  // (safe mode turns the low-end mode on anywhere: only Mali was measured)
+        if (std::strstr(s_gpu, "G52") || std::strstr(s_gpu, "G51") || std::strstr(s_gpu, "G31") || std::strstr(s_gpu, "G71") ||
+            std::strstr(s_gpu, "G72") || std::strstr(s_gpu, "T8"))
+            return 50;
+        return 75;
+    }
+
+    int SceneScalePercent()
+    {
+        const int v = P().sceneScale;
+        return v <= 0 ? SceneScaleAuto() : std::clamp(v, 50, 100);
+    }
     const char* GpuName() { return s_gpu; }
 
     std::filesystem::path DataDir()
@@ -93,6 +162,14 @@ namespace port
             else if (k == "low_end") p.lowEnd = i;
             else if (k == "low_end_applied") p.lowEndApplied = i != 0;
             else if (k == "compat_renderer") p.compatRenderer = i != 0;
+            else if (k == "scene_scale") p.sceneScale = i;
+            else if (k == "diag_no_post") p.diagNoPost = i != 0;
+            else if (k == "diag_no_grade") p.diagNoGrade = i != 0;
+            else if (k == "diag_no_reflect") p.diagNoReflect = i != 0;
+            else if (k == "diag_no_shadow") p.diagNoShadow = i != 0;
+            else if (k == "diag_skip_lost") p.diagSkipLost = i != 0;
+            else if (k == "diag_robust") p.diagRobust = i != 0;
+            else if (k == "diag_no_occlusion") p.diagNoOcclusion = i != 0;
             else if (k == "sustained") p.sustained = i != 0;
             else if (k == "keep_on") p.keepOn = i != 0;
             else if (k == "touch") p.touch = i != 0;
@@ -150,7 +227,10 @@ namespace port
         static const char* steer[] = { "wheel", "buttons", "slider", "tilt" };
         o << "# nfsc-android: the port's options (the runtime's are in settings.toml)\n"
           << "lang=" << (p.lang == Lang::En ? "en" : "es") << "\nfps=" << p.fps << "\nfps_counter=" << p.fpsCounter << "\nsustained=" << p.sustained << "\nkeep_on=" << p.keepOn
-          << "\nlow_end=" << p.lowEnd << "\nlow_end_applied=" << p.lowEndApplied << "\ncompat_renderer=" << p.compatRenderer
+          << "\nlow_end=" << p.lowEnd << "\nlow_end_applied=" << p.lowEndApplied << "\ncompat_renderer=" << p.compatRenderer << "\nscene_scale=" << p.sceneScale
+          << "\ndiag_no_post=" << p.diagNoPost << "\ndiag_no_grade=" << p.diagNoGrade << "\ndiag_no_reflect=" << p.diagNoReflect
+          << "\ndiag_no_shadow=" << p.diagNoShadow << "\ndiag_skip_lost=" << p.diagSkipLost << "\ndiag_robust=" << p.diagRobust
+          << "\ndiag_no_occlusion=" << p.diagNoOcclusion
           << "\ntouch=" << p.touch << "\nsteer=" << steer[int(p.steer)] << "\ntilt_range=" << p.tiltRange
           << "\ntilt_deadzone=" << p.tiltDeadzone << "\ntilt_center=" << p.tiltCenter << "\nsteer_smooth=" << p.steerSmooth
           << "\nsteer_speed=" << p.steerSpeed << "\nopacity=" << p.opacity << "\nhaptics=" << p.haptics

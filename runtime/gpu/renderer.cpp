@@ -37,7 +37,8 @@
 #include <game/split_screen.h>
 #include <game/ultrawide.h>
 #ifdef __ANDROID__
-#include <port/port_settings.h>  // the PS1 look's wobble
+#include <port/port_settings.h>  // the PS1 look's wobble, the 3D resolution
+#include <port/port_touch.h>     // racing (the 3D resolution)
 #endif
 
 #include <glslang/Include/glslang_c_interface.h>
@@ -1038,8 +1039,9 @@ namespace gpu::renderer
             std::vector<uint32_t> counts;
             std::vector<uint32_t> targets;  // pitch << 8 | color format, at the run's first draw
         };
-        SubmitDraws s_submitDraws[4];
+        SubmitDraws s_submitDraws[16];
         uint32_t s_submitDrawsAt = 0;
+        bool s_stallDumped = false;  // a long wait's list printed once (WaitForSubmission)
         std::unordered_map<uint64_t, const char*> s_shaderKind;  // hash -> "loop" / "for" / ""
         const bool s_submitLog = [] { const char* v = std::getenv("NFSMW_SUBMIT_LOG"); return v && v[0] == '1'; }();
 
@@ -1053,7 +1055,7 @@ namespace gpu::renderer
 
         void NoteSubmitDraw(uint64_t vs, uint64_t ps, uint32_t target)
         {
-            SubmitDraws& d = s_submitDraws[s_submitDrawsAt & 3];
+            SubmitDraws& d = s_submitDraws[s_submitDrawsAt & 15];
             d.draws++;
             if (!d.pairs.empty() && d.pairs.back() == std::make_pair(vs, ps))
             {
@@ -1084,15 +1086,50 @@ namespace gpu::renderer
             }
         }
 
+        // The pixel shaders of submissions [from, the newest] into lost_shaders.txt (Android: Settings > System >
+        // Diagnostics leaves them out at the next start).
+        void WriteLostShaders(uint64_t from, const char* why)
+        {
+#ifdef __ANDROID__
+            const char* data = std::getenv("XDG_DATA_HOME");
+            if (!data)
+                return;
+            const std::string path = std::string(data) + "/speedbreaker-carbon/lost_shaders.txt";
+            FILE* f = fopen(path.c_str(), "w");
+            if (!f)
+                return;
+            fprintf(f, "# %s, frame %llu: the pixel shaders of the submissions from %llu on\n", why, (unsigned long long)s_frame,
+                (unsigned long long)from);
+            std::set<uint64_t> seen;
+            for (int i = 15; i >= 0; i--)
+            {
+                const SubmitDraws& d = s_submitDraws[(s_submitDrawsAt - uint32_t(i)) & 15];
+                if (!(d.number || d.draws) || (d.number && d.number < from))
+                    continue;
+                for (const auto& [vs, ps] : d.pairs)
+                    if (seen.insert(ps).second)
+                        fprintf(f, "ps_%016llx\n", (unsigned long long)ps);
+            }
+            fclose(f);
+            fprintf(stderr, "[renderer] %zu pixel shaders listed in %s (Settings > System > Diagnostics can leave them out)\n", seen.size(),
+                path.c_str());
+#else
+            (void)from;
+            (void)why;
+#endif
+        }
+
         void DumpRecentSubmits(const char* why)
         {
             fprintf(stderr, "[renderer] device lost (%s): the last submissions' draws, oldest first; the GPU hung on one of these\n", why);
             for (int i = 3; i >= 0; i--)  // (the four, oldest first: the one being recorded last)
             {
-                const SubmitDraws& d = s_submitDraws[(s_submitDrawsAt - uint32_t(i)) & 3];
+                const SubmitDraws& d = s_submitDraws[(s_submitDrawsAt - uint32_t(i)) & 15];
                 if (d.number || d.draws)
                     PrintSubmitDraws(d);
             }
+            if (!s_stallDumped)  // (else the stall's list, the hung submission's, stays)
+                WriteLostShaders(0, why);
             fflush(stderr);
         }
 
@@ -1101,13 +1138,13 @@ namespace gpu::renderer
             if (!s_recording)
                 return;
             {
-                SubmitDraws& d = s_submitDraws[s_submitDrawsAt & 3];
+                SubmitDraws& d = s_submitDraws[s_submitDrawsAt & 15];
                 d.number = s_submissionCounter;
                 d.frame = s_frame;
                 if (s_submitLog)
                     PrintSubmitDraws(d);
                 s_submitDrawsAt++;
-                s_submitDraws[s_submitDrawsAt & 3] = SubmitDraws{};
+                s_submitDraws[s_submitDrawsAt & 15] = SubmitDraws{};
             }
             s_submitWhy[why]++;
             timeline::Mark(timeline::SubmitBegin, why);
@@ -1423,7 +1460,28 @@ namespace gpu::renderer
                 SubmitRecorded(9);
             CpWaitTimer wait(CP_WAIT_SHADOW);
             std::unique_lock lock(s_submitMutex);
-            s_submitCv.wait(lock, [&] { return s_inFlight.empty() || s_submissions[s_inFlight.front()].number > number; });
+            auto done = [&] { return s_inFlight.empty() || s_submissions[s_inFlight.front()].number > number; };
+            // A GPU busy 3 s with one submission has hung (Adreno: the driver resets it ~10 s later and the next submit
+            // fails, VK_ERROR_DEVICE_LOST, by then a few submissions on): that submission's draws, once a run.
+            if (!s_submitCv.wait_for(lock, std::chrono::seconds(3), done))
+            {
+                if (!s_stallDumped && !s_inFlight.empty())
+                {
+                    s_stallDumped = true;
+                    const uint64_t stuck = s_submissions[s_inFlight.front()].number;
+                    fprintf(stderr, "[renderer] the GPU has been busy 3 s with submission %llu (frame %llu): it hung on one of its draws\n",
+                        (unsigned long long)stuck, (unsigned long long)s_frame);
+                    for (int i = 15; i >= 0; i--)
+                    {
+                        const SubmitDraws& d = s_submitDraws[(s_submitDrawsAt - uint32_t(i)) & 15];
+                        if (d.number >= stuck)
+                            PrintSubmitDraws(d);
+                    }
+                    WriteLostShaders(stuck, "a GPU busy 3 s");
+                    fflush(stderr);
+                }
+                s_submitCv.wait(lock, done);
+            }
         }
 
         // Shadow mode: bring the GPU's copy of [base, base + size) up to date
@@ -2423,6 +2481,24 @@ namespace gpu::renderer
         // size (the window, fullscreen, the aspect ratio setting).
         gpu::RenderScale s_renderScale;
         gpu::RenderScale s_shadowScale;
+#ifdef __ANDROID__
+        // Android port: the 3D resolution (port::SceneScalePercent, Settings >
+        // Graphics). While racing, the targets of the scene's pitches
+        // (ScaledTarget) are drawn at that fraction of their guest size from
+        // the frame's start up to the colour grade's draw (kHdrGradeShader),
+        // as targets of their own (GetTarget's key, bit 32). Their resolves
+        // sample them back up to 1x (bilinear: the resolve shader's SB_DOWN),
+        // so the game, the texture cache, the grade and the HUD drawn after it
+        // see 1x as before: the HUD and text stay sharp. A downscaled axis is
+        // a texel axis of den 60 (gpu/render_scale.h; 1/2 must not reduce to a
+        // block axis): 30/60 to 51/60. s_lowPhase: this frame is in that part
+        // (set at each swap, cleared by the grade's draw). NFSMW_SCENE_SCALE=<%>
+        // overrides the setting (measurement).
+        gpu::RenderScale s_sceneScale;  // 1x: off
+        int s_scenePercent = 100;
+        bool s_lowPhase = false;
+        uint64_t s_lowFrames = 0, s_lowGradeFrames = 0;  // frames drawn low, and of those switched by the grade
+#endif
         int32_t s_shadowResolutionSetting = settings::kShadowResolutionDefault;
         uint32_t s_scalePitchMin = 640, s_scalePitchMax = 1280;
         uint32_t s_scaleBudget = 6;  // Auto's most host pixels per guest pixel
@@ -2699,7 +2775,7 @@ namespace gpu::renderer
 #endif
         // A new target, at the current scale if its pitch is a scaled one,
         // cleared to zero (new EDRAM contents).
-        std::unique_ptr<RenderTarget> CreateTarget(uint32_t base, uint32_t format, bool depth, uint32_t pitch, bool wide)
+        std::unique_ptr<RenderTarget> CreateTarget(uint32_t base, uint32_t format, bool depth, uint32_t pitch, bool wide, bool low = false)
         {
             // Height: whatever fits in EDRAM (2048 tiles of 80x16 32-bit
             // samples) from this base, capped at the 2048-line maximum.
@@ -2718,6 +2794,10 @@ namespace gpu::renderer
                 rt->scale = s_renderScale;
             if (depth && pitch == 1600)
                 rt->scale = s_shadowScale;
+#ifdef __ANDROID__
+            if (low)
+                rt->scale = s_sceneScale;
+#endif
             // (Rounded up: a pitch that isn't whole blocks at 1.5x still
             // has room for its last host column.)
             rt->width = rt->scale.x.Size(rt->guestWidth);
@@ -2770,8 +2850,8 @@ namespace gpu::renderer
             }
             FullBarrier();
 
-            fprintf(stderr, "[renderer] EDRAM target: base %u %s format %u pitch %u -> %ux%u%s\n",
-                base, depth ? "depth" : "color", format, pitch, rt->guestWidth, rt->guestHeight,
+            fprintf(stderr, "[renderer] EDRAM target: base %u %s format %u pitch %u -> %ux%u%s%s\n",
+                base, depth ? "depth" : "color", format, pitch, rt->guestWidth, rt->guestHeight, low ? " (3D resolution)" : "",
                 !rt->scale.IsOne() ? std::format(" (host {}x{})", rt->width, rt->height).c_str() : "");
             return rt;
         }
@@ -2801,12 +2881,19 @@ namespace gpu::renderer
                 Reg<reg::PA_SU_SC_MODE_CNTL>().vtx_window_offset_enable && pitch < kUntiledWidth;
             uint64_t key = uint64_t(base) | (uint64_t(format) << 12) | (uint64_t(depth) << 16) | (uint64_t(pitch) << 17) |
                 (uint64_t(wide) << 31);
+#ifdef __ANDROID__
+            // The 3D resolution's part of a racing frame: the scene's targets of their own (s_lowPhase).
+            const bool low = s_lowPhase && ScaledTarget(pitch, wide, depth) && !(depth && pitch == 1600);
+            key |= uint64_t(low) << 32;
+#else
+            const bool low = false;
+#endif
             RecentTarget& hit = s_recentTargets[(key ^ (key >> 12) ^ (key >> 17)) & 15];
             if (hit.key == key)
                 return hit.target;
             auto& slot = s_targets[key];
             if (!slot)
-                slot = CreateTarget(base, format, depth, pitch, wide);
+                slot = CreateTarget(base, format, depth, pitch, wide, low);
             hit = { key, slot.get() };
             return slot.get();
         }
@@ -5832,9 +5919,39 @@ vec4 pxTexel(uint x, uint y)
 }
 #endif
 
+#ifdef SB_DOWN
+// px() from a downscaled source (the Android port's 3D resolution: a texel
+// axis below 1x on both): guest pixel (x, y) of the rectangle sampled
+// bilinearly where its centre lies in the host target ((srcGuest + x + 0.5)
+// num / den), within the host pixels the rectangle covers; depth takes the
+// host pixel holding the centre.
+vec4 pxDown(uint x, uint y)
+{
+    vec2 s = vec2(TEXEL_NUM) / vec2(texelDen());
+    vec2 g0 = vec2(p.srcGuest);
+    vec2 c = (g0 + vec2(x, y) + 0.5) * s;
+    ivec2 lo = ivec2(g0 * s);
+    ivec2 hi = max(min(ivec2(ceil((g0 + vec2(p.size)) * s)) - 1, ivec2(p.srcSize) - 1), lo);
+    if ((p.flags & 2u) != 0u)
+        return texelFetch(src, clamp(ivec2(c), lo, hi), 0);
+    c -= 0.5;
+    vec2 fl = floor(c);
+    vec2 f = c - fl;
+    ivec2 i0 = ivec2(fl);
+    ivec2 a0 = clamp(i0, lo, hi), a1 = clamp(i0 + 1, lo, hi);
+    vec4 v = mix(mix(texelFetch(src, a0, 0), texelFetch(src, ivec2(a1.x, a0.y), 0), f.x),
+                 mix(texelFetch(src, ivec2(a0.x, a1.y), 0), texelFetch(src, a1, 0), f.x), f.y);
+    v *= p.expScale;
+    if ((p.flags & 1u) != 0u) v = v.bgra;
+    return v;
+}
+#endif
+
 vec4 px(uint x, uint y)
 {
-#ifdef SB_TEXEL
+#ifdef SB_DOWN
+    return pxDown(x, y);
+#elif defined(SB_TEXEL)
     return pxTexel(x, y);
 #else
     // Guest pixel (x, y) of the rectangle: its sx x sy block of host pixels,
@@ -8739,6 +8856,8 @@ void main()
             if (fixed)
                 preamble += std::format("#define SB_FIXED_NUM_X {}u\n#define SB_FIXED_DEN_X {}u\n#define SB_FIXED_NUM_Y {}u\n#define SB_FIXED_DEN_Y {}u\n",
                     fixed->x.num, fixed->x.den, fixed->y.num, fixed->y.den);
+            if (fixed && fixed->x.num < fixed->x.den && fixed->y.num < fixed->y.den)
+                preamble += "#define SB_DOWN\n";  // (the Android port's 3D resolution: bilinear up to 1x)
             if (s_resolvePush != offsetof(ResolveConstants, texX) || scaled)
                 preamble += "#define TEX_OFFSET\n";
             if (scaled)
@@ -10289,6 +10408,21 @@ void main()
             return skip(4, "zero surface pitch");
         if (EnvFaceSkipped(pitch))
             return;  // (a car-reflection face this frame leaves as it was: EnvFaceSkipped)
+        // NFSMW_SKIP_PITCH=<p>[,<p>...]: leave out draws into surfaces of those pitches (Android's diagnostics: 280,
+        // the cars' reflection cube).
+        static const std::vector<uint32_t> skipPitch = [] {
+            std::vector<uint32_t> out;
+            if (const char* v = std::getenv("NFSMW_SKIP_PITCH"))
+                for (const char* p = v; *p;)
+                {
+                    char* end = nullptr;
+                    out.push_back(uint32_t(std::strtoul(p, &end, 10)));
+                    p = (end && *end == ',') ? end + 1 : (end && *end ? end : p + std::strlen(p));
+                }
+            return out;
+        }();
+        if (!skipPitch.empty() && std::find(skipPitch.begin(), skipPitch.end(), pitch) != skipPitch.end())
+            return;
         auto [tileShiftX, tileShiftY] = TileShift();
         if (tileShiftX != 0 || tileShiftY != 0)
         {
@@ -10297,6 +10431,14 @@ void main()
         }
         const bool untiledPass = s_untiled && surface.msaa_samples != xenos::MsaaSamples::k1X &&
             Reg<reg::PA_SU_SC_MODE_CNTL>().vtx_window_offset_enable;
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+        // The 3D resolution: the colour grade and everything after it (the HUD) at 1x.
+        if (s_lowPhase && s_ps->hash == kHdrGradeShader)
+        {
+            s_lowPhase = false;
+            s_lowGradeFrames++;
+        }
+#endif
 
         // Render targets.
         RenderTarget* color[4] = {};
@@ -12750,11 +12892,67 @@ void main()
         return true;
     }
 
+#ifdef __ANDROID__
+    namespace
+    {
+        // The 3D resolution (s_sceneScale) at each swap: the setting, or
+        // NFSMW_SCENE_SCALE=<%>; a change drops the targets made at the old
+        // one (their key's bit 32) between two frames. Then whether the next
+        // frame starts low (racing, not paused).
+        void UpdateSceneScale()
+        {
+            static const int fixedPct = [] {
+                const char* v = std::getenv("NFSMW_SCENE_SCALE");
+                return v ? std::clamp(std::atoi(v), 50, 100) : 0;
+            }();
+            const int pct = fixedPct ? fixedPct : port::SceneScalePercent();
+            if (pct != s_scenePercent)
+            {
+                Flush();
+                size_t dropped = 0;
+                for (auto it = s_targets.begin(); it != s_targets.end();)
+                {
+                    if (!((it->first >> 32) & 1))
+                    {
+                        ++it;
+                        continue;
+                    }
+                    RenderTarget* rt = it->second.get();
+                    std::erase_if(s_pendingClears, [&](const PendingClear& pc) { return pc.rt == rt; });
+                    DestroyTarget(*rt);
+                    it = s_targets.erase(it);
+                    dropped++;
+                }
+                for (RecentTarget& recent : s_recentTargets)
+                    recent = {};
+                s_scenePercent = pct;
+                const uint32_t num = uint32_t(pct) * 60 / 100;  // (of 60: a texel axis below 1x, never reduced)
+                s_sceneScale = pct >= 100 ? gpu::RenderScale{} : gpu::RenderScale{ { num, 60 }, { num, 60 } };
+                fprintf(stderr, "[renderer] 3D resolution %d%%%s: the scene %ux%u while racing, the grade and the HUD 1x (%zu targets dropped)\n",
+                    pct, fixedPct ? " (NFSMW_SCENE_SCALE)" : "", s_sceneScale.x.Size(1280), s_sceneScale.y.Size(720), dropped);
+            }
+            const bool low = !s_sceneScale.IsOne() && port::touch::RacingUnpaused();
+            if (low)
+            {
+                s_lowFrames++;
+                if (s_lowFrames % 1200 == 0)
+                    fprintf(stderr, "[renderer] 3D resolution: %llu frames drawn at %d%%, %llu of them back to 1x at the grade\n",
+                        (unsigned long long)s_lowFrames, s_scenePercent, (unsigned long long)s_lowGradeFrames);
+            }
+            s_lowPhase = low;
+        }
+    }
+#endif
+
     void OnSwap(uint64_t frame)
     {
         HfrDrawMatchSwap(frame);  // DIAG (v0.1.5 HFR scoping)
         if (s_vk)
             ApplyLiveSettings();
+#ifdef __ANDROID__
+        if (s_vk)
+            UpdateSceneScale();
+#endif
 #ifdef SB_GAME_CARBON
         // NFSMW_HDR_SCENE=1 (diagnostics): the float copies without an HDR
         // swapchain (NFSMW_CHECK_FLOAT_SEC reads them; the SDR picture then

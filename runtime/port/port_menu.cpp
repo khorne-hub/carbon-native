@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <map>
 #include <string>
 #include <vector>
@@ -314,6 +315,30 @@ namespace port
         {
             Section(L("IMAGEN", "PICTURE"));
             SbRow(Id::InternalResolution);
+            {
+                // The 3D resolution while racing (port_settings.h: Prefs::sceneScale; the renderer reads it at each swap).
+                static const int values[] = { 0, 100, 85, 75, 67, 60, 50 };
+                static const char* es[] = { "Auto", "100 %", "85 %", "75 %", "67 %", "60 %", "50 %" };
+                int cur = 0;
+                for (int i = 0; i < 7; i++)
+                    if (values[i] == P().sceneScale)
+                        cur = i;
+                if (Choice(L("Resolución 3D en carrera", "3D resolution racing"), &cur, es, 7,
+                        L("La escena 3D de las carreras a menos resolución que la interna, agrandada con filtro bilineal; el HUD, los textos y "
+                          "los menús quedan nítidos. Menos es más rápido (50 %: un cuarto de los píxeles). Auto: 100 % salvo en gama baja, "
+                          "donde usa la que mantiene la carrera jugable en este teléfono.",
+                          "The races' 3D scene at a lower resolution than the internal one, enlarged with a bilinear filter; the HUD, text and "
+                          "menus stay sharp. Lower is faster (50 %: a quarter of the pixels). Auto: 100 % except in low-end mode, where it "
+                          "uses the one that keeps a race playable on this phone.")))
+                {
+                    P().sceneScale = values[cur];
+                    SavePrefs();
+                }
+                const int pct = SceneScalePercent();
+                char now[128];
+                snprintf(now, sizeof(now), "%s: %d %% (%dx%d)", L("Ahora", "Now"), pct, 1280 * pct / 100, 720 * pct / 100);
+                Note(now);
+            }
             {
                 // The filter: the runtime's upscaling, and our sharp pixels.
                 static const char* es[] = { "Bicúbico", "Lineal", "Píxeles nítidos", "FSR 1" };
@@ -703,6 +728,39 @@ namespace port
                   "probalo. Se aplica al reiniciar (el modo seguro lo usa solo).",
                   "The path Mali GPUs use: no push descriptors, BC textures decoded. If the game closes, try it. Applies at the next "
                   "start (safe mode uses it by itself)."));
+            Section(L("DIAGNÓSTICO", "DIAGNOSTICS"));
+            Note(L("Si el juego se cierra con la GPU colgada: activá uno o varios, reiniciá y probá. Si llega al menú, activá de a uno al "
+                   "revés y fijate con cuál vuelve a cerrarse. Se aplican al reiniciar.",
+                   "If the game closes with the GPU hung: turn one or more on, restart and try. If it reaches the menu, turn them back one "
+                   "at a time and see which one makes it close again. They apply at the next start."));
+            Toggle(L("Sin post-proceso (bloom, desenfoques)", "No post-processing (bloom, blurs)"), &P().diagNoPost,
+                L("Saltea la cadena de bloom y desenfoques (4 shaders).", "Leaves out the bloom and blur chain (4 shaders)."));
+            Toggle(L("Sin grado de color (HDR)", "No colour grade (HDR)"), &P().diagNoGrade,
+                L("Saltea el pase de color final del juego: la imagen puede quedar negra o rara, el HUD se ve.",
+                  "Leaves out the game's final colour pass: the picture may go black or odd, the HUD shows."));
+            Toggle(L("Sin reflejos", "No reflections"), &P().diagNoReflect,
+                L("Saltea el cubo de reflejos de los autos (sus caras de 256x256).", "Leaves out the cars' reflection cube (its 256x256 faces)."));
+            Toggle(L("Sin sombras", "No shadows"), &P().diagNoShadow,
+                L("Saltea el pase de sombras suaves (640x360).", "Leaves out the soft shadows' pass (640x360)."));
+            {
+                int lost = 0;
+                std::ifstream in(LostShadersFile());
+                for (std::string line; std::getline(in, line);)
+                    lost += line.rfind("ps_", 0) == 0;
+                static std::string help;
+                help = lost ? std::string(L("Saltea los ", "Leaves out the ")) + std::to_string(lost) +
+                        L(" shaders de las entregas del último cuelgue de la GPU (lost_shaders.txt).",
+                          " shaders of the last GPU hang's submissions (lost_shaders.txt).")
+                            : std::string(L("Todavía no hubo un cuelgue de la GPU con esta versión: no hay lista.",
+                                            "No GPU hang with this version yet: no list."));
+                Toggle(L("Saltear los shaders del último cierre", "Skip the last crash's shaders"), &P().diagSkipLost, help.c_str());
+            }
+            Toggle(L("Acceso a memoria protegido", "Protected memory access"), &P().diagRobust,
+                L("La GPU lee 0 fuera de los buffers en vez de colgarse (robustBufferAccess). Un poco más lento.",
+                  "The GPU reads 0 past a buffer instead of hanging (robustBufferAccess). A little slower."));
+            Toggle(L("Sin consultas de oclusión", "No occlusion queries"), &P().diagNoOcclusion,
+                L("El brillo del sol no se mide en la GPU (no se atenúa tras los edificios).",
+                  "The sun's glare isn't measured on the GPU (it doesn't fade behind buildings)."));
             Section(L("REGISTRO", "LOG"));
             if (ActionRow(L("Compartir registro", "Share the log"), L("Compartir", "Share"),
                     L("El registro de esta sesión, para un reporte de error.", "This session's log, for a bug report.")))

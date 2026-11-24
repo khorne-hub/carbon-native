@@ -1512,6 +1512,9 @@ namespace port::touch
 
     float CameraYaw() { return s_camYaw.load(std::memory_order_relaxed); }
 
+    // Racing and not paused (the game's own state and pause count): the renderer's 3D resolution applies.
+    bool RacingUnpaused() { return Racing() && !GamePaused(); }
+
     void Merge(uint16_t& buttons, float& lx, float&, float&, float& ry, float& lt, float& rt)
     {
         std::lock_guard lock(s_mutex);

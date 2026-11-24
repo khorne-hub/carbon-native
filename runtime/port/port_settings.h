@@ -32,6 +32,18 @@ namespace port
         int lowEnd = 0;
         bool lowEndApplied = false; // its one-time choices (the game's motion blur off) made
         bool compatRenderer = false; // the renderer's compatible path (NfscActivity sets its variables at the start)
+        // The 3D resolution while racing: the scene up to the colour grade drawn at this % of the internal resolution
+        // (the grade, the HUD and the menus stay at 100 %, sharp). 0: Auto (low-end mode: the GPU's, SceneScaleAuto).
+        int sceneScale = 0;
+        // Diagnostics (Settings > System > Diagnostics), for a GPU that hangs (VK_ERROR_DEVICE_LOST): draws left out or
+        // safer paths, as the renderer's NFSMW_* switches (ApplyDiagnostics). At the next start.
+        bool diagNoPost = false;        // the post-processing chain (bloom, blurs)
+        bool diagNoGrade = false;       // the colour grade
+        bool diagNoReflect = false;     // the cars' reflection cube (its 256x256 faces)
+        bool diagNoShadow = false;      // the soft shadows' 640x360 pass
+        bool diagSkipLost = false;      // the pixel shaders of the last lost device's submissions (lost_shaders.txt)
+        bool diagRobust = false;        // robustBufferAccess (out-of-range reads give 0, writes dropped)
+        bool diagNoOcclusion = false;   // the game's occlusion queries not counted on the GPU
         // Touch controls.
         bool touch = true;
         Steer steer = Steer::Buttons;  // arrows, as mobile racing games
@@ -80,6 +92,13 @@ namespace port
     // anti-aliasing off and anisotropic filtering 2x by default, the game's motion blur off once.
     void NoteGpu(const char* name);
     bool LowEndActive();
+    // The 3D resolution in effect (Prefs::sceneScale, Auto resolved), 50..100 %, and what Auto picks on this GPU.
+    int SceneScalePercent();
+    // The diagnostics' switches as the renderer's environment (before the device is made: NoteGpu), and a line
+    // for the log. LostShadersFile: where the renderer lists the last lost device's shaders.
+    void ApplyDiagnostics();
+    std::filesystem::path LostShadersFile();
+    int SceneScaleAuto();
     const char* GpuName();
     void LoadPrefs();
     bool SavePrefs();

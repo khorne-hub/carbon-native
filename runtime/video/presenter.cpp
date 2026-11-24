@@ -4371,6 +4371,13 @@ void main()
         features.samplerAnisotropy = supported.samplerAnisotropy;
         features.textureCompressionBC = supported.textureCompressionBC;
         features.shaderInt16 = supported.shaderInt16;
+        // NFSMW_ROBUST=1 (Android: Settings > System > Diagnostics): reads past a buffer give 0 and writes there are
+        // dropped (a GPU that hangs on a stray index into guest memory: Adreno), at some cost.
+        if (const char* v = std::getenv("NFSMW_ROBUST"); v && v[0] == '1')
+        {
+            features.robustBufferAccess = supported.robustBufferAccess;
+            fprintf(stderr, "[video] robust buffer access %s (NFSMW_ROBUST)\n", supported.robustBufferAccess ? "on" : "not supported");
+        }
         VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamicRendering{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR };
         dynamicRendering.dynamicRendering = VK_TRUE;
         if (s_presentTiming)

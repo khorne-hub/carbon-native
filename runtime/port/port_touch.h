@@ -54,4 +54,6 @@ namespace port::touch
     // round the car (game/carbon/hfr.cpp, the camera hook), 0 when none. The game has no free look of its own
     // (its camera actions are look back, pull back and change view).
     float CameraYaw();
+    // The game racing (its flow state 6) and not paused: the renderer's 3D resolution (port::SceneScalePercent) applies.
+    bool RacingUnpaused();
 }
