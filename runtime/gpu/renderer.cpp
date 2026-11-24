@@ -2079,14 +2079,40 @@ namespace gpu::renderer
         // A pixel shader variant: colour outputs only for bound attachments
         // (Metal rejects others), inputs only for interpolators the vertex
         // shader writes, and the alpha test compiled in only when enabled.
+        // The constant bases are the same for every draw (DrawConstants: the
+        // vertex shader's at 0, the pixel shader's at 256): written as numbers,
+        // each constant read is at a fixed offset of the uniform buffer, which
+        // Mali's compiler can preload (its fast uniforms) instead of loading
+        // through an index from the push constants at each read.
+        // NFSMW_CONST_STATIC=0: as indexed from the push constants.
+        std::string StaticConstants(const std::string& g)
+        {
+            static const bool on = [] { const char* v = std::getenv("NFSMW_CONST_STATIC"); return !(v && v[0] == '0'); }();
+            if (!on)
+                return g;
+            std::string out = g;
+            for (auto [from, to] : { std::pair<const char*, const char*>{ "u.c[pc.vsConstBase + ", "u.c[0u + " },
+                     std::pair<const char*, const char*>{ "u.c[pc.psConstBase + ", "u.c[256u + " } })
+                for (size_t at = out.find(from); at != std::string::npos; at = out.find(from, at + std::strlen(to)))
+                    out.replace(at, std::strlen(from), to);
+            return out;
+        }
+
         VkShaderModule VertexModule(Shader& vs)
         {
             std::lock_guard lock(vs.compileMutex);
             if (!vs.vertexCompiled)
             {
                 vs.vertexCompiled = true;
+                // NFSMW_GLSL_DIR=<dir>: each vertex shader's GLSL there too, once.
+                if (const char* glslDir = std::getenv("NFSMW_GLSL_DIR"))
+                    if (FILE* f = fopen(std::format("{}/vs_{:016x}.glsl", glslDir, vs.hash).c_str(), "w"))
+                    {
+                        fputs(vs.info.glsl.c_str(), f);
+                        fclose(f);
+                    }
                 std::string log;
-                auto spirv = CompileGlsl(vs.info.glsl, GLSLANG_STAGE_VERTEX, log);
+                auto spirv = CompileGlsl(StaticConstants(vs.info.glsl), GLSLANG_STAGE_VERTEX, log);
                 if (spirv.empty())
                     fprintf(stderr, "[renderer] vs_%016llx: GLSL compile failed:\n%s\n", (unsigned long long)vs.hash, log.c_str());
                 else
@@ -2199,7 +2225,7 @@ namespace gpu::renderer
                         : "the 16-tap blur with its taps fetched where used");
             }
 #endif
-            auto spirv = CompileGlsl(glsl.empty() ? ps.info.glsl : glsl, GLSLANG_STAGE_FRAGMENT, log, preamble);
+            auto spirv = CompileGlsl(StaticConstants(glsl.empty() ? ps.info.glsl : glsl), GLSLANG_STAGE_FRAGMENT, log, preamble);
             VkShaderModule module = VK_NULL_HANDLE;
             if (spirv.empty())
                 fprintf(stderr, "[renderer] ps_%016llx (variant %x): GLSL compile failed:\n%s\n",
@@ -2492,6 +2518,7 @@ namespace gpu::renderer
         // size (the window, fullscreen, the aspect ratio setting).
         gpu::RenderScale s_renderScale;
         gpu::RenderScale s_shadowScale;
+        struct Rect { int32_t x0, y0, x1, y1; };
 #ifdef __ANDROID__
         // Android port: the 3D resolution (port::SceneScalePercent, Settings >
         // Graphics). While racing, the targets of the scene's pitches
@@ -2508,6 +2535,14 @@ namespace gpu::renderer
         gpu::RenderScale s_sceneScale;  // 1x: off
         int s_scenePercent = 100;
         bool s_lowPhase = false;
+        // NFSMW_LOW_GRADE=1: the colour grade drawn at the 3D resolution too,
+        // its resolve a low copy (see LowLend), and its target carried up to
+        // 1x for the draw after it (LowCarry), where the low phase ends.
+        // Else (the default) the grade at 1x, as before.
+        const bool s_lowGrade = [] { const char* v = std::getenv("NFSMW_LOW_GRADE"); return v && v[0] == '1'; }();
+        bool s_lowGradeDrawn = false;
+        struct RenderTarget* s_lowGradeTarget = nullptr;  // the low target the grade drew into
+        Rect s_lowGradeRect{};                     // and where (guest pixels)
         uint64_t s_lowFrames = 0, s_lowGradeFrames = 0;  // frames drawn low, and of those switched by the grade
 #endif
         int32_t s_shadowResolutionSetting = settings::kShadowResolutionDefault;
@@ -3269,6 +3304,41 @@ namespace gpu::renderer
             s_pendingClears.insert(s_pendingClears.end(), kept.begin(), kept.end());
         }
 
+#ifdef __ANDROID__
+        // NFSMW_LOW_GRADE: the grade drew into its target's low image; the
+        // draw after it goes on at 1x in the same target, so the 1x image takes
+        // that rectangle first, filtered up (a blit). The 1x image's own
+        // pending clears run before (later they would land over it).
+        void LowCarry(RenderTarget* low, RenderTarget* hi, const Rect& r)
+        {
+            if (!low || !hi || low == hi || r.x1 <= r.x0 || r.y1 <= r.y0)
+                return;
+            EndPass();
+            FlushPendingClears(hi);
+            FlushPendingClears(low);
+            EndPass();
+            Begin();
+            FullBarrier();
+            VkImageBlit b{};
+            b.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            b.dstSubresource = b.srcSubresource;
+            b.srcOffsets[0] = { low->scale.x.EdgeAt(r.x0), low->scale.y.EdgeAt(r.y0), 0 };
+            b.srcOffsets[1] = { std::min<int32_t>(low->scale.x.EdgeAt(r.x1), int32_t(low->width)),
+                std::min<int32_t>(low->scale.y.EdgeAt(r.y1), int32_t(low->height)), 1 };
+            b.dstOffsets[0] = { hi->scale.x.EdgeAt(r.x0), hi->scale.y.EdgeAt(r.y0), 0 };
+            b.dstOffsets[1] = { std::min<int32_t>(hi->scale.x.EdgeAt(r.x1), int32_t(hi->width)),
+                std::min<int32_t>(hi->scale.y.EdgeAt(r.y1), int32_t(hi->height)), 1 };
+            const bool timed = s_profiling && ProfileWorkBegin(std::format("low grade carry {}x{} -> {}x{}",
+                b.srcOffsets[1].x - b.srcOffsets[0].x, b.srcOffsets[1].y - b.srcOffsets[0].y,
+                b.dstOffsets[1].x - b.dstOffsets[0].x, b.dstOffsets[1].y - b.dstOffsets[0].y));
+            vkCmdBlitImage(s_cmd, low->image.image, VK_IMAGE_LAYOUT_GENERAL, hi->image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_LINEAR);
+            FullBarrier();
+            ProfileWorkEnd(timed);
+            LogOnce(0x3A00, "3D resolution: the grade drawn low, its target carried up to 1x for the draw after it (%dx%d -> %dx%d)",
+                b.srcOffsets[1].x, b.srcOffsets[1].y, b.dstOffsets[1].x, b.dstOffsets[1].y);
+        }
+#endif
+
         // Levels 2-3 (see s_passBarrier): before a draw whose vertex shader may
         // read what a resolve wrote since the last full barrier (its vertex
         // data, the indices it fetches itself: `indexBytes` from `indexBase`,
@@ -3697,7 +3767,6 @@ namespace gpu::renderer
         // ---------------------------------------------------------------
         // Scissor (Xenia's draw_util GetScissor)
 
-        struct Rect { int32_t x0, y0, x1, y1; };
 
         Rect GuestScissor()
         {
@@ -4580,6 +4649,21 @@ void main()
             uint32_t z, heightAligned;
         };
 
+        // A texture's copy at the 3D resolution (Android port, see LowLend):
+        // its own image (the texture's format, a fraction of its size), an
+        // R32_UINT view the resolve shader stores into, a plain view the
+        // resolve shader reads back from, and views by the guest's swizzle.
+        struct LowImage
+        {
+            Image image;
+            VkImageView storeView = VK_NULL_HANDLE, plainView = VK_NULL_HANDLE;
+            std::unordered_map<uint32_t, VkImageView> views;
+            uint32_t width = 0, height = 0;
+            gpu::RenderScale scale;  // of the texture's guest size
+            uint32_t format = 0;     // the resolves' destination format (its texels' packing)
+            bool active = false;     // sampled instead of the texture's own image, which is stale
+        };
+
         struct Texture
         {
             Image image;
@@ -4607,6 +4691,9 @@ void main()
             // Sampled from this depth image instead of its own (a deferred
             // shadow resolve's source; see ShadowLend), while set.
             std::shared_ptr<PooledDepth> lend;
+            // Android port: its copy at the 3D resolution (see LowLend), sampled
+            // instead of its own image while active. Kept as long as the texture.
+            std::unique_ptr<struct LowImage> low;
             // How the untile reads a direct 1x texture (a resolve can store
             // into it the same way, see Resolve); sliceStride: a cube's guest
             // bytes from one face to the next.
@@ -4986,10 +5073,13 @@ void main()
         }
 
         VkImageView LendView(PooledDepth& d, uint32_t swizzle);
+        VkImageView LowView(Texture& t, uint32_t swizzle);
         VkImageView TextureView(Texture& t, uint32_t swizzle)
         {
             if (t.lend)
                 return LendView(*t.lend, swizzle);
+            if (t.low && t.low->active)
+                return LowView(t, swizzle);
             auto& view = t.views[swizzle];
             if (view)
                 return view;
@@ -5653,9 +5743,10 @@ void main()
                 if (!c.verify)
                 {
                     sampler = e.sampler;
-                    if (e.texture->lend)
+                    if (e.texture->lend || e.texture->low)
                     {
-                        // (Lent a new image each frame: the view isn't kept.)
+                        // (Lent a new image each frame, or its 3D resolution
+                        // copy active or not: the view isn't kept.)
                         xenos::xe_gpu_texture_fetch_t f;
                         memcpy(&f, fetch, sizeof(f));
                         return TextureView(*e.texture, f.swizzle);
@@ -6766,8 +6857,10 @@ void main()
             std::erase_if(s_lends, [](const ShadowLend& L) { return !L.texture && !L.guestOwed; });
         }
 
+        void LowGuestRead(uint32_t base, uint32_t size);
         void LendGuestRead(uint32_t base, uint32_t size)
         {
+            LowGuestRead(base, size);
             if (s_lends.empty() || size == 0)
                 return;
             base &= 0x1FFFFFFF;
@@ -6782,8 +6875,10 @@ void main()
                 LendCollect();
         }
 
+        void LowDeactivate(Texture& t, bool up);
         void LendTextureWrite(Texture& t, bool whole)
         {
+            LowDeactivate(t, !whole);
             if (!t.lend)
                 return;
             for (ShadowLend& L : s_lends)
@@ -6797,8 +6892,10 @@ void main()
             LendCollect();
         }
 
+        void LowTextureGone(Texture& t);
         void LendTextureGone(Texture& t)
         {
+            LowTextureGone(t);
             for (ShadowLend& L : s_lends)
                 if (L.texture == &t)
                     L.texture = nullptr;
@@ -6884,6 +6981,332 @@ void main()
                     LogOnce(0x2C00, "deferred shadow resolve: target b%u still lent after its resolves ran", rt->base);
                 return;
             }
+        }
+
+        // ---------------------------------------------------------------
+        // Resolves at the 3D resolution (Android port, s_lowPhase).
+        //
+        // A race frame's scene is drawn at the 3D resolution (25-75 %), and
+        // its resolves used to sample it back up to the game's 1x surfaces
+        // (1280x720 colour and depth in bands, the 640x360 reflections): ~10
+        // ms of a Mali-G52's frame writing pixels the scene never had. Now a
+        // resolve from such a target into a cached texture of its surface
+        // (the fused rule, see Resolve) copies the target's pixels one to one
+        // into the texture's own low image (LowImage, at the same fraction of
+        // its size: 16 times fewer pixels at 25 %), which draws sample in
+        // place of the texture's image (normalized coordinates: the hardware
+        // filter does the upscale the resolve did). Guest memory isn't written
+        // then: the resolve is owed (a LowLend) and runs, bilinear from the
+        // low image as it would have from the target, only if something reads
+        // that memory (a texture load, a vertex fetch, an overlapping
+        // resolve); the same resolve again (the next frame's) or one covering
+        // it supersedes it. The texture's own image is brought up to date
+        // (the low image sampled up into it) before anything writes part of
+        // it at 1x (the pause's resolves). Exact edges only (25, 50, 75 %:
+        // the bands start on 16-pixel rows), 32-bit texels, the destination's
+        // endianness the texture's. NFSMW_LOW_RESOLVE=0: as before.
+        // Not covered: the CPU reading that memory (a race's scene and
+        // reflections: never seen), as with deferred shadow resolves.
+        struct LowLend
+        {
+            Texture* texture = nullptr;
+            ResolveConstants rc{};  // the guest part, as the 1x resolve but from the low image
+            gpu::shadow_lend::WriteSet writes;
+            uint32_t rangeBase = 0, rangeBytes = 0;
+            uint64_t written = 0;
+            gpu::RenderScale scale;
+            bool guestOwed = true;
+        };
+        std::vector<LowLend> s_lowLends;
+        std::vector<std::unique_ptr<LowImage>> s_lowGraveyard;  // low images of an old 3D resolution
+        struct LowCounts { uint64_t copies, guestRuns, ups, superseded, cpuDropped, lost, made; } s_lowCounts{};
+        const bool s_lowResolve = [] { const char* v = std::getenv("NFSMW_LOW_RESOLVE"); return !(v && v[0] == '0'); }();
+
+        void DestroyLowImage(LowImage& low)
+        {
+            for (auto& [swizzle, view] : low.views)
+                vkDestroyImageView(s_dev, view, nullptr);
+            low.views.clear();
+            if (low.storeView)
+                vkDestroyImageView(s_dev, low.storeView, nullptr);
+            low.storeView = low.plainView = VK_NULL_HANDLE;
+            if (low.image.image)
+                DestroyImage(low.image);
+        }
+
+        VkImageView LowView(Texture& t, uint32_t swizzle)
+        {
+            LowImage& low = *t.low;
+            auto& view = low.views[swizzle];
+            if (view)
+                return view;
+            auto comp = [](uint32_t s) {
+                switch (s & 7)
+                {
+                case 0: return VK_COMPONENT_SWIZZLE_R;
+                case 1: return VK_COMPONENT_SWIZZLE_G;
+                case 2: return VK_COMPONENT_SWIZZLE_B;
+                case 3: return VK_COMPONENT_SWIZZLE_A;
+                case 4: return VK_COMPONENT_SWIZZLE_ZERO;
+                case 5: return VK_COMPONENT_SWIZZLE_ONE;
+                default: return VK_COMPONENT_SWIZZLE_IDENTITY;
+                }
+            };
+            VkImageViewUsageCreateInfo usage{ VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr, VK_IMAGE_USAGE_SAMPLED_BIT };
+            VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+            vci.pNext = &usage;
+            vci.image = low.image.image;
+            vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vci.format = t.format;
+            vci.components = { comp(swizzle), comp(swizzle >> 3), comp(swizzle >> 6), comp(swizzle >> 9) };
+            vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            Check(vkCreateImageView(s_dev, &vci, nullptr, &view), "vkCreateImageView(low texture)");
+            return view;
+        }
+
+        bool EnsureLowImage(Texture& t, const gpu::RenderScale& scale, uint32_t format);
+        void LowGuestRun(LowLend& L);
+        void LowCollect()
+        {
+            std::erase_if(s_lowLends, [](const LowLend& L) { return !L.guestOwed; });
+        }
+
+        // One dispatch of the resolve shader from the texture's low image,
+        // sampled up as the 3D resolution's resolves do (SB_DOWN): rc says
+        // where to (guest memory, or with flags bit 2 the texture's own image alone).
+        void LowUpDispatch(Texture& t, const gpu::RenderScale& scale, const ResolveConstants& rc, bool texture)
+        {
+            EndPass();
+            Begin();
+            VkDescriptorImageInfo ii{ VK_NULL_HANDLE, t.low->plainView, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo ti{ VK_NULL_HANDLE, texture ? t.storeViews[0] : s_dummyStorage.view, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo hi{ VK_NULL_HANDLE, s_dummyStorage.view, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorBufferInfo pool = DummyStorage(s_scaled.pool);
+            VkDescriptorBufferInfo table = DummyStorage(s_scaled.table);
+            VkWriteDescriptorSet w[9]{};
+            w[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1,
+                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &s_sharedInfo[0], nullptr };
+            w[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1,
+                VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii, nullptr, nullptr };
+            w[2] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1,
+                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &pool, nullptr };
+            w[3] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1,
+                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &table, nullptr };
+            w[4] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1,
+                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ti, nullptr, nullptr };
+            w[5] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 5, 0, 1,
+                VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hi, nullptr, nullptr };
+            s_stateEpoch++;
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ResolvePipeline(false, scale));
+            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_resolveLayout, 0, AddSharedParts(w, 6), w);
+            vkCmdPushConstants(s_cmd, s_resolveLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, uint32_t(sizeof(ResolveConstants)), &rc);
+            const bool quad = (rc.flags & 8u) != 0;
+            vkCmdDispatch(s_cmd, quad ? (rc.width + 31) / 32 : (rc.width + 7) / 8, (rc.height + 7) / 8, 1);
+        }
+
+        // The texture's own image from its low image, all of it (before a 1x
+        // write of part of it), and the low image no longer sampled.
+        void LowDeactivate(Texture& t, bool up)
+        {
+            if (!t.low || !t.low->active)
+                return;
+            if (up)
+            {
+                ResolveConstants rc{};
+                rc.width = t.width;
+                rc.height = t.height;
+                rc.destBase = t.guestStart;
+                rc.destPitch = t.pitch;
+                rc.format = t.low->format;
+                rc.endian = t.endian;
+                rc.flags = 4u | 8u | (t.convert == 4 ? 2u : 0u);  // the texture alone, four a thread, depth: nearest
+                rc.expScale = 1.0f;
+                rc.srcWidth = t.low->width;
+                rc.srcHeight = t.low->height;
+                rc.scaleX = t.low->scale.x.num;
+                rc.scaleY = t.low->scale.y.num;
+                rc.denX = t.low->scale.x.den;
+                rc.denY = t.low->scale.y.den;
+                rc.texWrite = 1;
+                rc.texEndian = t.endian;
+                rc.texConvert = t.convert;
+                rc.texWidth = t.width;
+                rc.texHeight = t.height;
+                const bool timed = s_profiling && ProfileWorkBegin(std::format("low texture up {}x{} -> {:08X}", t.width, t.height, t.guestStart));
+                LowUpDispatch(t, t.low->scale, rc, true);
+                ResolveBarrier(0, 0, t.guestStart);
+                ProfileWorkEnd(timed);
+                s_lowCounts.ups++;
+            }
+            t.low->active = false;
+        }
+
+        void LowGuestRun(LowLend& L)
+        {
+            if (!L.guestOwed)
+                return;
+            L.guestOwed = false;
+            if (writewatch::WrittenSince(L.rangeBase, L.rangeBytes, L.written))
+            {
+                LogOnce((0x33ull << 56) | L.rangeBase, "3D resolution resolve to %08X: the CPU wrote its memory since: its guest part dropped",
+                    L.rc.destBase);
+                s_lowCounts.cpuDropped++;
+                return;
+            }
+            if (!L.texture || !L.texture->low || L.texture->low->scale != L.scale)
+            {
+                LogOnce((0x34ull << 56) | L.rangeBase, "3D resolution resolve to %08X: its low image went before its guest part ran (stale memory)",
+                    L.rc.destBase);
+                s_lowCounts.lost++;
+                return;
+            }
+            const bool timed = s_profiling && ProfileWorkBegin(std::format("low guest {}x{} -> {:08X}", L.rc.width, L.rc.height, L.rc.destBase));
+            LowUpDispatch(*L.texture, L.scale, L.rc, false);
+            ResolveBarrier(L.rangeBase, L.rangeBytes, 0);
+            ProfileWorkEnd(timed);
+            GuardGpu(L.rangeBase, L.rangeBytes, true, "resolve");
+            writewatch::MarkGpuOwned(L.rangeBase, L.rangeBytes);
+            s_lowCounts.guestRuns++;
+            LogOnce(0x3500, "3D resolution resolves: a guest part ran (the first: %ux%u to %08X)", L.rc.width, L.rc.height, L.rc.destBase);
+        }
+
+        // Guest memory [base, base + size) about to be read: owed parts there run first.
+        void LowGuestRead(uint32_t base, uint32_t size)
+        {
+            if (s_lowLends.empty() || size == 0)
+                return;
+            base &= 0x1FFFFFFF;
+            bool ran = false;
+            for (LowLend& L : s_lowLends)
+                if (L.guestOwed && uint64_t(base) < uint64_t(L.rangeBase) + L.rangeBytes && uint64_t(L.rangeBase) < uint64_t(base) + size)
+                {
+                    LowGuestRun(L);
+                    ran = true;
+                }
+            if (ran)
+                LowCollect();
+        }
+
+        // A resolve about to write `next` ([nextBase, + nextBytes)): an owed
+        // part whose pixels it rewrites all is superseded (the same resolve, the
+        // next frame's, or the grade's over the scene's bands); one it shares
+        // no pixel with stays owed (the scene's two bands share a row of
+        // tiles, each writing its own rows of it); any other overlap runs first.
+        // `lowInto`: the texture this resolve copies into at the 3D resolution
+        // (null: none): an owed part of that same texture stays owed whatever
+        // the overlap, since run later from the low image it writes what's
+        // newest there (this copy where they overlap, its own elsewhere): the
+        // grade's 1280x720, overlapped by the next frame's bands.
+        void LowResolveOverlap(const gpu::shadow_lend::WriteSet& next, uint32_t nextBase, uint32_t nextBytes, const Texture* lowInto)
+        {
+            if (s_lowLends.empty())
+                return;
+            for (LowLend& L : s_lowLends)
+            {
+                if (!L.guestOwed)
+                    continue;
+                if (uint64_t(nextBase) >= uint64_t(L.rangeBase) + L.rangeBytes || uint64_t(L.rangeBase) >= uint64_t(nextBase) + nextBytes)
+                    continue;
+                enum { kRun, kCovered, kApart } how = L.writes == next ? kCovered : kRun;
+                if (how == kRun && lowInto && L.texture == lowInto && lowInto->low && L.scale == lowInto->low->scale)
+                    how = kApart;
+                if (how == kRun && L.writes.destPitch == next.destPitch && L.writes.format == next.format)
+                {
+                    // Both rectangles from the lower base: the bases whole tile rows apart.
+                    const uint32_t rowBytes = next.destPitch * 32u * 4u;  // a tile row of 32-bit texels
+                    const uint32_t lo = std::min(L.writes.destBase, next.destBase), hi = std::max(L.writes.destBase, next.destBase);
+                    if (rowBytes && (hi - lo) % rowBytes == 0)
+                    {
+                        const int32_t dy = int32_t((hi - lo) / rowBytes * 32u);
+                        const int32_t lDy = L.writes.destBase == hi ? dy : 0, nDy = next.destBase == hi ? dy : 0;
+                        const int32_t ly0 = L.writes.y0 + lDy, ly1 = L.writes.y1 + lDy, ny0 = next.y0 + nDy, ny1 = next.y1 + nDy;
+                        if (next.x0 <= L.writes.x0 && next.x1 >= L.writes.x1 && ny0 <= ly0 && ny1 >= ly1)
+                            how = kCovered;
+                        else if (next.x1 <= L.writes.x0 || L.writes.x1 <= next.x0 || ny1 <= ly0 || ly1 <= ny0)
+                            how = kApart;
+                    }
+                }
+                if (how == kCovered)
+                {
+                    L.guestOwed = false;
+                    s_lowCounts.superseded++;
+                }
+                else if (how == kRun)
+                    LowGuestRun(L);
+            }
+            LowCollect();
+        }
+
+        void LowTextureGone(Texture& t)
+        {
+            for (LowLend& L : s_lowLends)
+                if (L.texture == &t && L.guestOwed)
+                {
+                    // (Textures go with the GPU idle, between frames: the guest part can't be recorded now.)
+                    LogOnce((0x36ull << 56) | L.rangeBase, "3D resolution resolve to %08X: its texture went before its guest part ran (stale memory)",
+                        L.rc.destBase);
+                    s_lowCounts.lost++;
+                    L.guestOwed = false;
+                }
+            LowCollect();
+        }
+
+        bool EnsureLowImage(Texture& t, const gpu::RenderScale& scale, uint32_t format)
+        {
+            if (t.low && t.low->scale == scale && t.low->image.image)
+            {
+                t.low->format = format;
+                return true;
+            }
+            if (t.low)
+            {
+                // Another 3D resolution: what's owed from the old image first,
+                // and the texture's own image brought up to date.
+                for (LowLend& L : s_lowLends)
+                    if (L.texture == &t)
+                        LowGuestRun(L);
+                LowCollect();
+                LowDeactivate(t, true);
+                // (Its views may be in commands in flight: destroyed with the
+                // texture cache's next drop, the GPU idle.)
+                s_lowGraveyard.push_back(std::move(t.low));
+            }
+            t.low = std::make_unique<LowImage>();
+            LowImage& low = *t.low;
+            low = LowImage{};
+            low.scale = scale;
+            low.format = format;
+            low.width = std::max(scale.x.Size(t.width), 1u);
+            low.height = std::max(scale.y.Size(t.height), 1u);
+            VkFormat formats[2] = { t.format, VK_FORMAT_R32_UINT };
+            VkImageFormatListCreateInfo list{ VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, nullptr, 2, formats };
+            VkImageViewUsageCreateInfo sampled{ VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr, VK_IMAGE_USAGE_SAMPLED_BIT };
+            low.image = CreateImage(VK_IMAGE_TYPE_2D, t.format, { low.width, low.height, 1 }, 1,
+                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_VIEW_TYPE_2D,
+                VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 1, &list, &sampled, true);
+            if (!low.image.image)
+            {
+                t.low.reset();
+                return false;
+            }
+            low.plainView = low.image.view;
+            VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+            vci.image = low.image.image;
+            vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vci.format = VK_FORMAT_R32_UINT;
+            vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            if (vkCreateImageView(s_dev, &vci, nullptr, &low.storeView) != VK_SUCCESS)
+            {
+                low.storeView = VK_NULL_HANDLE;
+                DestroyLowImage(low);
+                t.low.reset();
+                return false;
+            }
+            ToGeneral(low.image.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+            s_lowCounts.made++;
+            fprintf(stderr, "[renderer] 3D resolution: a %ux%u copy of the %ux%u texture at %08X (format %d)\n", low.width, low.height,
+                t.width, t.height, t.guestStart, int(t.format));
+            return true;
         }
 
         // Before a draw whose vertex shader fetches vertices or indices from
@@ -7973,6 +8396,49 @@ void main()
                                 fused->width, fused->height, fused->cube ? " cube" : "", rc.destBase, texX, texY);
                     }
 
+                    // At the 3D resolution (see LowLend): into the fused texture's low
+                    // image, one to one from the target, and guest memory owed.
+                    bool lowThis = false;
+                    int32_t lowX = 0, lowY = 0, lowSrcX = 0, lowSrcY = 0;
+                    uint32_t lowW = 0, lowH = 0;
+#ifdef __ANDROID__
+                    if (s_lowResolve && s_lowPhase && fused && !source->scale.IsOne() && source->scale == s_sceneScale)
+                    {
+                        const gpu::RenderScale& sc = source->scale;
+                        auto exact = [](const gpu::AxisScale& a, int64_t g) { return g >= 0 && (uint64_t(g) * a.num) % a.den == 0; };
+                        auto host = [](const gpu::AxisScale& a, int64_t g) { return int32_t(uint64_t(g) * a.num / a.den); };
+                        const int64_t tx = int64_t(r.x0) + texX, ty = int64_t(r.y0) + texY;
+                        const int64_t sx0 = int64_t(r.x0) + shiftX, sy0 = int64_t(r.y0) + shiftY;
+                        const char* why = bl != 2 || scaledWrite || destInfo.copy_dest_array ? "not a plain 32-bit resolve"
+                            : fused->cube || fused->layers != 1 || fused->levels != 1 || fused->lend || !fused->storeView ? "texture layout"
+                            : (fused->convert != 0 && fused->convert != 4) || (depthSource != (fused->convert == 4)) ? "texture conversion"
+                            : fused->endian != rc.endian ? "texture endianness differs"
+                            : sc.x.num >= sc.x.den || sc.y.num >= sc.y.den ? "not below 1x"
+                            : !exact(sc.x, tx) || !exact(sc.y, ty) || !exact(sc.x, sx0) || !exact(sc.y, sy0) || !exact(sc.x, rc.width) ||
+                                    !exact(sc.y, rc.height) ? "edges not whole host pixels"
+                            : nullptr;
+                        if (why)
+                            LogOnce((0x37ull << 56) | (uint64_t(rc.destBase) << 8) | uint64_t(why[0]),
+                                "3D resolution resolve %ux%u to %08X (%s) stays 1x: %s", rc.width, rc.height, rc.destBase,
+                                depthSource ? "depth" : "colour", why);
+                        else
+                        {
+                            lowX = host(sc.x, tx);
+                            lowY = host(sc.y, ty);
+                            lowSrcX = host(sc.x, sx0);
+                            lowSrcY = host(sc.y, sy0);
+                            lowW = uint32_t(host(sc.x, rc.width));
+                            lowH = uint32_t(host(sc.y, rc.height));
+                            lowThis = lowW && lowH && EnsureLowImage(*fused, sc, format);
+                        }
+                    }
+#endif
+                    // 3D resolution resolves owed there (see LowLend): superseded, or run first.
+                    LowResolveOverlap(writes, rangeBase, rangeBytes, lowThis ? fused : nullptr);
+                    // A 1x write into a texture whose low image is sampled: its own
+                    // image first, unless this write covers all of it.
+                    if (!lowThis && fused && fused->low && fused->low->active)
+                        LowDeactivate(*fused, partial || r.x0 != 0 || r.y0 != 0 || rc.width < fused->width || rc.height < fused->height);
                     const bool shadowExpMap = depthSource && pitch == 1600 && bl == 2;
                     if (shadowExpMap && fused && !partial && ShadowExpOn(1))
                         rc.flags |= 4u;
@@ -7980,7 +8446,7 @@ void main()
                     // target's depth image in place, and this runs only if
                     // something needs what it writes.
                     bool defer = false;
-                    if (fused && ShadowDeferOn())
+                    if (fused && !lowThis && ShadowDeferOn())
                     {
                         gpu::shadow_lend::Candidate c;
                         c.depthSource = depthSource && source->depth;
@@ -8082,7 +8548,78 @@ void main()
                     vkCmdPushConstants(s_cmd, s_resolveLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                         source->scale.IsOne() ? s_resolvePush : uint32_t(sizeof(ResolveConstants)), &rc);
                     uint32_t perWord = bl >= 2 ? 1 : (4 >> bl);
-                    if (defer && !s_shadowVerify)
+                    if (lowThis)
+                    {
+                        LowImage& low = *fused->low;
+                        if (!low.active)
+                        {
+                            // Its first copy: what this one doesn't cover starts cleared (the
+                            // other band follows in the same frame).
+                            if (lowX != 0 || lowY != 0 || lowW < low.width || lowH < low.height)
+                            {
+                                VkClearColorValue cv{};
+                                if (fused->convert == 4)
+                                    cv.float32[0] = 1.0f;
+                                VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+                                vkCmdClearColorImage(s_cmd, low.image.image, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &range);
+                                FullBarrier();
+                            }
+                            low.active = true;
+                            LogOnce(0x3800, "3D resolution resolves: into textures' copies at that resolution (the first: %ux%u of %ux%u at %08X)",
+                                low.width, low.height, fused->width, fused->height, fused->guestStart);
+                        }
+                        ResolveConstants lc = rc;
+                        lc.originX = lowX;
+                        lc.originY = lowY;
+                        lc.width = lowW;
+                        lc.height = lowH;
+                        lc.srcOriginX = lowSrcX;
+                        lc.srcOriginY = lowSrcY;
+                        lc.scaleX = lc.scaleY = 1;
+                        lc.denX = lc.denY = 1;
+                        lc.srcGuestX = lc.srcGuestY = 0;
+                        lc.scaledWrite = 0;
+                        lc.flags = (rc.flags & 3u) | 4u | ((lowX & 3) == 0 ? 8u : 0u);  // into the texture alone; four a thread
+                        lc.texWrite = 1;
+                        lc.texEndian = fused->endian;
+                        lc.texConvert = fused->convert;
+                        lc.texWidth = low.width;
+                        lc.texHeight = low.height;
+                        lc.texX = lc.texY = 0;
+                        VkDescriptorImageInfo lti{ VK_NULL_HANDLE, low.storeView, VK_IMAGE_LAYOUT_GENERAL };
+                        w[4] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1,
+                            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &lti, nullptr, nullptr };
+                        const bool timed = s_profiling && ProfileWorkBegin(std::format("resolve low {}x{} of {}x{} src f{}{} p{} -> {:08X} f{}",
+                            lowW, lowH, rc.width, rc.height, source->format, depthSource ? " depth" : "", pitch, rc.destBase, format));
+                        vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ResolvePipeline(false, gpu::RenderScale{}));
+                        s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_resolveLayout, 0, AddSharedParts(w, 6), w);
+                        vkCmdPushConstants(s_cmd, s_resolveLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, s_resolvePush, &lc);
+                        vkCmdDispatch(s_cmd, (lc.flags & 8u) ? (lowW + 31) / 32 : (lowW + 7) / 8, (lowH + 7) / 8, 1);
+                        ResolveBarrier(0, 0, fused->guestStart);
+                        ProfileWorkEnd(timed);
+                        s_lowCounts.copies++;
+                        // The guest part, owed: the 1x resolve as it was, from the low image.
+                        LowLend L;
+                        L.texture = fused;
+                        L.rc = rc;
+                        L.rc.flags = (rc.flags & 2u) | ((rc.originX & 3) == 0 ? 8u : 0u);  // (red/blue and the exponent are in the copy)
+                        L.rc.expScale = 1.0f;
+                        L.rc.srcWidth = low.width;
+                        L.rc.srcHeight = low.height;
+                        L.rc.srcGuestX = r.x0 + int32_t(texX);
+                        L.rc.srcGuestY = r.y0 + int32_t(texY);
+                        L.rc.srcOriginX = lowX;
+                        L.rc.srcOriginY = lowY;
+                        L.rc.texWrite = 0;
+                        L.rc.scaledWrite = 0;
+                        L.rc.hostWrite = 0;
+                        L.writes = writes;
+                        L.rangeBase = rangeBase;
+                        L.rangeBytes = rangeBytes;
+                        L.scale = source->scale;
+                        s_lowLends.push_back(L);
+                    }
+                    else if (defer && !s_shadowVerify)
                     {
                         // (Nothing recorded.)
                     }
@@ -8139,6 +8676,8 @@ void main()
                     uint64_t written = writewatch::MarkWritten(rangeBase, rangeBytes, writewatch::Writer::kResolve, rc.destBase);
                     if (defer)
                         s_lends.back().written = written;
+                    if (lowThis)
+                        s_lowLends.back().written = written;
                     if (directShadowResolve && !(s_exp & 2))
                     {
                         uint64_t writeSequence = writewatch::WriteSequence(rangeBase, rangeBytes);
@@ -8222,8 +8761,8 @@ void main()
                         for (uint32_t q : siblings)
                             s_scaled.pageSeq[q] = writewatch::WriteSequence(q << 12, 4096);
                     }
-                    // (Deferred: when its guest part runs, see RunLend.)
-                    if (!defer || s_shadowVerify)
+                    // (Deferred: when its guest part runs, see RunLend, LowGuestRun.)
+                    if ((!defer || s_shadowVerify) && !lowThis)
                     {
                         GuardGpu(rangeBase, rangeBytes, true, "resolve");
                         writewatch::MarkGpuOwned(rangeBase, rangeBytes);
@@ -9608,9 +10147,15 @@ void main()
         gpu::RenderScale s_autoWant;
         uint32_t s_autoSeen = 0;
 
+        void DestroyLowImage(LowImage& low);
         void DestroyTexture(Texture& t)
         {
             LendTextureGone(t);
+            if (t.low)
+            {
+                DestroyLowImage(*t.low);
+                t.low.reset();
+            }
             if (auto it = s_directByBase.find(t.guestStart); it != s_directByBase.end() && it->second == &t)
                 s_directByBase.erase(it);
             if (auto it = s_directByStart.find(t.guestStart); it != s_directByStart.end() && it->second == &t)
@@ -9638,6 +10183,9 @@ void main()
         {
             s_textureCache->generation++;
             size_t dropped = 0;
+            for (auto& low : s_lowGraveyard)
+                DestroyLowImage(*low);
+            s_lowGraveyard.clear();
             for (auto it = s_textures.begin(); it != s_textures.end();)
             {
                 if (!which(*it->second))
@@ -10537,12 +11085,29 @@ void main()
             if (!grade && s_vs->hash == kPostVs && pitch == 1280)
                 grade = BaseColorFormat(uint32_t(RegAt<reg::RB_COLOR_INFO>(XE_GPU_REG_RB_COLOR_INFO).color_format)) ==
                     uint32_t(xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT);
-            if (grade)
+            auto ci0 = RegAt<reg::RB_COLOR_INFO>(XE_GPU_REG_RB_COLOR_INFO);
+            if (grade && s_lowGrade)
             {
+                // (NFSMW_LOW_GRADE: drawn at the 3D resolution too; 1x from the draw after it.)
+                s_lowGradeDrawn = true;
+                s_lowGradeTarget = GetTarget(ci0.color_base, uint32_t(ci0.color_format), false, pitch);
+                s_lowGradeRect = GuestScissor();
+            }
+            else if (grade || s_lowGradeDrawn)
+            {
+                // The draw after a low grade into the grade's own target: the
+                // target's 1x image takes the grade's pixels first (drawn low).
+                RenderTarget* carry = !grade && s_lowGradeDrawn &&
+                        GetTarget(ci0.color_base, uint32_t(ci0.color_format), false, pitch) == s_lowGradeTarget
+                    ? s_lowGradeTarget : nullptr;
                 s_lowPhase = false;
+                if (carry)
+                    LowCarry(carry, GetTarget(ci0.color_base, uint32_t(ci0.color_format), false, pitch), s_lowGradeRect);
+                s_lowGradeDrawn = false;
+                s_lowGradeTarget = nullptr;
                 s_lowGradeFrames++;
-                LogOnce((0x36ull << 56) ^ s_ps->hash, "3D resolution: back to 1x at vs_%016llx ps_%016llx (the colour grade)",
-                    (unsigned long long)s_vs->hash, (unsigned long long)s_ps->hash);
+                LogOnce((0x39ull << 56) ^ s_ps->hash, "3D resolution: back to 1x at vs_%016llx ps_%016llx (%s)",
+                    (unsigned long long)s_vs->hash, (unsigned long long)s_ps->hash, grade ? "the colour grade" : "the draw after the colour grade");
             }
         }
 #endif
@@ -11432,6 +11997,8 @@ void main()
         pc.posScale[2] = 2.0f * ox / w - 1.0f;
         pc.posScale[3] = 2.0f * oy / h - 1.0f;
         pc.flags = 1u | (vte.vtx_w0_fmt ? 2u : 0u) | (vte.vtx_xy_fmt ? 4u : 0u) | (vte.vtx_z_fmt ? 8u : 0u);
+        if (pc.vfRedirect[0][1])
+            pc.flags |= 0x10u;  // vertex data snapshots: the shader's vmem() checks them (shader_translator.cpp)
 #ifdef SB_GAME_CARBON
         if (hdrGrade)
             pc.flags |= kHdrGradeFlag;
@@ -13044,10 +13611,21 @@ void main()
             {
                 s_lowFrames++;
                 if (s_lowFrames % 1200 == 0)
+                {
                     fprintf(stderr, "[renderer] 3D resolution: %llu frames drawn at %d%%, %llu of them back to 1x at the grade\n",
                         (unsigned long long)s_lowFrames, s_scenePercent, (unsigned long long)s_lowGradeFrames);
+                    size_t owed = 0;
+                    for (const LowLend& L : s_lowLends)
+                        owed += L.guestOwed;
+                    fprintf(stderr, "[renderer] 3D resolution resolves: %llu copies at that resolution, %llu guest parts run, %llu superseded, "
+                        "%zu owed, %llu textures brought up to 1x, %llu low images, %llu lost, %llu dropped for a CPU write\n",
+                        (unsigned long long)s_lowCounts.copies, (unsigned long long)s_lowCounts.guestRuns, (unsigned long long)s_lowCounts.superseded,
+                        owed, (unsigned long long)s_lowCounts.ups, (unsigned long long)s_lowCounts.made, (unsigned long long)s_lowCounts.lost,
+                        (unsigned long long)s_lowCounts.cpuDropped);
+                }
             }
             s_lowPhase = low;
+            s_lowGradeDrawn = false;
         }
     }
 #endif
