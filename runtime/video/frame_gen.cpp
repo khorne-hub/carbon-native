@@ -18,8 +18,10 @@
 //     road) moving with what is round them;
 //  4. a 3x3 median of the field;
 //  5. the picture: each pixel takes A at x - t v and B at x + (1 - t) v, their
-//     average where they agree, and where they don't (something uncovered or
-//     covered) a median with A and B's blend at x. Pixels the same in A and B
+//     average where they agree; where they don't, the pairs along the four
+//     block vectors round it and along no motion are tried and the best taken,
+//     and if none agrees (something uncovered or covered) a median with A and
+//     B's blend at x. Pixels the same in A and B
 //     and pixels inside a HUD box take B's own, unwarped, and no sample lands
 //     in a HUD box; where the match is poor (a cut, smoke, a flash) B's own.
 //     The same pass copies B into the history (the next pair's A).
@@ -257,7 +259,11 @@ void main()
 }
 )";
 
-        // The made picture, and B into the history.
+        // The made picture, and B into the history. Each pixel takes the pair along the field's vector there (A at
+        // x - t v, B at x + (1 - t) v); where that pair disagrees (an edge between two motions, where the mix of the
+        // vectors round it fits neither; a flat sky with a stray vector) the pairs along the four block vectors round
+        // the pixel and along no motion are tried too, and the one that agrees best is taken (measured: a palm's
+        // trunk across the sky next to the mirror's frame left a dark blob with the frame's ghost in it).
         const char* kCompose = R"(#version 460
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D pa;
@@ -272,6 +278,17 @@ layout(push_constant) uniform P { vec4 a; vec4 b; vec4 c; } u;
 bool in_hud(vec2 x) { return texelFetch(hm, ivec2(x * 0.25), 0).g > 0.5; }
 float maxc(vec4 d) { return max(max(d.r, d.g), d.b); }
 vec4 med3(vec4 a, vec4 b, vec4 c) { return max(min(a, b), min(max(a, b), c)); }
+bool inside(vec2 x) { return all(greaterThanEqual(x, vec2(0.0))) && all(lessThan(x, u.a.xy)) && !in_hud(x); }
+// The pair along v and how much it disagrees (0.5 with one side off the picture or in the HUD, 2 with both).
+float pair(vec2 x, vec2 v, float t, out vec4 a, out vec4 b, out bool oa, out bool ob)
+{
+    vec2 xa = x - t * v, xb = x + (1.0 - t) * v;
+    oa = inside(xa);
+    ob = inside(xb);
+    a = texture(pa, xa * u.a.zw);
+    b = texture(pb, xb * u.a.zw);
+    return oa && ob ? maxc(abs(a - b)) : oa || ob ? 0.5 : 2.0;
+}
 void main()
 {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -288,19 +305,31 @@ void main()
     {
         vec4 m = texture(vf, x * u.c.xy);
         float t = u.b.x;
-        vec2 xa = x - t * m.xy, xb = x + (1.0 - t) * m.xy;
-        bool oka = all(greaterThanEqual(xa, vec2(0.0))) && all(lessThan(xa, u.a.xy)) && !in_hud(xa);
-        bool okb = all(greaterThanEqual(xb, vec2(0.0))) && all(lessThan(xb, u.a.xy)) && !in_hud(xb);
-        vec4 a = texture(pa, xa * u.a.zw), b = texture(pb, xb * u.a.zw);
-        vec4 g = c1;
-        if (oka && okb)
+        vec4 a, b;
+        bool oa, ob;
+        float e = pair(x, m.xy, t, a, b, oa, ob);
+        if (e > 0.04)
         {
-            float k = smoothstep(0.04, 0.12, maxc(abs(a - b)));
-            g = mix(mix(a, b, t), med3(a, b, mix(c0, c1, t)), k);
+            ivec2 hi = textureSize(vf, 0) - 1, q0 = ivec2(floor(x * u.c.xy * vec2(textureSize(vf, 0)) - 0.5));
+            for (int k = 0; k < 5; k++)
+            {
+                vec2 v = k < 4 ? texelFetch(vf, clamp(q0 + ivec2(k & 1, k >> 1), ivec2(0), hi), 0).xy : vec2(0.0);
+                vec4 ak, bk;
+                bool oak, obk;
+                float ek = pair(x, v, t, ak, bk, oak, obk) + (k < 4 ? 0.005 : 0.02);
+                if (ek < e)
+                {
+                    e = ek;
+                    a = ak, b = bk, oa = oak, ob = obk;
+                }
+            }
         }
-        else if (oka)
+        vec4 g = c1;
+        if (oa && ob)
+            g = mix(mix(a, b, t), med3(a, b, mix(c0, c1, t)), smoothstep(0.04, 0.12, e));
+        else if (oa)
             g = a;
-        else if (okb)
+        else if (ob)
             g = b;
         o = mix(g, c1, smoothstep(u.c.z, u.c.w, m.z));
     }
