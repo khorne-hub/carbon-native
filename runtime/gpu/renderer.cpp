@@ -2596,9 +2596,11 @@ namespace gpu::renderer
         // Android port (measurement, NFSMW_HAND_VS=1): vertex shaders written by hand by hash, their runVertex()
         // in place of the translated one (same arithmetic in the same order: the image is the same).
         // vs_b268c910a5aae6a2 is the world while driving in Main Street (IDI_WORLD_FX).
+        int s_handVsOverride = -1;  // NFSMW_SHD_AB_CYCLE's :V<0/1> (-1: NFSMW_HAND_VS)
         std::string HandVertex(uint64_t hash, const std::string& g)
         {
-            static const bool on = [] { const char* v = std::getenv("NFSMW_HAND_VS"); return v && v[0] == '1'; }();
+            static const bool env = [] { const char* v = std::getenv("NFSMW_HAND_VS"); return v && v[0] == '1'; }();
+            const bool on = s_handVsOverride < 0 ? env : s_handVsOverride != 0;
             if (!on || hash != 0xb268c910a5aae6a2ull)
                 return g;
             static const char* const kB268 = R"(void runVertex(uint logicalIndex)
@@ -13623,7 +13625,7 @@ void main()
         // NFSMW_SHD_AB_CYCLE=<mode>;<mode>;... (round 2): instead of the two, the windows go through these modes in turn,
         // each L<translator level>[:<NFSMW_HAND value>[:S<NFSMW_SCALAR_REGS value>]] (e.g. "L1;L2:0;L2:9b7908b2f597f677;L2;
         // L2::S3"), one generation each.
-        struct AbMode { int level; std::string hand; int scalar; int quads; };
+        struct AbMode { int level; std::string hand; int scalar; int quads; int handVs = -1; };
         const std::vector<AbMode>& ShaderAbCycle()
         {
             static const std::vector<AbMode> modes = [] {
@@ -13640,7 +13642,7 @@ void main()
                         {
                             const size_t colon = m.find(':');
                             std::string hand = colon == std::string::npos ? std::string() : m.substr(colon + 1);
-                            int scalar = -1, quads = -1;
+                            int scalar = -1, quads = -1, handVs = -1;
                             if (const size_t c2 = hand.find(':'); c2 != std::string::npos)
                             {
                                 for (size_t at = c2; at != std::string::npos && at + 2 <= hand.size(); at = hand.find(':', at + 1))
@@ -13649,10 +13651,12 @@ void main()
                                         scalar = std::clamp(std::atoi(hand.c_str() + at + 2), 0, 3);
                                     else if (hand[at + 1] == 'Q')
                                         quads = std::atoi(hand.c_str() + at + 2) != 0;
+                                    else if (hand[at + 1] == 'V')
+                                        handVs = std::atoi(hand.c_str() + at + 2) != 0;
                                 }
                                 hand.resize(c2);
                             }
-                            out.push_back({ std::clamp(std::atoi(m.c_str() + 1), 0, 2), hand, scalar, quads });
+                            out.push_back({ std::clamp(std::atoi(m.c_str() + 1), 0, 2), hand, scalar, quads, handVs });
                         }
                     }
                 }
@@ -17068,9 +17072,10 @@ void main()
                 gpu::SetHandOverride(cycle[k].hand);
                 gpu::SetScalarRegistersOverride(cycle[k].scalar);
                 gpu::SetVertexFetchQuadsOverride(cycle[k].quads);
+                s_handVsOverride = cycle[k].handVs;
                 RetranslateShaders(prev, k);
-                fprintf(stderr, "[shd-ab] frames %llu-%llu: M%u shaders (L%d:%s:S%d:Q%d)\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
-                    k, cycle[k].level, cycle[k].hand.c_str(), cycle[k].scalar, cycle[k].quads);
+                fprintf(stderr, "[shd-ab] frames %llu-%llu: M%u shaders (L%d:%s:S%d:Q%d:V%d)\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
+                    k, cycle[k].level, cycle[k].hand.c_str(), cycle[k].scalar, cycle[k].quads, cycle[k].handVs);
             }
             else
             {
