@@ -38,6 +38,24 @@ import sys
 import zipfile
 
 XEX_SHA256 = "922c7a1a2fc77405c43aac5159ad67fb0414c872084abc3335c68dbb4bec1815"
+# The USA Collector's Edition's executable layout, as XenonRecomp writes it into ppc_config.h (the runtime includes it
+# and checks the image against it at its start, main.cpp): what --stub-ppc gives a build without the game.
+PPC_CONFIG = """#pragma once
+#ifndef PPC_CONFIG_H_INCLUDED
+#define PPC_CONFIG_H_INCLUDED
+
+
+#define PPC_IMAGE_BASE 0x82000000ull
+#define PPC_IMAGE_SIZE 0x10D0000ull
+#define PPC_CODE_BASE 0x82110000ull
+#define PPC_CODE_SIZE 0xA25A64ull
+
+#ifdef PPC_INCLUDE_DETAIL
+#include "ppc_detail.h"
+#endif
+
+#endif
+"""
 XEX_SIZE = 4866048
 ZIG = {"version": "0.13.0",
        "url": "https://files.pythonhosted.org/packages/b8/d9/d5e808cbfa20d6b566c27f3445fea30b5ec86d7b45dad237fdc7a8754f53/"
@@ -93,7 +111,16 @@ def main() -> None:
     ap.add_argument("--jobs", type=int, default=8, help="--build-inputs: compilers at a time")
     a = ap.parse_args()
     if a.stub_ppc:
+        # what the runtime includes of XenonRecomp's output: ppc_config.h (above) and ppc_context.h (XenonRecomp's
+        # template behind the two lines it writes first); and an empty source, the recompiled code's place
+        if not a.xenonrecomp:
+            ap.error("--stub-ppc needs --xenonrecomp (its XenonUtils/ppc_context.h)")
         os.makedirs(a.stub_ppc, exist_ok=True)
+        with open(os.path.join(a.stub_ppc, "ppc_config.h"), "w", newline="\n") as f:
+            f.write(PPC_CONFIG)
+        template = open(os.path.join(a.xenonrecomp, "XenonUtils", "ppc_context.h"), "rb").read().replace(b"\r\n", b"\n")
+        with open(os.path.join(a.stub_ppc, "ppc_context.h"), "wb") as f:
+            f.write(b'#pragma once\n#include "ppc_config.h"\n\n' + template)
         with open(os.path.join(a.stub_ppc, "ppc_recomp.0.cpp"), "w", newline="\n") as f:
             f.write("// empty: configures the build for the builder's kit (scripts/android_builder/make_kit.py)\n")
         print(f"configure with -DSB_PPC_DIR={os.path.abspath(a.stub_ppc)}")
@@ -244,7 +271,9 @@ def main() -> None:
     ns = add_tree(os.path.join(xr, "thirdparty", "simde"), os.path.join(out, "inc", "simde"), used)
     nx = add_tree(os.path.join(xr, "XenonUtils"), os.path.join(out, "inc", "xenonutils"),
                   used if used is not None else None)
-    copy(os.path.join(xr, "XenonUtils", "ppc_context.h"), os.path.join(out, "config", "ppc_context.h"))
+    os.makedirs(os.path.join(out, "config"), exist_ok=True)
+    with open(os.path.join(out, "config", "ppc_context.h"), "wb") as f:  # (LF, whatever the checkout's line ends)
+        f.write(open(os.path.join(xr, "XenonUtils", "ppc_context.h"), "rb").read().replace(b"\r\n", b"\n"))
     for f in ("carbon.toml", "switch_tables.toml"):
         copy(os.path.join(sb, "config", "carbon", f), os.path.join(out, "config", f))
     # (licences of what the kit carries)
