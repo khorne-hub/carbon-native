@@ -84,6 +84,16 @@ elseif(ANDROID)
     target_link_options(SpeedBreaker PRIVATE -Wl,-z,max-page-size=16384 -Wl,--exclude-libs,ALL)
     # What the NDK lacks: std::atomic_ref, backtrace() (platform/android/compat.h).
     target_compile_options(SpeedBreaker PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include \"${CMAKE_CURRENT_SOURCE_DIR}/platform/android/compat.h\">")
+    # The app's version (android/version.properties, the one place it is set; the APK's versionName comes from it
+    # too): Settings > Credits and the log show it, and the port checks the app it runs in has the same one.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/android/version.properties)
+    file(STRINGS ${CMAKE_SOURCE_DIR}/android/version.properties sb_port_version REGEX "^versionName=")
+    string(REGEX REPLACE "^versionName=[ \t]*([0-9A-Za-z.+-]+).*$" "\\1" sb_port_version "${sb_port_version}")
+    if(NOT sb_port_version MATCHES "^[0-9]+[.][0-9]+")
+        message(FATAL_ERROR "android/version.properties: no versionName (${sb_port_version})")
+    endif()
+    message(STATUS "NFS Carbon for Android: version ${sb_port_version}")
+    target_compile_definitions(SpeedBreaker PRIVATE SB_PORT_VERSION="${sb_port_version}")
 else()
     add_executable(SpeedBreaker ${RUNTIME_SOURCES})
 endif()
