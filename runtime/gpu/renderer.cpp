@@ -8389,6 +8389,22 @@ void main()
         VkPipelineLayout s_poolGuestLayout = VK_NULL_HANDLE;
         VkDescriptorSetLayout s_poolGuestSetLayout = VK_NULL_HANDLE;
         struct ScaledLeanCounts { uint64_t lean, guestRuns, superseded, cpuDropped, lost; } s_leanCounts{};
+        // Destinations whose owed guest part had to be made from host samples (a box filter of 8-bit texels, +-1
+        // from the resolve's): for a while their resolves write guest memory as before, so a 1x reader that loads
+        // them every frame gets the resolve's own words after the first.
+        std::unordered_map<uint32_t, uint64_t> s_leanGuestReads;
+        bool LeanGuestReadLately(uint32_t base)
+        {
+            auto it = s_leanGuestReads.find(base);
+            return it != s_leanGuestReads.end() && s_frame < it->second + 1800;
+        }
+        void LeanGuestReadNote(uint32_t base)
+        {
+            if (!LeanGuestReadLately(base))
+                fprintf(stderr, "[renderer] lean resolves: guest memory at %08X read (frame %llu): its resolves write it as before for a while\n",
+                    base, (unsigned long long)s_frame);
+            s_leanGuestReads[base] = s_frame;
+        }
         const int s_scaledLeanMode = [] {
             const char* v = std::getenv("NFSMW_SCALED_LEAN");
 #ifdef __ANDROID__
@@ -8608,6 +8624,8 @@ void main()
                 s_leanCounts.cpuDropped++;
                 return;
             }
+            if (L.rawView || L.pool || !L.fused)
+                LeanGuestReadNote(L.destBase);
             if (L.rawView)
             {
                 if (!s_scaledGuestPipeline)
@@ -9626,6 +9644,7 @@ void main()
                     const bool leanFusedOk = !fused || (fused->convert == 0 && !fused->lend &&
                         uint32_t(r.x1) + texX <= fused->width && uint32_t(r.y1) + texY <= fused->height);
                     const bool leanCandidate = (ScaledLeanOn() || s_leanVerify) && scaledWrite && hosted && hold && leanFusedOk && !lowThis &&
+                        (fused || !LeanGuestReadLately(rc.destBase)) &&
                         !depthSource && !destInfo.copy_dest_array && (format == 6 || format == 14) && r.x0 + shiftX >= 0 && r.y0 + shiftY >= 0 &&
                         shiftX == int32_t(hostX) && shiftY == int32_t(hostY) && source->scale == s_scaled.scale;
                     const bool lean = leanCandidate && !s_leanVerify;
@@ -9633,7 +9652,8 @@ void main()
                     // with the 1x part owed (see s_leanFronts).
                     FrontHost* frontHost = nullptr;
                     if (!lean && ScaledLeanOn() && scaledWrite && !hosted && !fused && !lowThis && !depthSource && !destInfo.copy_dest_array &&
-                        (format == 6 || format == 14) && shiftX == 0 && shiftY == 0 && r.x0 == 0 && r.y0 == 0 && source->scale == s_scaled.scale
+                        (format == 6 || format == 14) && shiftX == 0 && shiftY == 0 && r.x0 == 0 && r.y0 == 0 && source->scale == s_scaled.scale &&
+                        !LeanGuestReadLately(rc.destBase)
 #ifdef SB_GAME_CARBON
                         && !s_hdrScene
 #endif
@@ -9643,12 +9663,18 @@ void main()
                                 frontHost = f;
                     const bool leanFront = !lean && !frontHost && ScaledLeanOn() && scaledWrite && !hosted && !fused && !lowThis && !depthSource &&
                         !destInfo.copy_dest_array && (format == 6 || format == 14) && shiftX == 0 && shiftY == 0 && r.x0 >= 0 && r.y0 >= 0 &&
-                        source->scale == s_scaled.scale && LeanFrontAt(rc.destBase);
+                        source->scale == s_scaled.scale && LeanFrontAt(rc.destBase) && !LeanGuestReadLately(rc.destBase);
+                    // Any other resolve above 1x a cached 1x texture takes whole: guest memory owed (from that
+                    // texture: exactly the resolve's words), the rest as before (flags 16: no guest memory).
+                    const bool leanFusedGuest = !lean && !frontHost && !leanFront && ScaledLeanOn() && scaledWrite && fused && !lowThis &&
+                        !depthSource && !destInfo.copy_dest_array && bl == 2 && fused->convert == 0 && !fused->lend && !fused->cube &&
+                        fused->layers == 1 && uint32_t(r.x1) + texX <= fused->width && uint32_t(r.y1) + texY <= fused->height &&
+                        source->scale == s_scaled.scale;
                     if (!lean && ScaledLeanOn() && scaledWrite && hosted && hold && (shiftX != int32_t(hostX) || shiftY != int32_t(hostY)))
                         LogOnce((0x3Dull << 56) | rc.destBase, "lean scaled resolve to %08X: tile shift %d,%d, texel offset %u,%u: as before",
                             rc.destBase, shiftX, shiftY, hostX, hostY);
 #else
-                    const bool lean = false, leanCandidate = false, leanFront = false;
+                    const bool lean = false, leanCandidate = false, leanFront = false, leanFusedGuest = false;
                     FrontHost* frontHost = nullptr;
 #endif
                     ScaledResolveOverlap(writes, rangeBase, rangeBytes, lean ? hosted : nullptr);
@@ -9793,10 +9819,13 @@ void main()
                         rc.flags |= 16u | 32u;  // the samples alone (no px(), no guest memory: see the shader)
                         rc.texWrite = 0;
                     }
+                    if (leanFusedGuest)
+                        rc.flags |= 16u;  // no guest memory (the 1x texture still)
 #ifdef __ANDROID__
                     // A 1x resolve into its cached 1x texture (whole, 32-bit as it is, one layer): into the texture
                     // alone (flags 4), guest memory owed (a ScaledLend: the texture's texels, exactly the resolve's words).
-                    const bool lean1x = ScaledLeanOn() && !scaledWrite && fused && !lowThis && !defer && !lean && !leanFront && !frontHost && bl == 2 &&
+                    const bool lean1x = ScaledLeanOn() && !scaledWrite && fused && !lowThis && !defer && !lean && !leanFront && !frontHost &&
+                        !leanFusedGuest && bl == 2 &&
                         !depthSource && fused->convert == 0 && !fused->lend && !fused->cube && fused->layers == 1 && !destInfo.copy_dest_array &&
                         uint32_t(r.x1) + texX <= fused->width && uint32_t(r.y1) + texY <= fused->height && !(fused->low && fused->low->active);
 #else
@@ -9810,7 +9839,8 @@ void main()
                             source->height, rangeBase, rangeBytes, format, rc.destPitch, scaledWrite ? " scaled" : "", coalesced ? " coalesced" : "",
                             fused ? (partial ? " +tex(partial)" : " +tex") : "", hosted ? (hold ? " +hosted(hold)" : " +hosted") : "",
                             lowThis ? " low" : "", defer ? " deferred" : "", quad ? " quad" : "", source->scale.IsOne() ? "" : " srcScaled",
-                            lean ? " lean" : leanFront ? " leanFront" : lean1x ? " lean1x" : frontHost ? " frontHost" : "", shiftX, shiftY,
+                            lean ? " lean" : leanFront ? " leanFront" : lean1x ? " lean1x" : frontHost ? " frontHost" : leanFusedGuest ? " leanFusedGuest" : "",
+                            shiftX, shiftY,
                             hosted ? hostX : texX, hosted ? hostY : texY,
                             copyControl.color_clear_enable ? " colour" : "", copyControl.depth_clear_enable ? " depth" : "");
                     vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ResolvePipeline(coalesced, source->scale));
@@ -10003,7 +10033,7 @@ void main()
                             LogOnce(0x4105, "lean front buffer resolves: into the scaled memory alone, guest memory owed (the first: %ux%u to %08X)",
                                 rc.width, rc.height, rc.destBase);
                         }
-                        if (lean1x)
+                        if (lean1x || leanFusedGuest)
                         {
                             ScaledLend L;
                             L.fused = fused;
@@ -10067,7 +10097,7 @@ void main()
                         s_lends.back().written = written;
                     if (lowThis)
                         s_lowLends.back().written = written;
-                    if (lean || leanFront || lean1x || frontHost)
+                    if (lean || leanFront || lean1x || frontHost || leanFusedGuest)
                         s_scaledLends.back().written = written;
                     if (frontHost)
                         frontHost->written = written;
@@ -10156,7 +10186,7 @@ void main()
                             s_scaled.pageSeq[q] = writewatch::WriteSequence(q << 12, 4096);
                     }
                     // (Deferred: when its guest part runs, see RunLend, LowGuestRun.)
-                    if ((!defer || s_shadowVerify) && !lowThis && !lean && !leanFront && !lean1x && !frontHost)
+                    if ((!defer || s_shadowVerify) && !lowThis && !lean && !leanFront && !lean1x && !frontHost && !leanFusedGuest)
                     {
                         GuardGpu(rangeBase, rangeBytes, true, "resolve");
                         writewatch::MarkGpuOwned(rangeBase, rangeBytes);
