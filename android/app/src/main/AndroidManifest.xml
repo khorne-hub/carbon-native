@@ -9,12 +9,19 @@
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <uses-permission android:name="android.permission.VIBRATE" />
-    <!-- Check for updates (Settings > System): at most once a day, one GET of GitHub's latest release (Notices.java). -->
+    <!-- INTERNET: Check for updates (Settings > System: at most once a day, one GET of GitHub's latest release,
+         Notices.java) and the on-phone builder's download of Zig (BuilderService, once). The builder is a foreground
+         service with its notification that goes on with the screen off (WAKE_LOCK). -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!-- allowNativeHeapPointerTagging=false: the runtime turns host pointers into 32-bit guest addresses and does not
          expect the tag Android puts in the top byte of malloc's pointers on arm64.
-         extractNativeLibs: libspeedbreaker.so (copied from the PC) is opened by path. -->
+         extractNativeLibs: libspeedbreaker.so is opened by path, and the builder runs its programs (libzigcc.so,
+         libxenonrecomp.so) from the native library folder. -->
     <application android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
@@ -38,6 +45,10 @@
             android:authorities="${applicationId}.logs"
             android:exported="false"
             android:grantUriPermissions="true" />
+
+        <service android:name=".BuilderService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <activity android:name=".NfscActivity"
             android:label="@string/app_name"

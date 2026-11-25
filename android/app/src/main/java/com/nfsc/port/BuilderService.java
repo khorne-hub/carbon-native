@@ -1,0 +1,910 @@
+// nfsc-android: builds the game's code on the phone. GPL-3.0-or-later (see COPYING).
+package com.nfsc.port;
+
+import android.app.ActivityManager;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.ServiceInfo;
+import android.os.BatteryManager;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+import android.util.Log;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Builds the game's code (libspeedbreaker.so) on the phone from the player's own default.xex, the one the game's files
+ * hold once imported (GameInstaller checked it against the Collector's Edition's manifest), with no PC: the steps of
+ * scripts/android_builder/build_game_code.py, which makes the same library on a PC.
+ *   tools      Zig 0.13.0 downloaded from PyPI (once; BuilderTools), the APK's kit unpacked, default.xex checked
+ *   translate  libxenonrecomp.so (XenonRecomp with SpeedBreaker's patches, in the APK) writes the game's code as C++
+ *   compile    each file with Zig's clang (libzigcc.so runs it), the release's flags and PGO profile (kit/build.json),
+ *              several at a time, as many as the cores and the free memory allow
+ *   link       the objects in one archive, linked with the runtime the kit carries (already compiled: ours), installed
+ *              as files/libspeedbreaker.so with files/libspeedbreaker.id (the kit's id and the disc's)
+ * A foreground service with a notification and a partial wake lock: it goes on with the screen off or another app in
+ * front. Heat and battery as the MH ports' builder: warm, two compilers; too hot or the battery low, it waits (SIGSTOP).
+ * A compiler Android closes for memory is started again later, with one compiler fewer at a time.
+ *
+ * Resuming: work/ stays. The C++ is written again only when its inputs change (the disc, XenonRecomp, its config:
+ * translate.txt), an object only when it is missing (each one is written beside its place and renamed when whole);
+ * compile.txt says what the objects were made with (the C++ and the kit's compile id): a new APK whose runtime changed
+ * but not the compile only links again (a minute), one with another profile or compiler flags compiles again. Once
+ * linked, the C++ is deleted (it is made again in a minute if ever needed) and the objects stay for the next update.
+ */
+public class BuilderService extends Service {
+    static final String TAG = "NFSC";
+    static final String ACTION_CANCEL = "cancel";
+    private static final String CHANNEL = "builder";
+    private static final int NOTE = 47;
+
+    static final String[] STAGES = {"tools", "translate", "compile", "link"};
+
+    /** What a run is doing, for the page and the notification. */
+    static final class Job {
+        volatile String status = "idle";  // idle, running, warm, paused-hot, paused-battery, done, failed, cancelled
+        volatile String stage = "tools", detail = "";
+        volatile long done, total, bytesDone, bytesTotal, bytesAtStart, started, stageStarted, ended;
+        volatile int jobs;
+        volatile String errorStage = "", errorText = "";
+        volatile float batteryC = Float.NaN;
+        volatile long lastLine;
+        final ArrayDeque<String> tail = new ArrayDeque<>();
+        boolean active() { return status.equals("running") || status.equals("warm") || status.startsWith("paused"); }
+    }
+
+    static final Job job = new Job();
+    private static final List<Runnable> listeners = new ArrayList<>();
+    private static final Handler main = new Handler(Looper.getMainLooper());
+
+    static void listen(Runnable r) { synchronized (listeners) { listeners.add(r); } }
+    static void unlisten(Runnable r) { synchronized (listeners) { listeners.remove(r); } }
+    private static void changed() {
+        main.post(() -> {
+            List<Runnable> copy;
+            synchronized (listeners) { copy = new ArrayList<>(listeners); }
+            for (Runnable r : copy) r.run();
+        });
+    }
+
+    private volatile boolean cancel;
+    private PowerManager.WakeLock wake;
+    private static volatile Thread worker;
+    /** The processes at work (the translator, the compilers, the linker), for the heat checks and Cancel. */
+    private final List<Process> running = new ArrayList<>();
+    private OutputStream log;
+    private long lastNote;
+
+    static File work(Context c) { return new File(BuilderTools.root(c), "work"); }
+    static File stateFile(Context c) { return new File(BuilderTools.root(c), "state.txt"); }
+    static File logFile(Context c) {
+        File ext = c.getExternalFilesDir(null);
+        File dir = ext != null ? new File(ext, "data/speedbreaker-carbon/logs") : c.getFilesDir();
+        dir.mkdirs();
+        return new File(dir, "builder.txt");
+    }
+    static File libId(Context c) { return new File(c.getFilesDir(), "libspeedbreaker.id"); }
+
+    static boolean busy() {
+        Thread w = worker;
+        return job.active() || (w != null && w.isAlive());
+    }
+
+    /** A run that was going on when the app was closed (state.txt says running), with no run now. */
+    static boolean interrupted(Context c) {
+        return !busy() && BuilderTools.readText(stateFile(c)).startsWith("running");
+    }
+
+    /** The library there was built here, with this APK's kit (its id file says so). */
+    static boolean libCurrent(Context c) {
+        String id = BuilderTools.readText(libId(c)), kit = BuilderTools.apkKitId(c);
+        return !kit.isEmpty() && id.startsWith(kit + " ");
+    }
+
+    /** The library there was built by the builder (it has an id file), whatever kit. */
+    static boolean libBuiltHere(Context c) { return libId(c).isFile(); }
+
+    /** Start over: the work folder and the record of the last run deleted (Zig and the kit stay). */
+    static void startOver(Context c) {
+        File w = work(c), aside = new File(BuilderTools.root(c), "trash-" + System.nanoTime());
+        BuilderTools.deleteTree(w.renameTo(aside) ? aside : w);
+        stateFile(c).delete();
+        new File(BuilderTools.root(c), "last_failure.txt").delete();
+        job.status = "idle";
+        job.stage = "tools";
+        job.detail = job.errorStage = job.errorText = "";
+        job.done = job.total = job.bytesDone = job.bytesTotal = 0;
+        changed();
+    }
+
+    static void start(Context c) {
+        Intent i = new Intent(c, BuilderService.class);
+        if (Build.VERSION.SDK_INT >= 26)
+            c.startForegroundService(i);
+        else
+            c.startService(i);
+    }
+
+    static void stop(Context c) {
+        Intent i = new Intent(c, BuilderService.class).setAction(ACTION_CANCEL);
+        if (Build.VERSION.SDK_INT >= 26)
+            c.startForegroundService(i);
+        else
+            c.startService(i);
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) { return null; }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        startForegroundNote();
+        if (intent != null && ACTION_CANCEL.equals(intent.getAction())) {
+            cancel();
+            if (!busy())
+                stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (busy())
+            return START_NOT_STICKY;
+        synchronized (job.tail) { job.tail.clear(); }
+        job.status = "running";
+        job.stage = "tools";
+        job.detail = "";
+        job.done = job.total = job.bytesDone = job.bytesTotal = 0;
+        job.jobs = 0;
+        job.errorStage = job.errorText = "";
+        job.started = job.stageStarted = System.currentTimeMillis();
+        cancel = false;
+        changed();
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "nfsc:builder");
+        wake.acquire(8 * 3600 * 1000L);
+        worker = new Thread(this::run, "builder");
+        worker.start();
+        return START_NOT_STICKY;
+    }
+
+    @Override
+    public void onTimeout(int startId, int fgsType) {  // (Android 15: a data-sync service's daily time is over; resumable)
+        Log.w(TAG, "builder: the system's time limit for this service: stopping (the next run goes on from here)");
+        cancel();
+    }
+
+    private void cancel() {
+        cancel = true;
+        synchronized (running) {
+            for (Process p : running) signalTree(p, 9);
+        }
+    }
+
+    // ---- the run
+
+    private void run() {
+        try (OutputStream out = new FileOutputStream(logFile(this), false)) {
+            log = out;
+            say("NFS Carbon builder, " + new java.util.Date() + ", " + Build.MANUFACTURER + " " + Build.MODEL + ", Android "
+                    + Build.VERSION.RELEASE + ", " + Runtime.getRuntime().availableProcessors() + " cores, " + (totalMemory() >> 20) + " MB, "
+                    + (new android.os.StatFs(getFilesDir().getAbsolutePath()).getAvailableBytes() >> 20) + " MB free");
+            say("heat at the start: " + heatReading());
+            BuilderTools.writeText(stateFile(this), "running\n" + System.currentTimeMillis());
+            sweep();
+            stage("tools");
+            BuilderTools.ensure(this, new BuilderTools.Progress() {
+                @Override public void step(String what, long done, long total) {
+                    job.detail = what;
+                    job.done = done;
+                    job.total = total;
+                    note();
+                    changed();
+                }
+                @Override public boolean cancelled() { return cancel; }
+                @Override public void log(String line) { say(line); }
+            });
+            build();
+            if (cancel)
+                finish("cancelled", "", "");
+            else
+                finish("done", "", "");
+        } catch (Failure f) {
+            finish(cancel ? "cancelled" : "failed", f.stage, f.getMessage());
+        } catch (BuilderTools.Cancelled e) {
+            finish("cancelled", "", "");
+        } catch (IOException e) {
+            Log.e(TAG, "builder", e);
+            String text = String.valueOf(e.getMessage());
+            boolean space = text.contains("ENOSPC") || text.contains("No space");
+            finish(cancel ? "cancelled" : "failed", space ? "space" : text.startsWith("kit") ? "kit"
+                    : job.stage.equals("tools") ? "download" : job.stage, text);
+        } catch (Exception e) {
+            Log.e(TAG, "builder", e);
+            finish("failed", job.stage, String.valueOf(e));
+        }
+    }
+
+    /** A stage that failed, and why. */
+    static final class Failure extends IOException {
+        final String stage;
+        Failure(String stage, String why) { super(why); this.stage = stage; }
+    }
+
+    private void build() throws Exception {
+        File kit = BuilderTools.kit(this), work = work(this);
+        JSONObject spec = BuilderTools.spec(this);
+        String kitId = BuilderTools.readText(new File(kit, "ID")), compileId = BuilderTools.readText(new File(kit, "COMPILE_ID"));
+        String libs = getApplicationInfo().nativeLibraryDir;
+        File zigcc = new File(libs, "libzigcc.so"), recomp = new File(libs, "libxenonrecomp.so");
+        if (!zigcc.isFile() || !recomp.isFile())
+            throw new Failure("kit", "the APK has no libzigcc.so or libxenonrecomp.so");
+
+        // the disc's executable: the Collector's Edition's only
+        job.detail = "xex";
+        changed();
+        File ext = getExternalFilesDir(null);
+        File xex = new File(ext, "game/files/default.xex");
+        JSONObject want = spec.getJSONObject("xex");
+        String xexSha = xex.isFile() ? BuilderTools.sha256(xex) : "";
+        if (xex.length() != want.getLong("size") || !xexSha.equals(want.getString("sha256")))
+            throw new Failure("xex", xex + ": " + xex.length() + " bytes, SHA-256 " + xexSha);
+        say("default.xex: the USA Collector's Edition's (" + xexSha.substring(0, 16) + ")");
+
+        // what the C++ and the objects are made from
+        String translateKey = BuilderTools.sha256(xexSha + " " + BuilderTools.sha256(recomp) + " "
+                + BuilderTools.sha256(new File(kit, "config/carbon.toml")) + " " + BuilderTools.sha256(new File(kit, "config/switch_tables.toml"))
+                + " " + BuilderTools.sha256(new File(kit, "config/ppc_context.h")));
+        String compileKey = BuilderTools.sha256(translateKey + " " + compileId + " zig " + BuilderTools.ZIG_VERSION);
+        File ppc = new File(work, "ppc"), obj = new File(work, "obj");
+        File translated = new File(work, "translate.txt"), compiled = new File(work, "compile.txt");
+        File archive = new File(work, "libNfsmwRecompLib.a"), archived = new File(work, "archive.txt");
+        work.mkdirs();
+        // the game's code already compiled, in its archive, with these inputs (a new APK whose runtime changed but not
+        // the compile): only the link
+        if (archive.isFile() && compileKey.equals(BuilderTools.readText(archived))) {
+            say("the game's code compiled by an earlier run is there (" + (archive.length() >> 20) + " MB): only the link");
+            List<String> sources = sourcesList(work);
+            link(work, sources, zigcc, spec, kitId, xexSha, archive, false);
+            return;
+        }
+        archived.delete();
+        if (!compileKey.equals(BuilderTools.readText(compiled))) {
+            if (obj.isDirectory())
+                say("the objects were made from other code or with other flags: compiled again");
+            BuilderTools.deleteTree(obj);
+            compiled.delete();
+        }
+        obj.mkdirs();
+        List<String> sources = sourcesList(work);
+        boolean needSources = sources.isEmpty();
+        for (String s : sources)
+            if (!new File(obj, s + ".o").isFile() && !new File(ppc, s).isFile())
+                needSources = true;
+        if (!translateKey.equals(BuilderTools.readText(translated)) || needSources) {
+            translate(work, xex, recomp, kit);
+            if (cancel) return;
+            BuilderTools.writeText(translated, translateKey);
+            sources = sourcesList(work);
+        } else {
+            say("translate: the C++ of an earlier run is there (" + sources.size() + " files)");
+        }
+        if (cancel) return;
+        BuilderTools.writeText(compiled, compileKey);
+        compile(work, sources, zigcc, spec);
+        if (cancel) return;
+        link(work, sources, zigcc, spec, kitId, xexSha, archive, true);
+        if (cancel) return;
+        // the objects are in the archive (kept, with its stamp, for the next link) and the C++ isn't needed any more:
+        // only the archive stays (~100 MB), the C++ is made again in a minute if ever needed
+        BuilderTools.writeText(archived, compileKey);
+        BuilderTools.deleteTree(obj);
+        BuilderTools.deleteTree(ppc);
+    }
+
+    /** The sources XenonRecomp writes, as CMake's GLOB sorts them (the archive's order): from sources.txt, the list the
+     *  translation left (it stays when the C++ is deleted). */
+    private static List<String> sourcesList(File work) {
+        String text = BuilderTools.readText(new File(work, "sources.txt"));
+        List<String> out = new ArrayList<>();
+        if (!text.isEmpty())
+            out.addAll(Arrays.asList(text.split("\n")));
+        return out;
+    }
+
+    private void translate(File work, File xex, File recomp, File kit) throws Exception {
+        stage("translate");
+        File ppc = new File(work, "ppc");
+        BuilderTools.deleteTree(ppc);
+        ppc.mkdirs();
+        new File(work, "sources.txt").delete();
+        // XenonRecomp's config with this run's paths (the kit's is relative to the repository)
+        StringBuilder toml = new StringBuilder();
+        for (String line : BuilderTools.readText(new File(kit, "config/carbon.toml")).split("\n")) {
+            if (line.startsWith("file_path ="))
+                line = "file_path = \"" + xex.getAbsolutePath() + "\"";
+            else if (line.startsWith("out_directory_path ="))
+                line = "out_directory_path = \"ppc\"";
+            else if (line.startsWith("switch_table_file_path ="))
+                line = "switch_table_file_path = \"" + new File(kit, "config/switch_tables.toml").getAbsolutePath() + "\"";
+            toml.append(line).append('\n');
+        }
+        BuilderTools.writeText(new File(work, "carbon.toml"), toml.toString());
+        long t0 = System.currentTimeMillis();
+        List<String> cmd = Arrays.asList(recomp.getAbsolutePath(), "carbon.toml", new File(kit, "config/ppc_context.h").getAbsolutePath());
+        Pattern pct = Pattern.compile("(\\d+(?:\\.\\d+)?)%");
+        int code = runLogged(cmd, work, line -> {
+            Matcher m = pct.matcher(line);
+            if (line.startsWith("Recompiling functions") && m.find()) {
+                job.done = (long) Double.parseDouble(m.group(1));
+                job.total = 100;
+                note();
+                changed();
+                return false;  // (not every percent in the log)
+            }
+            return true;
+        });
+        if (cancel) return;
+        String[] names = ppc.list((d, n) -> n.endsWith(".cpp"));
+        if (code != 0 || names == null || !new File(ppc, "ppc_func_mapping.cpp").isFile())
+            throw new Failure("translate", "XenonRecomp: exit " + code);
+        Arrays.sort(names);
+        BuilderTools.writeText(new File(work, "sources.txt"), String.join("\n", names));
+        long bytes = BuilderTools.sizeOf(ppc);
+        say("translate: " + names.length + " files, " + (bytes >> 20) + " MB of C++ in " + (System.currentTimeMillis() - t0) / 1000
+                + " s; SHA-256 of them all " + hashList(ppc, Arrays.asList(names), "", new File(work, "translated.sha256")));
+    }
+
+    // ---- the compile
+
+    /** A compiler at work. */
+    private static final class Compile {
+        final String src;
+        final long bytes;
+        final Process p;
+        final long started;
+        Compile(String src, long bytes, Process p) { this.src = src; this.bytes = bytes; this.p = p; started = System.currentTimeMillis(); }
+    }
+
+    /** Memory a compiler takes for a file of this size, with some margin: measured (Zig's clang, -O3 with the profile,
+     *  peak resident) 241 MB for a 640 KB file, 499 MB for the largest, 8.4 MB. */
+    static long compilerMemory(long sourceBytes) {
+        return (220L << 20) + sourceBytes * 40;
+    }
+
+    private void compile(File work, List<String> sources, File zigcc, JSONObject spec) throws Exception {
+        stage("compile");
+        File ppc = new File(work, "ppc"), obj = new File(work, "obj");
+        List<String> args = BuilderTools.list(spec, "compile");
+        String kit = "../kit", zigLib = BuilderTools.zigLib(this).getAbsolutePath();
+        // the files left, the largest first (they take longest: started early, they don't finish last alone)
+        List<String> todo = new ArrayList<>();
+        Map<String, Long> size = new HashMap<>();
+        long total = 0, done = 0;
+        int have = 0;
+        for (String s : sources) {
+            long n = new File(ppc, s).length();
+            File o = new File(obj, s + ".o");
+            if (o.isFile()) {
+                have++;
+                n = Math.max(n, o.length());
+                done += n;
+            } else {
+                todo.add(s);
+            }
+            size.put(s, n);
+            total += n;
+        }
+        todo.sort((a, b) -> Long.compare(size.get(b), size.get(a)));
+        job.total = sources.size();
+        job.done = have;
+        job.bytesTotal = total;
+        job.bytesDone = done;
+        job.bytesAtStart = done;
+        say("compile: " + todo.size() + " of " + sources.size() + " files to compile" + (have > 0 ? " (" + have + " from an earlier run)" : ""));
+        int cores = Runtime.getRuntime().availableProcessors();
+        int maxJobs = Math.max(1, cores);
+        String last = BuilderTools.readText(new File(BuilderTools.root(this), "last_failure.txt"));
+        if (last.startsWith("memory ")) {
+            try { maxJobs = Math.max(1, Math.min(maxJobs, Integer.parseInt(last.substring(7).trim()))); } catch (NumberFormatException ignored) { }
+        }
+        Map<String, Integer> killed = new HashMap<>();
+        List<Compile> now = new ArrayList<>();
+        long t0 = System.currentTimeMillis();
+        Thread heat = new Thread(this::watchHeat, "builder-heat");
+        heat.start();
+        try {
+            while (!todo.isEmpty() || !now.isEmpty()) {
+                if (cancel) return;
+                // start what the heat, the cores and the free memory allow
+                int allowed = job.status.startsWith("paused") ? 0 : job.status.equals("warm") ? Math.min(2, maxJobs) : maxJobs;
+                while (!todo.isEmpty() && now.size() < allowed) {
+                    String s = todo.get(0);
+                    long need = compilerMemory(size.get(s)), free = availableMemory();
+                    if (!now.isEmpty() && free - need < (256L << 20))
+                        break;  // (one at least, whatever the memory: Android closes it first if it must, see toolrun.c)
+                    todo.remove(0);
+                    List<String> cmd = new ArrayList<>();
+                    cmd.add(zigcc.getAbsolutePath());
+                    cmd.add("clang");
+                    for (String a : args)
+                        cmd.add(a.replace("@KIT@", kit).replace("@ZIGLIB@", zigLib).replace("@SRC@", "ppc/" + s)
+                                 .replace("@OBJ@", "obj/" + s + ".o.part"));
+                    ProcessBuilder pb = new ProcessBuilder(cmd).directory(work).redirectErrorStream(true)
+                            .redirectOutput(new File(obj, s + ".log"));
+                    env(pb);
+                    Process p = pb.start();
+                    synchronized (running) { running.add(p); }
+                    now.add(new Compile(s, size.get(s), p));
+                }
+                job.jobs = now.size();
+                // wait for one to end
+                Thread.sleep(250);
+                for (int i = now.size() - 1; i >= 0; i--) {
+                    Compile c = now.get(i);
+                    if (c.p.isAlive()) continue;
+                    now.remove(i);
+                    synchronized (running) { running.remove(c.p); }
+                    int code = c.p.exitValue();
+                    File part = new File(obj, c.src + ".o.part"), out = new File(obj, c.src + ".o"), clog = new File(obj, c.src + ".log");
+                    if (code == 0 && part.isFile() && part.renameTo(out)) {
+                        new File(ppc, c.src).delete();
+                        String warnings = BuilderTools.readText(clog);
+                        if (!warnings.isEmpty())
+                            say(c.src + ": " + warnings.substring(0, Math.min(400, warnings.length())));
+                        clog.delete();
+                        job.done++;
+                        job.bytesDone += c.bytes;
+                        long secs = (System.currentTimeMillis() - c.started) / 1000;
+                        if (secs >= 60 || job.done % 20 == 0)
+                            say("compiled " + c.src + " (" + (c.bytes >> 10) + " KB) in " + secs + " s; " + job.done + "/" + job.total
+                                    + ", " + (System.currentTimeMillis() - t0) / 1000 + " s, " + memLine(BuilderTools.readText(new File("/proc/meminfo"))));
+                        note();
+                        changed();
+                        continue;
+                    }
+                    part.delete();
+                    if (cancel) return;
+                    if (code == 137 || code == 9) {  // (closed by Android: most likely for memory)
+                        int k = killed.merge(c.src, 1, Integer::sum);
+                        maxJobs = Math.max(1, Math.min(maxJobs, now.size()));
+                        say(c.src + ": the compiler was closed (exit " + code + ", " + memLine(BuilderTools.readText(new File("/proc/meminfo")))
+                                + "): again later, " + maxJobs + " at a time at most");
+                        if (k > 3) {
+                            BuilderTools.writeText(new File(BuilderTools.root(this), "last_failure.txt"), "memory " + Math.max(1, maxJobs / 2));
+                            throw new Failure("memory", c.src + ": closed " + k + " times");
+                        }
+                        todo.add(c.src);
+                        continue;
+                    }
+                    String text = BuilderTools.readText(clog);
+                    say(c.src + ": exit " + code + "\n" + text);
+                    throw new Failure("compile", c.src + ": exit " + code + ": " + text.substring(Math.max(0, text.length() - 300)));
+                }
+            }
+        } finally {
+            heat.interrupt();
+            for (Compile c : now) {
+                signalTree(c.p, 9);
+                new File(obj, c.src + ".o.part").delete();
+            }
+            synchronized (running) { running.clear(); }
+            job.jobs = 0;
+        }
+        say("compile: done in " + (System.currentTimeMillis() - t0) / 1000 + " s (" + (BuilderTools.sizeOf(obj) >> 20) + " MB of objects); "
+                + "SHA-256 of them all " + hashList(obj, sources, ".o", new File(work, "objects.sha256")));
+    }
+
+    // ---- the link and the install
+
+    private void link(File work, List<String> sources, File zigcc, JSONObject spec, String kitId, String xexSha, File archive,
+                      boolean makeArchive) throws Exception {
+        stage("link");
+        long t0 = System.currentTimeMillis();
+        List<String> cmd = new ArrayList<>();
+        int code;
+        if (makeArchive) {
+            archive.delete();
+            cmd.add(zigcc.getAbsolutePath());
+            cmd.add("ar");
+            for (String a : BuilderTools.list(spec, "archive"))
+                cmd.add(a.replace("@GAME@", archive.getName()));
+            for (String s : sources)
+                cmd.add("obj/" + s + ".o");
+            code = runLogged(cmd, work, null);
+            if (cancel) return;
+            if (code != 0 || !archive.isFile())
+                throw new Failure("link", "ar: exit " + code);
+        }
+        String libs = getApplicationInfo().nativeLibraryDir;
+        File out = new File(work, "libspeedbreaker.so.part");
+        out.delete();
+        cmd.clear();
+        cmd.add(zigcc.getAbsolutePath());
+        cmd.add("ld.lld");
+        for (String a : BuilderTools.list(spec, "link"))
+            cmd.add(a.replace("@KIT@", "../kit").replace("@APPLIB@", libs).replace("@GAME@", archive.getName()).replace("@OUT@", out.getName()));
+        code = runLogged(cmd, work, null);
+        if (cancel) return;
+        if (code != 0 || !out.isFile())
+            throw new Failure("link", "ld.lld: exit " + code);
+        say("linked in " + (System.currentTimeMillis() - t0) / 1000 + " s: " + out.length() + " bytes, SHA-256 " + BuilderTools.sha256(out));
+        // the install: an ELF for arm64 with this APK's version marker, renamed into place with its id
+        String why = NfscActivity.checkGameLib(out);
+        if (why != null)
+            throw new Failure("install", why);
+        File lib = new File(getFilesDir(), NfscActivity.GAME_LIB);
+        libId(this).delete();
+        if (!out.renameTo(lib))
+            throw new Failure("install", "can't move " + out + " to " + lib);
+        BuilderTools.writeText(libId(this), kitId + " " + xexSha);
+        say("installed " + lib + " (kit " + kitId + ")");
+    }
+
+    /** Each file's SHA-256 (sha256sum's lines, into `out`) and one of those lines: the same code gives the same hash on
+     *  a PC (build_game_code.py writes the same lists), to compare a phone's build with ours. */
+    private static String hashList(File dir, List<String> names, String suffix, File out) throws IOException {
+        StringBuilder lines = new StringBuilder();
+        for (String n : names)
+            lines.append(BuilderTools.sha256(new File(dir, n + suffix))).append("  ").append(n).append(suffix).append('\n');
+        BuilderTools.writeText(out, lines.toString());
+        return BuilderTools.sha256(lines.toString()).substring(0, 16);
+    }
+
+    // ---- processes
+
+    interface LineFilter { boolean keep(String line); }
+
+    /** A tool run to its end, its output in the log (a filter may leave lines out and read them); its exit code. */
+    private int runLogged(List<String> cmd, File dir, LineFilter filter) throws IOException, InterruptedException {
+        say("run: " + String.join(" ", cmd.size() > 12 ? cmd.subList(0, 12) : cmd) + (cmd.size() > 12 ? " ... (" + cmd.size() + " arguments)" : ""));
+        ProcessBuilder pb = new ProcessBuilder(cmd).directory(dir).redirectErrorStream(true);
+        env(pb);
+        Process p = pb.start();
+        synchronized (running) { running.add(p); }
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+            StringBuilder line = new StringBuilder();
+            int ch;
+            while ((ch = in.read()) >= 0) {  // (XenonRecomp's progress ends its lines with \r)
+                if (ch == '\n' || ch == '\r') {
+                    if (line.length() > 0) {
+                        String s = line.toString();
+                        job.lastLine = System.currentTimeMillis();
+                        if (filter == null || filter.keep(s))
+                            say(s);
+                    }
+                    line.setLength(0);
+                } else {
+                    line.append((char) ch);
+                }
+            }
+        }
+        int code = p.waitFor();
+        synchronized (running) { running.remove(p); }
+        return code;
+    }
+
+    private void env(ProcessBuilder pb) {
+        Map<String, String> env = pb.environment();
+        File tmp = new File(BuilderTools.root(this), "tmp");
+        tmp.mkdirs();
+        env.put("HOME", BuilderTools.root(this).getAbsolutePath());
+        env.put("TMPDIR", tmp.getAbsolutePath());
+        env.put("BUILDER_ZIG", BuilderTools.zig(this).getAbsolutePath());
+        // (Zig's commands as they are: clang, ld.lld, ar; not toolrun's `zig cc` front)
+        env.put("BUILDER_ZIG_INNER", "1");
+        env.put("ZIG_GLOBAL_CACHE_DIR", new File(tmp, "zig-cache").getAbsolutePath());
+        env.put("ZIG_LOCAL_CACHE_DIR", new File(tmp, "zig-cache").getAbsolutePath());
+    }
+
+    /** What an earlier run left half done: the .part files of objects, trash of a Start over. */
+    private void sweep() {
+        File[] kids = BuilderTools.root(this).listFiles();
+        if (kids != null)
+            for (File k : kids)
+                if (k.getName().startsWith("trash-"))
+                    BuilderTools.deleteTree(k);
+        File[] parts = new File(work(this), "obj").listFiles((d, n) -> n.endsWith(".part"));
+        if (parts != null)
+            for (File f : parts)
+                f.delete();
+    }
+
+    private void stage(String s) {
+        job.stage = s;
+        job.detail = "";
+        job.stageStarted = System.currentTimeMillis();
+        job.done = job.total = 0;
+        say("== " + s + " (heat: " + heatReading() + ")");
+        note();
+        changed();
+    }
+
+    private void say(String line) {
+        OutputStream l = log;
+        if (l != null) {
+            try {
+                synchronized (job) {
+                    l.write((new java.text.SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(new java.util.Date()) + " " + line + "\n")
+                            .getBytes(StandardCharsets.UTF_8));
+                    l.flush();
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        synchronized (job.tail) {
+            job.tail.addLast(line);
+            while (job.tail.size() > 40) job.tail.removeFirst();
+        }
+    }
+
+    private void finish(String status, String errorStage, String errorText) {
+        job.ended = System.currentTimeMillis();
+        job.status = status;
+        if (!errorStage.isEmpty()) {
+            job.errorStage = errorStage;
+            job.errorText = errorText;
+        }
+        say("finished: " + status + (errorStage.isEmpty() ? "" : " in " + errorStage + ": " + errorText)
+                + ", " + BuilderText.minutes(System.currentTimeMillis() - job.started) + " in all");
+        NfscActivity.jlog("builder: " + status + (errorStage.isEmpty() ? "" : " in " + errorStage + ": " + errorText));
+        try {
+            if (status.equals("done")) {
+                stateFile(this).delete();
+                new File(BuilderTools.root(this), "last_failure.txt").delete();
+            } else {
+                BuilderTools.writeText(stateFile(this), status);
+            }
+        } catch (IOException ignored) {
+        }
+        if (wake != null && wake.isHeld()) wake.release();
+        log = null;
+        main.post(() -> {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            if (nm != null && !status.equals("cancelled")) nm.notify(NOTE + 1, notification(true));
+            stopSelf();
+        });
+        changed();
+    }
+
+    long totalMemory() {
+        ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+        ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+        if (am != null) am.getMemoryInfo(mi);
+        return mi.totalMem;
+    }
+
+    /** MemAvailable, in bytes. */
+    static long availableMemory() {
+        return kb(BuilderTools.readText(new File("/proc/meminfo")), "MemAvailable:") << 10;
+    }
+
+    // ---- heat and battery (the MH ports' rule)
+    static final float BATTERY_HOT = 47f, BATTERY_COOLED = 42f, BATTERY_COOL = 40f, HEADROOM_HOT = 0.85f;
+    static final long QUIET_MS = 60_000;
+
+    static boolean wrongReading(int status, float headroom, float batteryC) {
+        boolean cool = batteryC < BATTERY_COOL && !(headroom >= HEADROOM_HOT);
+        return status >= PowerManager.THERMAL_STATUS_SEVERE && cool;
+    }
+
+    /** As the MH ports': light or cooler running; moderate warm (two compilers); severe or worse, or the battery at 47
+     *  degrees, paused until light (and below 42); 15 % of battery or less, not charging, paused until it charges. */
+    static String heatState(String was, int status, float headroom, float batteryC, int level, boolean charging) {
+        boolean cool = batteryC < BATTERY_COOL && !(headroom >= HEADROOM_HOT);
+        int thermal = wrongReading(status, headroom, batteryC) ? PowerManager.THERMAL_STATUS_MODERATE : status;
+        if (batteryC >= BATTERY_HOT) thermal = Math.max(thermal, PowerManager.THERMAL_STATUS_SEVERE);
+        if (was.equals("paused-hot"))
+            return thermal < PowerManager.THERMAL_STATUS_SEVERE && (thermal <= PowerManager.THERMAL_STATUS_LIGHT || cool)
+                    && !(batteryC >= BATTERY_COOLED) ? "running" : was;
+        if (was.equals("paused-battery")) return charging || level > 20 ? "running" : was;
+        if (thermal >= PowerManager.THERMAL_STATUS_SEVERE) return "paused-hot";
+        if (!charging && level <= 15) return "paused-battery";
+        if (thermal == PowerManager.THERMAL_STATUS_MODERATE) return "warm";
+        if (was.equals("warm") && thermal == PowerManager.THERMAL_STATUS_LIGHT) return "warm";
+        return "running";
+    }
+
+    static float batteryCelsius(int tenths) {
+        return tenths <= -400 || tenths >= 1500 || tenths == 0 ? Float.NaN : tenths / 10f;
+    }
+
+    String heatReading() {
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        int status = Build.VERSION.SDK_INT >= 29 && pm != null ? pm.getCurrentThermalStatus() : -1;
+        float headroom = Float.NaN;
+        if (Build.VERSION.SDK_INT >= 30 && pm != null) {
+            try { headroom = pm.getThermalHeadroom(0); } catch (RuntimeException ignored) { }
+        }
+        Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        int level = battery == null ? -1 : battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) * 100
+                / Math.max(1, battery.getIntExtra(BatteryManager.EXTRA_SCALE, 100));
+        boolean charging = battery != null && battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
+        float batteryC = batteryCelsius(battery == null ? 0 : battery.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0));
+        return (status < 0 ? "thermal status unknown" : "thermal status " + status)
+                + (Float.isNaN(headroom) ? "" : String.format(Locale.ROOT, ", headroom %.2f", headroom))
+                + (Float.isNaN(batteryC) ? ", battery temperature unknown" : String.format(Locale.ROOT, ", battery %.1f C", batteryC))
+                + (level < 0 ? "" : ", battery " + level + "%") + (charging ? ", charging" : "") + "; " + job.status;
+    }
+
+    /** Every 5 s while compiling: the heat rule, and the compilers stopped or let go on by it (warm: two run). */
+    private void watchHeat() {
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        long saidQuiet = 0;
+        try {
+            while (!Thread.currentThread().isInterrupted()) {
+                Thread.sleep(5000);
+                try {
+                    int status = Build.VERSION.SDK_INT >= 29 ? pm.getCurrentThermalStatus() : 0;
+                    float headroom = Float.NaN;
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        try { headroom = pm.getThermalHeadroom(0); } catch (RuntimeException ignored) { }
+                    }
+                    Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+                    int level = battery == null ? 100 : battery.getIntExtra(BatteryManager.EXTRA_LEVEL, 100) * 100
+                            / Math.max(1, battery.getIntExtra(BatteryManager.EXTRA_SCALE, 100));
+                    boolean charging = battery != null && battery.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0;
+                    float batteryC = batteryCelsius(battery == null ? 0 : battery.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0));
+                    job.batteryC = batteryC;
+                    String reading = "thermal status " + status
+                            + (Float.isNaN(headroom) ? "" : String.format(Locale.ROOT, ", headroom %.2f", headroom))
+                            + (Float.isNaN(batteryC) ? "" : String.format(Locale.ROOT, ", battery %.1f C", batteryC))
+                            + ", battery " + level + "%" + (charging ? ", charging" : "");
+                    String was = job.status, want = heatState(was, status, headroom, batteryC, level, charging);
+                    if (!want.equals(was)) {
+                        say("heat: " + want + " (" + reading + ")");
+                        job.status = want;
+                        note();
+                        changed();
+                    }
+                    List<Process> ps;
+                    synchronized (running) { ps = new ArrayList<>(running); }
+                    int allowed = want.startsWith("paused") ? 0 : want.equals("warm") ? 2 : Integer.MAX_VALUE;
+                    for (int i = 0; i < ps.size(); i++)  // (the extra ones stopped, the rest go on)
+                        signalTree(ps.get(i), i < allowed ? 18 : 19);
+                    long now = System.currentTimeMillis();
+                    if (now - job.lastLine >= QUIET_MS && now - saidQuiet >= QUIET_MS * 5) {
+                        saidQuiet = now;
+                        say("heat: " + reading + "; " + memLine(BuilderTools.readText(new File("/proc/meminfo"))));
+                    }
+                } catch (RuntimeException e) {
+                    say("heat check failed (" + e + "): the build goes on");
+                    List<Process> ps;
+                    synchronized (running) { ps = new ArrayList<>(running); }
+                    for (Process p : ps) signalTree(p, 18);
+                }
+            }
+        } catch (InterruptedException ignored) {
+        }
+    }
+
+    static String memLine(String meminfo) {
+        return "memory available " + kb(meminfo, "MemAvailable:") / 1024 + " MB, swap free " + kb(meminfo, "SwapFree:") / 1024 + " MB";
+    }
+
+    static long kb(String text, String name) {
+        for (String line : text.split("\n")) {
+            if (!line.startsWith(name)) continue;
+            String[] w = line.substring(name.length()).trim().split("\\s+");
+            try {
+                return Long.parseLong(w[0]);
+            } catch (RuntimeException e) {
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    /** A signal to a process and everything it started. */
+    private static void signalTree(Process p, int signal) {
+        int root = pidOf(p);
+        if (root <= 0) {
+            if (signal == 9) p.destroyForcibly();
+            return;
+        }
+        List<Integer> all = new ArrayList<>();
+        Map<Integer, List<Integer>> children = new HashMap<>();
+        File[] procs = new File("/proc").listFiles();
+        if (procs != null)
+            for (File d : procs) {
+                int pid;
+                try { pid = Integer.parseInt(d.getName()); } catch (NumberFormatException e) { continue; }
+                String stat = BuilderTools.readText(new File(d, "stat"));
+                int close = stat.lastIndexOf(')');
+                if (close < 0 || close + 2 > stat.length()) continue;
+                String[] f = stat.substring(close + 2).split(" ");
+                try { children.computeIfAbsent(Integer.parseInt(f[1]), k -> new ArrayList<>()).add(pid); } catch (RuntimeException ignored) { }
+            }
+        ArrayDeque<Integer> todo = new ArrayDeque<>();
+        todo.add(root);
+        while (!todo.isEmpty()) {
+            int pid = todo.poll();
+            all.add(pid);
+            List<Integer> k = children.get(pid);
+            if (k != null) todo.addAll(k);
+        }
+        if (signal == 18) java.util.Collections.reverse(all);
+        for (int pid : all) android.os.Process.sendSignal(pid, signal);
+    }
+
+    private static int pidOf(Process p) {
+        Matcher m = Pattern.compile("pid=(\\d+)").matcher(String.valueOf(p));
+        if (m.find()) return Integer.parseInt(m.group(1));
+        try {
+            java.lang.reflect.Field f = p.getClass().getDeclaredField("pid");
+            f.setAccessible(true);
+            return f.getInt(p);
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    // ---- the notification
+    private void startForegroundNote() {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm != null && Build.VERSION.SDK_INT >= 26 && nm.getNotificationChannel(CHANNEL) == null)
+            nm.createNotificationChannel(new NotificationChannel(CHANNEL, Look.L("Armar el código del juego", "Build the game's code"),
+                    NotificationManager.IMPORTANCE_LOW));
+        if (Build.VERSION.SDK_INT >= 29)
+            startForeground(NOTE, notification(false), Build.VERSION.SDK_INT >= 34 ? ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC : 0);
+        else
+            startForeground(NOTE, notification(false));
+    }
+
+    private void note() {
+        long now = System.currentTimeMillis();
+        if (now - lastNote < 1000) return;
+        lastNote = now;
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm != null && job.active()) nm.notify(NOTE, notification(false));
+    }
+
+    private Notification notification(boolean ended) {
+        Intent open = new Intent(this, NfscActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        PendingIntent pi = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
+        b.setSmallIcon(R.mipmap.ic_launcher).setContentIntent(pi).setOnlyAlertOnce(true);
+        if (ended) {
+            boolean ok = job.status.equals("done");
+            b.setContentTitle(ok ? Look.L("El código del juego está listo", "The game's code is ready")
+                                 : Look.L("No se pudo armar el código del juego", "The game's code couldn't be built"))
+             .setContentText(ok ? Look.L("Tocá para jugar.", "Tap to play.") : Look.L("Tocá para ver por qué.", "Tap to see why."))
+             .setAutoCancel(true);
+            return b.build();
+        }
+        int percent = BuilderText.percent(job);
+        b.setContentTitle(Look.L("Armando el código del juego", "Building the game's code"))
+         .setContentText(BuilderText.status(job))
+         .setOngoing(true)
+         .setProgress(100, Math.max(0, percent), percent < 0);
+        Intent stop = new Intent(this, BuilderService.class).setAction(ACTION_CANCEL);
+        b.addAction(new Notification.Action.Builder(null, Look.L("Cancelar", "Cancel"), Build.VERSION.SDK_INT >= 26
+                ? PendingIntent.getForegroundService(this, 1, stop, PendingIntent.FLAG_IMMUTABLE)
+                : PendingIntent.getService(this, 1, stop, PendingIntent.FLAG_IMMUTABLE)).build());
+        return b.build();
+    }
+}
