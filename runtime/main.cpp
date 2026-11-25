@@ -732,6 +732,12 @@ int main(int argc, char** argv)
     {
         const char* force = std::getenv("NFSMW_WHATS_NEW");
         bool show = force && *force ? force[0] == '1' : version::ShowWhatsNew(versionChange, ui::WhatsNewEntry());
+#ifdef __ANDROID__
+        // (CHANGELOG.md's note is SpeedBreaker: Carbon's, for its PC and Mac versions: the Android app's changes are in
+        // its own release notes.)
+        if (!(force && *force))
+            show = false;
+#endif
         if (show)
             ui::ShowWhatsNew(report::Version());
     }
