@@ -28,16 +28,24 @@
 // The objects: FEObject (+0x10 name hash, +0x18 type, 5 a group with its
 // children's list at +0x5C, +0x1C flags, +0x20 render context, +0x2C data),
 // lists of vptr, count, head, tail; nodes vptr, next, prev (FEMinList /
-// FEMinNode on the 360). A package (FENode: +0xC its name) keeps its objects
-// at +0x50. A cached render (112 bytes): +0x18 its polygons (a bTList: next,
+// FEMinNode on the 360). A package (FENode: +0xC its name, "HUD_SingleRace.fng";
+// +0x38 its path) keeps its objects' list at +0x44 (MW's GameCube layout has
+// it at +0x50: the 360's lists start with their vptr). A cached render (112 bytes): +0x18 its polygons (a bTList: next,
 // prev), +0x30 the matrix it was drawn with; a polygon's four vertices, 16
 // bytes apart from +0x10, already in FE px.
 #include <stdafx.h>
 #include <game/hud_layout.h>
 #include <game/ultrawide.h>
+#include <cpu/guest_time.h>
 #include <kernel/function.h>
+#ifdef __ANDROID__
+#include <port/port_settings.h>
+#endif
 
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -74,7 +82,8 @@ namespace
         memcpy(&b, &f, 4);
         W32(a, b);
     }
-    bool Ptr(uint32_t a) { return a >= 0x40000000u && a < 0xA0000000u; }
+    // A guest pointer worth following (the whole 4 GB are mapped: game/kernel's heaps reach 0xBFFFFFFF).
+    bool Ptr(uint32_t a) { return a >= 0x00100000u && a < 0xFFFF0000u; }
     std::string Str(uint32_t a)
     {
         std::string s;
@@ -104,6 +113,22 @@ namespace
     }
 
     constexpr uint32_t kDirty = 0x02000000u;      // FF_Dirty
+    constexpr uint32_t kPackageObjects = 0x44;     // a package's top-level objects (FEMinList: vptr, count, head, tail)
+    constexpr uint32_t kMapOrigin = 0x82C7A79C;    // the minimap's roads: where on the screen (sub_822F02E0)
+    constexpr uint32_t kMapRenderer = 0x82C6484C;  // the minimap's renderer (RenderObject's 0x4E0C9902 and the roads)
+    // Development: NFSC_HUD_MAPUNIT="ix,iy,rx,ry", the icons' and the roads' units a FE px (1,1,1,1).
+    float MapUnit(int axis)
+    {
+        static float u[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        static bool read = false;
+        if (!read)
+        {
+            read = true;
+            if (const char* v = std::getenv("NFSC_HUD_MAPUNIT"))
+                sscanf(v, "%f,%f,%f,%f", &u[0], &u[1], &u[2], &u[3]);
+        }
+        return u[axis & 3];
+    }
     constexpr uint32_t kScreenHalfY = 0x82B74494;  // the renderer's screen centre y (240.0); x is 320
     constexpr int kMaxObjects = 4096;
 
@@ -122,7 +147,7 @@ namespace
         { "laps", "VUELTAS Y TIEMPO", "LAPS AND TIME" },
         { "leader", "CORREDORES", "RACERS" },
         { "heat", "NIVEL DE BÚSQUEDA", "HEAT LEVEL" },
-        { "busted", "ARRESTO / ESCAPE", "BUSTED / EVADE" },
+        { "busted", "PERSECUCIÓN", "PURSUIT" },
         { "message", "MENSAJES", "MESSAGES" },
         { "milestone", "OBJETIVOS", "MILESTONES" },
         { "crew", "COMPAÑERO", "WINGMAN" },
@@ -144,21 +169,86 @@ namespace
             return;
         done = true;
         auto add = [](const char* name, int part) { s_hashParts.push_back({ HashUpper(name), part }); };
+        auto hash = [](uint32_t h, int part) { s_hashParts.push_back({ h, part }); };
         using namespace game::hud;
-        add("GaugeCluster", kTach);
-        add("SpeedometerGroup", kTach);
-        add("Speedbreaker_Meter_Group", kNitro);
-        add("RaceInformationGroup", kLaps);
-        add("POSITION_GROUP", kPosition);
-        add("LeaderBoardGroup", kLeader);
-        add("321_GO_GROUP", kMessage);
-        add("MILESTONE_INFO_GROUP", kMilestone);
-        add("INFRACTIONS_HEADER_GROUP", kMilestone);
+        // HUD_SingleRace.fng (the race's and the city's HUD) as the game builds it: five objects at the top, the
+        // parts inside them (names from Most Wanted's HUD where the hash is the same, else by where it draws).
+        //   FB3B0BD0 the centre: AB9C1D4D its messages (the countdown, 321_GO_GROUP, among them)
+        //   1603009E the left: the minimap (its disc, rings and halves) and, at its top, the pursuit's icons
+        //   00A1A862 the minimap's icons (68 of them, put on the map by the game's code)
+        //   5D0101F1 the right: 5C7A5C8A's groups (laps and time, the racers, the gauges...), the second meter
+        add("RaceInformationGroup", kLaps);   // B1C5ED0D
+        add("LeaderBoardGroup", kLeader);     // 5ED609A1
+        hash(0xAB8A0643u, kTach);             // the gauges: tachometer, speed, gear (SpeedometerGroup 941FFF09 in it)
+        hash(0x3A163857u, kNitro);            // the nitrous meter
+        hash(0xE44B5D54u, kNitro);            // the Speedbreaker meter
+        hash(0xAB9C1D4Du, kMessage);          // the centre's messages and the countdown
+        hash(0xC46A80A9u, kHeat);             // the heat meter: the two arcs round the minimap, the flame and its level
+        hash(0x3345911Du, kBusted);           // the pursuit's icons, top left
+        hash(0x3B1B624Au, kBusted);
+        hash(0x2B63BED6u, kBusted);
+        hash(0x9F569138u, kBusted);
+        // Not the minimap: its disc, rings and icons (6CD0C4B8, 40CDC515, F2A54430, 00A1A862) move, but its roads
+        // are drawn by the game's own code elsewhere (not a front-end object: they stayed where they were), and
+        // the icons drawn by code (0x572181E6, sub_8235C178) go by 0x82C7A79C.
+    }
+
+    // Development: hud_parts.txt beside nfsc-port.ini, lines "<hash in hex, or an object's name> <part key>"
+    // (a key not a part's: left out), looked at again every few seconds: taken before the table.
+    std::vector<HashPart> s_fileParts;
+    bool ReadPartsFile()
+    {
+#ifdef __ANDROID__
+        static std::filesystem::file_time_type seen{};
+        static bool had = false;
+        std::error_code ec;
+        const auto path = port::DataDir() / "hud_parts.txt";
+        const auto t = std::filesystem::last_write_time(path, ec);
+        if (ec)
+        {
+            const bool changed = had;
+            had = false;
+            s_fileParts.clear();
+            return changed;
+        }
+        if (had && t == seen)
+            return false;
+        had = true;
+        seen = t;
+        s_fileParts.clear();
+        std::ifstream in(path);
+        std::string line;
+        while (std::getline(in, line))
+        {
+            std::istringstream l(line);
+            std::string what, key;
+            if (!(l >> what >> key) || what[0] == '#')
+                continue;
+            uint32_t hash = 0;
+            const bool hex = what.size() == 8 && what.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos;
+            hash = hex ? uint32_t(std::stoul(what, nullptr, 16)) : HashUpper(what.c_str());
+            int part = -2;
+            for (int p = 0; p < kPartCount; p++)
+                if (key == kParts[p].key)
+                    part = p;
+            if (key == "none")
+                part = -1;
+            if (part != -2)
+                s_fileParts.push_back({ hash, part });
+        }
+        fprintf(stderr, "[hud] hud_parts.txt: %zu objects\n", s_fileParts.size());
+        return true;
+#else
+        return false;
+#endif
     }
 
     int PartOfHash(uint32_t hash)
     {
         Table();
+        for (const HashPart& h : s_fileParts)
+            if (h.hash == hash)
+                return h.part;
         for (const HashPart& h : s_hashParts)
             if (h.hash == hash)
                 return h.part;
@@ -173,13 +263,14 @@ namespace
     // --- The game's render thread ------------------------------------------
     struct ObjInfo
     {
-        int part;  // -1: not one of ours (still drawn as the game does)
-        int top;   // its top-level object's index in s_tops
+        int part;     // -1: not one of ours (still drawn as the game does)
+        int tops[4];  // NFSC_HUD_DUMP: it and its ancestors down to depth 3, as indices in s_tops (-1 none)
     };
     struct Top
     {
         uint32_t object, hash;
-        int part;
+        int part;   // the part it is the root of (-1 none)
+        int depth;
     };
     std::vector<Top> s_tops;
     uint32_t s_pkg = 0;             // the package drawn now (PrepForPackage)
@@ -208,6 +299,7 @@ namespace
     Box s_drawn[kPartCount];
     std::vector<Box> s_topDrawn;  // NFSC_HUD_DUMP: each top-level object's, logged every few seconds
     int s_curPart = -1;  // RenderObject's part (its object's polygons after it)
+    uint32_t s_rendersSince = 0;  // the HUD's objects drawn since its boxes were last published
     float s_halfY = 240.0f;
 
     // --- Shared with the port and the renderer -------------------------------
@@ -241,36 +333,42 @@ namespace
             float px = 0, py = 0, sx = 0, sy = 0;
             if (Ptr(data))
                 px = F32(data + 0x1C), py = F32(data + 0x20), sx = F32(data + 0x38), sy = F32(data + 0x3C);
-            const int part = depth == 0 ? PartOfHash(hash) : -1;
+            const int part = PartOfHash(hash);
             fprintf(stderr, "[hud] %*s%08X '%s' type %u flags %08X rc %u pos %.1f %.1f size %.2f %.2f%s%s\n", depth * 2, "", hash,
                 Str(U32(o + 0x14)).c_str(), type, flags, U16(o + 0x20), px, py, sx, sy,
                 type == 5 ? std::format(" children {}", U32(o + 0x5C + 4)).c_str() : "",
                 part >= 0 ? std::format(" -> {}", kParts[part].key).c_str() : "");
-            if (type == 5 && depth < (Dump() ? 3 : 0))
+            if (type == 5 && depth < (Dump() ? 4 : 0))
                 DumpObjects(o + 0x5C, depth + 1, budget);
             o = U32(o + 4);
         }
     }
 
-    void MapTree(uint32_t list, int part, int top, int depth)
+    // A part is the object (a group, at any depth: Carbon's HUD has a few groups at the top holding the rest)
+    // whose name is in the table, and everything under it; the nearest such object up the tree decides.
+    void MapTree(uint32_t list, int part, const int (&chain)[4], int depth)
     {
         uint32_t n = U32(list + 4), o = U32(list + 8);
         for (uint32_t i = 0; i < n && i < 512 && Ptr(o) && s_byObject.size() < kMaxObjects; i++)
         {
-            int p = part, t = top;
-            if (depth == 0)
+            const uint32_t hash = U32(o + 0x10);
+            int p = part, root = -1;
+            if (p < 0 && (root = PartOfHash(hash)) >= 0)
             {
-                const uint32_t hash = U32(o + 0x10);
-                p = PartOfHash(hash);
-                t = int(s_tops.size());
-                s_tops.push_back({ o, hash, p });
+                p = root;
                 const uint32_t data = U32(o + 0x2C);
-                if (p >= 0 && Ptr(data))
+                if (Ptr(data))
                     s_topByData[data] = p;
             }
-            s_byObject[o] = { p, t };
+            int c[4] = { chain[0], chain[1], chain[2], chain[3] };
+            if (depth <= 3)
+            {
+                c[depth] = int(s_tops.size());
+                s_tops.push_back({ o, hash, root, depth });
+            }
+            s_byObject[o] = { p, { c[0], c[1], c[2], c[3] } };
             if (U32(o + 0x18) == 5 && depth < 8)
-                MapTree(o + 0x5C, p, t, depth + 1);
+                MapTree(o + 0x5C, p, c, depth + 1);
             o = U32(o + 4);
         }
     }
@@ -279,7 +377,7 @@ namespace
     // objects come and go with the race's mode).
     void Map(uint32_t pkg)
     {
-        const uint32_t count = U32(pkg + 0x50 + 4);
+        const uint32_t count = U32(pkg + kPackageObjects + 4);
         if (pkg == s_hudPkg && count == s_hudCount && s_frame % 240 != 0)
             return;
         const bool fresh = pkg != s_hudPkg;
@@ -288,7 +386,7 @@ namespace
         s_byObject.clear();
         s_topByData.clear();
         s_tops.clear();
-        MapTree(pkg + 0x50, -1, -1, 0);
+        MapTree(pkg + kPackageObjects, -1, { -1, -1, -1, -1 }, 0);
         s_topDrawn.assign(s_tops.size(), Box{});
         if (fresh)
         {
@@ -299,7 +397,7 @@ namespace
                 fprintf(stderr, "[hud] package %08X '%s': %u top-level objects, %zu in all\n", pkg, Str(U32(pkg + 0xC)).c_str(), count,
                     s_byObject.size());
                 int budget = Dump() ? 600 : 80;
-                DumpObjects(pkg + 0x50, 0, budget);
+                DumpObjects(pkg + kPackageObjects, 0, budget);
             }
         }
     }
@@ -307,13 +405,27 @@ namespace
     // The HUD's frame begins (its package is drawn next): last frame's boxes published, this frame's places taken.
     void HudFrame(uint32_t pkg)
     {
+        // The package's callback comes more than once a frame (its draws between two of them, or none): a frame's
+        // boxes are published when some of its objects were drawn since the last time and a few ms have gone by.
+        static uint64_t lastUs = 0;
+        static uint32_t calls = 0;
+        calls++;
+        const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        if (s_frame > 0 && (s_rendersSince == 0 || us - lastUs < 4000))
+            return;
+        lastUs = us;
+        s_rendersSince = 0;
         s_frame++;
+        if (Dump() && s_frame % 600 == 0)
+            fprintf(stderr, "[hud] the package's callback: %u calls in %llu frames\n", calls, (unsigned long long)s_frame);
+        if (s_frame % 150 == 1 && ReadPartsFile())
+            s_hudPkg = 0;  // (mapped again below)
         if (Dump() && s_frame % 150 == 0)
         {
             std::string line = std::format("[hud] boxes, frame {}:", s_frame);
             for (size_t i = 0; i < s_tops.size() && i < s_topDrawn.size(); i++)
-                if (!s_topDrawn[i].Empty())
-                    line += std::format(" {:08X}{}[{:.0f} {:.0f} {:.0f} {:.0f}]", s_tops[i].hash,
+                if (!s_topDrawn[i].Empty() && U32(s_tops[i].object + 0x18) == 5 && s_tops[i].hash != 0xFFFFFFFFu)
+                    line += std::format(" {}{:08X}{}[{:.0f} {:.0f} {:.0f} {:.0f}]", std::string(size_t(s_tops[i].depth), '.'), s_tops[i].hash,
                         s_tops[i].part >= 0 ? std::string("=") + kParts[s_tops[i].part].key : std::string(), s_topDrawn[i].x0,
                         s_topDrawn[i].y0, s_topDrawn[i].x1, s_topDrawn[i].y1);
             fprintf(stderr, "%s\n", line.c_str());
@@ -347,7 +459,7 @@ namespace
                     s_moved[moved++] = { (b.x0 / 320.0f - 1.0f) * fx, (b.x1 / 320.0f - 1.0f) * fx, (1.0f - b.y1 / s_halfY) * fy,
                         (1.0f - b.y0 / s_halfY) * fy };
             }
-            st.now = s_lastShownMs[p] && now - s_lastShownMs[p] < 500;
+            st.now = !s_drawn[p].Empty();  // (in this frame: the editor's "not up now")
             s_drawn[p] = {};
             // The anchor: the part's box centre where the game puts it.
             if (st.seen)
@@ -371,7 +483,7 @@ namespace
     }
 
     // A part's polygons as drawn: its object's cached render.
-    void AddPolygons(uint32_t object, int part, int top)
+    void AddPolygons(uint32_t object, int part, const int* tops)
     {
         const uint32_t cached = U32(object + 0x58);
         if (!Ptr(cached))
@@ -379,6 +491,19 @@ namespace
         const uint32_t head = cached + 0x18;
         uint32_t n = U32(head);
         for (int i = 0; i < 128 && Ptr(n) && n != head; i++, n = U32(n))
+        {
+            // Not a polygon that shows: clear (its four colours' alpha, the low byte, 0) or parked off the screen
+            // (the minimap's spare icons wait below it): the part's box is what the player sees.
+            bool clear = true;
+            float cx = 0, cy = 0;
+            for (int v = 0; v < 4; v++)
+            {
+                clear = clear && (U32(n + 0x90 + v * 4) & 0xFF) == 0;
+                cx += F32(n + 0x10 + v * 16) * 0.25f;
+                cy += F32(n + 0x14 + v * 16) * 0.25f;
+            }
+            if (clear || !std::isfinite(cx) || !std::isfinite(cy) || cx < -220.0f || cx > 860.0f || cy < -40.0f || cy > 520.0f)
+                continue;
             for (int v = 0; v < 4; v++)
             {
                 const float x = F32(n + 0x10 + v * 16), y = F32(n + 0x14 + v * 16);
@@ -386,10 +511,12 @@ namespace
                 {
                     if (part >= 0)
                         s_drawn[part].Add(x, y);
-                    if (top >= 0 && size_t(top) < s_topDrawn.size())
-                        s_topDrawn[top].Add(x, y);
+                    for (int k = 0; k < 4; k++)
+                        if (tops[k] >= 0 && size_t(tops[k]) < s_topDrawn.size())
+                            s_topDrawn[tops[k]].Add(x, y);
                 }
             }
+        }
     }
 
     void DumpRender(uint32_t object, int part)
@@ -426,17 +553,30 @@ PPC_FUNC(sub_822FCBE8)
     if (pkg != s_pkg)
     {
         s_pkg = pkg;
-        static std::unordered_map<uint32_t, bool> hud;
+        // Each package's verdict, with its top-level count then (one not the HUD is looked at again when it changes:
+        // a package's objects can come after its first frame).
+        static std::unordered_map<uint32_t, std::pair<bool, uint32_t>> hud;
         auto it = hud.find(pkg);
-        if (it == hud.end())
+        if (it == hud.end() || (!it->second.first && Ptr(pkg) && U32(pkg + kPackageObjects + 4) != it->second.second))
         {
             const std::string name = Ptr(pkg) ? Str(U32(pkg + 0xC)) : std::string();
-            const bool is = IsHudPackage(name);
+            bool is = IsHudPackage(name);
+            if (!is && Ptr(pkg))
+            {
+                // (The packages' names aren't kept: the HUD is the one with two of its parts' objects at the top.)
+                int known = 0;
+                uint32_t n = U32(pkg + kPackageObjects + 4), o = U32(pkg + kPackageObjects + 8);
+                for (uint32_t i = 0; i < n && i < 256 && Ptr(o); i++, o = U32(o + 4))
+                    known += PartOfHash(U32(o + 0x10)) >= 0;
+                is = known >= 2;
+            }
+            const bool again = it != hud.end();  // (looked at again: logged only if it is the HUD now)
             if (hud.size() > 512)
                 hud.clear();
-            it = hud.emplace(pkg, is).first;
+            hud[pkg] = { is, Ptr(pkg) ? U32(pkg + kPackageObjects + 4) : 0u };
+            it = hud.find(pkg);
             static int logged = 0;
-            if (logged++ < 64)
+            if ((!again || is) && logged++ < 64)
             {
                 std::string raw;
                 for (int i = 0; Dump() && i < 32 && Ptr(pkg); i++)
@@ -450,11 +590,11 @@ PPC_FUNC(sub_822FCBE8)
                 if (Dump() && Ptr(pkg))
                 {
                     int budget = 30;
-                    DumpObjects(pkg + 0x50, 0, budget);
+                    DumpObjects(pkg + kPackageObjects, 0, budget);
                 }
             }
         }
-        s_inHud = it->second;
+        s_inHud = it->second.first;
     }
     if (s_inHud)
         HudFrame(pkg);
@@ -463,19 +603,24 @@ PPC_FUNC(sub_822FCBE8)
 // cFEngRender::RenderObject: r4 the object.
 PPC_FUNC(sub_82307378)
 {
-    if (!s_inHud)
-    {
-        __imp__sub_82307378(ctx, base);
-        return;
-    }
     const uint32_t object = ctx.r4.u32;
-    auto it = s_byObject.find(object);
-    if (it == s_byObject.end())
+    // (The minimap's code-drawn objects are the minimap's wherever they are found: in another package too.)
+    const uint32_t hash0 = U32(object + 0x10);
+    const bool mapCoded = hash0 == 0x603EEB61u || hash0 == 0x666CDECBu || hash0 == 0x4E0C9902u;
+    if (!s_inHud && !mapCoded)
     {
         __imp__sub_82307378(ctx, base);
         return;
     }
-    const int part = it->second.part, top = it->second.top;
+    static const ObjInfo kMapObject{ game::hud::kMinimap, { -1, -1, -1, -1 } };
+    auto it = s_byObject.find(object);
+    const ObjInfo* info = it != s_byObject.end() ? &it->second : mapCoded ? &kMapObject : nullptr;
+    if (!info)
+    {
+        __imp__sub_82307378(ctx, base);
+        return;
+    }
+    const int part = info->part;
     if (part < 0 && !Dump())
     {
         __imp__sub_82307378(ctx, base);
@@ -488,13 +633,63 @@ PPC_FUNC(sub_82307378)
     if (dirty)
         W32(object + 0x1C, flags | kDirty);
     s_curPart = part;
+    s_rendersSince++;
+    // The minimap's roads are drawn by the game's own code (RenderObject's special objects, sub_822F1B10 through
+    // sub_822F02E0), from the map's place on the screen at 0x82C7A79C (x, y; FE px): moved with the part while
+    // they draw (the part's size isn't theirs: the editor keeps the minimap at 100 %).
+    const uint32_t hash = U32(object + 0x10);
+    const bool coded = hash == 0x603EEB61u || hash == 0x666CDECBu || hash == 0x4E0C9902u || hash == 0x572181E6u;
+    float mapX = 0, mapY = 0;
+    const bool shiftMap = coded && part >= 0 && (s_live[part].dx != 0.0f || s_live[part].dy != 0.0f);
+    // The roads (0x4E0C9902: sub_822F1CC8 draws the minimap renderer's meshes through the matrix at its +80; the
+    // renderer at 0x82C6484C): that matrix's translation moved with the part too.
+    uint32_t roads = 0;
+    float roadX = 0, roadY = 0;
+    if (hash == 0x4E0C9902u)
+    {
+        const uint32_t r = U32(kMapRenderer);
+        if (Ptr(r))
+        {
+            static int logged = 0;
+            if (Dump() && logged++ < 3)
+            {
+                std::string line = "[hud] the minimap's roads' matrix:";
+                for (int i = 0; i < 20; i++)
+                    line += std::format(" {:.3f}", F32(r + 80 + i * 4));
+                fprintf(stderr, "%s\n", line.c_str());
+            }
+            if (shiftMap)
+            {
+                roads = r + 80;
+                roadX = F32(roads + 48), roadY = F32(roads + 52);
+                WF32(roads + 48, roadX + s_live[part].dx * MapUnit(2));
+                WF32(roads + 52, roadY + s_live[part].dy * MapUnit(3));
+            }
+        }
+    }
+    if (shiftMap && !roads)
+    {
+        mapX = F32(kMapOrigin), mapY = F32(kMapOrigin + 4);
+        WF32(kMapOrigin, mapX + s_live[part].dx * MapUnit(0));
+        WF32(kMapOrigin + 4, mapY + s_live[part].dy * MapUnit(1));
+    }
     __imp__sub_82307378(ctx, base);
+    if (roads)
+    {
+        WF32(roads + 48, roadX);
+        WF32(roads + 52, roadY);
+    }
+    else if (shiftMap)
+    {
+        WF32(kMapOrigin, mapX);
+        WF32(kMapOrigin + 4, mapY);
+    }
     s_curPart = -1;
     if (dirty)
         W32(object + 0x1C, U32(object + 0x1C) & ~kDirty);
-    // (Hidden by the game: flags 8 or 4, nothing drawn.)
-    if (!(flags & 0xC))
-        AddPolygons(object, part, top);
+    // (Hidden by the game: flags 8 or 4, nothing drawn; the code-drawn ones have no polygons of ours.)
+    if (!(flags & 0xC) && !coded)
+        AddPolygons(object, part, info->tops);
     DumpRender(object, part);
 }
 
@@ -542,12 +737,13 @@ namespace game::hud
 
     void Parts(PartState (&out)[kPartCount])
     {
+        // (Frozen under our screens, the game's last frame is what is up.)
+        const bool up = Shown() || guesttime::Suspended();
         std::lock_guard lock(s_mutex);
-        const uint64_t now = NowMs();
         for (int p = 0; p < kPartCount; p++)
         {
             out[p] = s_state[p];
-            out[p].now = s_lastShownMs[p] && now - s_lastShownMs[p] < 500;
+            out[p].now = out[p].now && up;
         }
     }
 

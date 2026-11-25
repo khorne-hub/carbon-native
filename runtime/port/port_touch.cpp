@@ -100,7 +100,8 @@ namespace port::touch
                 { "camera", Kind::Button, "CÁMARA", "CAMERA", 0.945f, 0.10f, 0.7f, kRB },
                 { "pause", Kind::Button, "PAUSA", "PAUSE", 0.50f, 0.08f, 0.7f, kStart, false, true, 1.0f, kBoth },
                 { "engage", Kind::Button, "EVENTO", "EVENT", 0.385f, 0.08f, 0.7f, kUp },
-                { "crew", Kind::Button, "EQUIPO", "CREW", 0.565f, 0.24f, 0.8f, kY },
+                // (Shown since 2026-11-25, in the top row: below it, on 4:3, it sat on the game's mirror.)
+                { "crew", Kind::Button, "EQUIPO", "CREW", 0.27f, 0.08f, 0.7f, kY },
                 { "map", Kind::Button, "MAPA", "MAP", 0.055f, 0.10f, 0.7f, kLeft, false, false },
                 { "reset", Kind::Button, "REINICIAR", "RESET", 0.615f, 0.08f, 0.7f, kBack, false, false },
                 { "shiftup", Kind::Button, "CAMBIO +", "SHIFT +", 0.615f, 0.58f, 0.75f, kRsUp, false, false },
@@ -216,8 +217,15 @@ namespace port::touch
             int part;
             float dx, dy, k;
         };
+        //   4:3 (the Anbernic; up to 1.6): the tachometer (under the gas pedal) at 75 % to the right edge between
+        //   NITRO and the gas; its two meters (under the gas) above the brake.
+        //   Wider (the Moto's 20:9, the Galaxy's 19.5:9, 16:9): the tachometer (under the brake) at 75 % in the gap
+        //   between the two pedals, its meters above it.
         constexpr HudDefault kHudDefaults[] = {
-            { 0.0f, 1.0f, hud::kTach, 0.0f, 0.0f, 1.0f },
+            { 1.0f, 1.6f, hud::kTach, 64.0f, -152.0f, 0.75f },
+            { 1.0f, 1.6f, hud::kNitro, -63.0f, -73.0f, 1.0f },
+            { 1.6f, 4.0f, hud::kTach, 29.0f, -30.0f, 0.75f },
+            { 1.6f, 4.0f, hud::kNitro, 41.0f, -67.0f, 1.0f },
         };
 #endif
 
@@ -721,8 +729,29 @@ namespace port::touch
         {
             HudPlaces p{};
 #if SB_GAME_CARBON
-            for (const HudDefault& d : kHudDefaults)
-                if (aspect >= d.lo && aspect < d.hi && d.part < kHudParts)
+            // Development: hud_defaults.txt beside nfsc-port.ini ("lo hi part dx dy size" lines) instead of the table.
+            std::vector<HudDefault> defs(std::begin(kHudDefaults), std::end(kHudDefaults));
+            if (std::ifstream in(DataDir() / "hud_defaults.txt"); in)
+            {
+                defs.clear();
+                std::string line;
+                while (std::getline(in, line))
+                {
+                    std::istringstream l(line);
+                    HudDefault d{};
+                    std::string key;
+                    if (!(l >> d.lo >> d.hi >> key >> d.dx >> d.dy >> d.k))
+                        continue;
+                    d.part = -1;
+                    for (int i = 0; i < kHudParts; i++)
+                        if (key == hud::Key(i))
+                            d.part = i;
+                    if (d.part >= 0)
+                        defs.push_back(d);
+                }
+            }
+            for (const HudDefault& d : defs)
+                if (aspect >= d.lo && aspect < d.hi && d.part >= 0 && d.part < kHudParts)
                 {
                     p[d.part].dx = d.dx;
                     p[d.part].dy = d.dy;
@@ -765,9 +794,24 @@ namespace port::touch
         }
 
         // A part changed in the editor: the game draws it so from its next frame (HudPreviewRuns lets it run a moment).
-        void HudSet(int part, const HudPlace& at)
+        // A part the editor sizes (the minimap's roads are drawn by the game's own code at their size: it moves only).
+        bool HudSizable(int part)
         {
-            if (part < 0 || part >= kHudParts || s_hud[part] == at)
+#if SB_GAME_CARBON
+            return part != hud::kMinimap;
+#else
+            (void)part;
+            return true;
+#endif
+        }
+
+        void HudSet(int part, HudPlace at)
+        {
+            if (part < 0 || part >= kHudParts)
+                return;
+            if (!HudSizable(part))
+                at.k = 1.0f;
+            if (s_hud[part] == at)
                 return;
             s_hud[part] = at;
             s_hudSaved[s_hudAspect] = s_hud;
@@ -1345,7 +1389,7 @@ namespace port::touch
                         ImVec2(box[3].x, box[3].y - in), ImVec2(box[4].x + in, box[4].y - in), ImVec2(box[5].x + in, box[5].y) };
                     d->AddPolyline(inner, 6, pal::Alpha(pal::HALO, 0.30f * alpha), ImDrawFlags_Closed, 6.0f * s);
                 }
-                NeonPolyline(d, box, 6, true, pal::NEON, (held ? 3.2f : 2.2f) * s, alpha, true);
+                NeonPolyline(d, box, 6, true, held ? pal::Mix(pal::NEON, pal::NEON_CORE, 0.35f) : pal::NEON, 2.2f * s, alpha, true);
                 // Segments along the bottom edge, from the centre outwards (lit while held).
                 for (int k = 0; k < 5; k++)
                 {
@@ -1371,7 +1415,7 @@ namespace port::touch
             const float cut = 10 * s;
             const ImVec2 box[6] = { ImVec2(a.x + cut, a.y), ImVec2(b.x, a.y), ImVec2(b.x, b.y - cut), ImVec2(b.x - cut, b.y), ImVec2(a.x, b.y), ImVec2(a.x, a.y + cut) };
             d->AddConvexPolyFilled(box, 6, pal::Alpha(pal::HALO, 0.14f * alpha));
-            NeonPolyline(d, box, 6, true, pal::NEON, (held ? 2.8f : 2.2f) * s, alpha, true);
+            NeonPolyline(d, box, 6, true, held ? pal::Mix(pal::NEON, pal::NEON_CORE, 0.35f) : pal::NEON, 2.2f * s, alpha, true);
             const float cy = (a.y + b.y) * 0.5f, mid = (a.x + b.x) * 0.5f, half = (b.x - a.x) * 0.5f - 16 * s;
             for (int k = -4; k <= 4; k++)
             {
@@ -1381,6 +1425,28 @@ namespace port::touch
             const float kx = mid + s_steerOut * half;
             d->AddRectFilled(ImVec2(std::min(mid, kx), cy - 3 * s), ImVec2(std::max(mid, kx), cy + 3 * s), pal::Alpha(pal::NEON, 0.7f * alpha));
             NeonLine(d, ImVec2(kx, a.y + 7 * s), ImVec2(kx, b.y - 7 * s), std::fabs(s_steerOut) > 0.85f ? pal::WARM : pal::NEON, 4.0f * s, alpha, true);
+        }
+
+        // A convex outline (clockwise on the screen) moved out by g all round, its corners mitred: the same gap
+        // along every side and chamfer (a pedal's ring when it is pressed grows evenly from the shape).
+        void OffsetOutline(const ImVec2* p, int n, float g, ImVec2* out)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                const ImVec2 a = p[(i + n - 1) % n], o = p[i], b = p[(i + 1) % n];
+                ImVec2 e1(o.x - a.x, o.y - a.y), e2(b.x - o.x, b.y - o.y);
+                const float l1 = std::max(std::hypot(e1.x, e1.y), 1e-3f), l2 = std::max(std::hypot(e2.x, e2.y), 1e-3f);
+                const ImVec2 n1(e1.y / l1, -e1.x / l1), n2(e2.y / l2, -e2.x / l2);  // (outward: clockwise, y down)
+                const float k = g / std::max(1.0f + n1.x * n2.x + n1.y * n2.y, 0.2f);
+                out[i] = ImVec2(o.x + (n1.x + n2.x) * k, o.y + (n1.y + n2.y) * k);
+            }
+        }
+
+        // The outline's left and right x at height y (its chamfers, top left and bottom right, cut in).
+        void ChamferSpan(ImVec2 a, ImVec2 b, float cut, float y, float& x0, float& x1)
+        {
+            x0 = a.x + std::max(0.0f, cut - (y - a.y));
+            x1 = b.x - std::max(0.0f, cut - (b.y - y));
         }
 
         void DrawPedal(ImDrawList* d, const Control& c, float alpha)
@@ -1417,7 +1483,10 @@ namespace port::touch
                 d->AddRectFilledMultiColor(ImVec2(a.x, top), b, pal::Alpha(lit, 0.08f * alpha), pal::Alpha(lit, 0.08f * alpha), pal::Alpha(lit, 0.40f * alpha),
                     pal::Alpha(lit, 0.40f * alpha));
                 d->PopClipRect();
-                NeonLine(d, ImVec2(a.x + 5 * s, top), ImVec2(b.x - 5 * s, top), lit, 2.4f * s, alpha, true);
+                // (Within the outline at that height, the chamfers too: held to the top it was wider on the left.)
+                float x0, x1;
+                ChamferSpan(a, b, cut, top, x0, x1);
+                NeonLine(d, ImVec2(x0 + 5 * s, top), ImVec2(x1 - 5 * s, top), lit, 2.4f * s, alpha, true);
                 if (lever)
                 {
                     // The lever's mark: notches on both sides, so where it stands reads at a glance.
@@ -1434,7 +1503,9 @@ namespace port::touch
                 const float y = a.y + (b.y - a.y) * (0.24f + 0.68f * float(k) / 7.0f);
                 d->AddLine(ImVec2(a.x + 12 * s, y), ImVec2(b.x - 12 * s, y - 5 * s), pal::Alpha(lit, 0.32f * alpha), 1.6f * s);
             }
-            NeonPolyline(d, box, 6, true, lit, (2.2f + 0.8f * f.glow) * s, alpha, true);
+            // Held: brighter, not thicker (a thicker line grew the square corners, top right and bottom left, more
+            // than the chamfered ones: the right tip stood out when pressed).
+            NeonPolyline(d, box, 6, true, pal::Mix(lit, pal::NEON_CORE, 0.35f * f.glow), 2.2f * s, alpha, true);
             // Its sign at the top: chevrons up for the gas, down for the brake.
             const float cx = (a.x + b.x) * 0.5f, w = (b.x - a.x) * 0.24f, y0 = a.y + (b.y - a.y) * 0.12f;
             for (int k = 0; k < 2; k++)
@@ -1447,8 +1518,8 @@ namespace port::touch
             if (f.ripple < 1.0f)
             {
                 const float t = f.ripple, e = 1.0f - (1.0f - t) * (1.0f - t), g = 10 * s * e;
-                ImVec2 out[6] = { ImVec2(box[0].x, box[0].y - g), ImVec2(box[1].x + g, box[1].y - g), ImVec2(box[2].x + g, box[2].y), ImVec2(box[3].x, box[3].y + g),
-                    ImVec2(box[4].x - g, box[4].y + g), ImVec2(box[5].x - g, box[5].y) };
+                ImVec2 out[6];
+                OffsetOutline(box, 6, g, out);
                 NeonPolyline(d, out, 6, true, lit, 2.0f * s, alpha * (1.0f - t) * 0.8f);
             }
         }
@@ -1837,7 +1908,7 @@ namespace port::touch
                 const int p = s_hudSel;
                 const bool picked = p >= 0 && p < kHudParts;
                 HudPlace at = picked ? s_hud[p] : HudPlace{};
-                ImGui::BeginDisabled(!picked);
+                ImGui::BeginDisabled(!picked || !HudSizable(p));
                 if (Button(L("Tamaño -##hk-", "Size -##hk-"), bs) && picked)
                 {
                     at.k = std::max(0.4f, std::round(at.k * 20.0f - 2.0f) / 20.0f);
@@ -1849,6 +1920,8 @@ namespace port::touch
                     at.k = std::min(2.5f, std::round(at.k * 20.0f + 2.0f) / 20.0f);
                     HudSet(p, at);
                 }
+                ImGui::EndDisabled();
+                ImGui::BeginDisabled(!picked);
                 ImGui::SameLine();
                 if (Button(picked && at.hidden ? L("Mostrar##hh", "Show##hh") : L("Ocultar##hh", "Hide##hh"), bs) && picked)
                 {
@@ -1921,7 +1994,15 @@ namespace port::touch
                 std::lock_guard lock(s_mutex);
                 for (Control& c : s_controls)
                     if (!std::strcmp(c.id, "crew") && !c.visible)
+                    {
                         c.visible = changed = true;
+                        if (std::fabs(c.x - 0.565f) < 0.002f && std::fabs(c.y - 0.24f) < 0.002f)
+                        {
+                            c.x = 0.27f;  // (still where it used to be by default: where it is by default now)
+                            c.y = 0.08f;
+                            c.size = 0.7f;
+                        }
+                    }
             }
             std::error_code ec;
             if (changed && std::filesystem::exists(DataDir() / ("touch_" + P().profile + ".txt"), ec))
@@ -2168,6 +2249,10 @@ namespace port::touch
 
     void Update(double dt)
     {
+        // The game's HUD for this screen's shape: the first frame, a profile loaded, the screen resized (here, not in
+        // Draw: with the touch controls off or hidden by a controller nothing is drawn, and the HUD still goes so).
+        if (ImGui::GetCurrentContext() && AspectKey() != s_hudAspect)
+            ApplyHud();
         // Development: <data>/memdump_now holding a tag saves the game's data
         // (0x82A00000-0x830D0000) as memdump_<tag>.bin (finding its flags).
         static double sinceCheck = 0;
@@ -2244,8 +2329,6 @@ namespace port::touch
 
     void Draw()
     {
-        if (AspectKey() != s_hudAspect)
-            ApplyHud();  // (the first frame, a profile loaded, the screen turned or resized)
         if (s_editing)
         {
             SetNeonBoost(1.0f);
