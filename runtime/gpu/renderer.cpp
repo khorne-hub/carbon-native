@@ -295,7 +295,7 @@ namespace gpu::renderer
         // Guest physical memory (512 MB), imported without a copy.
         constexpr VkDeviceSize kSharedSize = 512ull << 20;
         // What of it the GPU's copy holds (shadow mode; imported: all of it).
-        // Android, one binding: up to the runtime's own physical heap at its
+        // Android: up to the runtime's own physical heap at its
         // top (448 MB: kernel objects, which the GPU never reads; every run
         // logged so far reached 416 MB at most, the "GPU reaches" line): 64 MB
         // less of memory that nothing else can use, on 4 GB phones where the
@@ -321,7 +321,8 @@ namespace gpu::renderer
         void SetSharedInfo()
         {
             for (uint32_t k = 0; k < 4; k++)
-                s_sharedInfo[k] = s_splitMemory ? VkDescriptorBufferInfo{ s_shared, k * kSharedPart, kSharedPart }
+                s_sharedInfo[k] = s_splitMemory ? VkDescriptorBufferInfo{ s_shared, k * kSharedPart,
+                                                      std::min(kSharedPart, s_sharedBytes - k * kSharedPart) }  // (the last may be shorter)
                                                 : VkDescriptorBufferInfo{ s_shared, 0, s_sharedBytes };
         }
 
@@ -12200,13 +12201,13 @@ void main()
             in.overrides = memplan::ParseOverrides(std::getenv("NFSMW_SHARED_MEMORY"), std::getenv("NFSMW_SHADOW_MEMORY"),
                 std::getenv("NFSMW_RING_MEMORY"));
 #ifdef __ANDROID__
-            if (!s_splitMemory && g_userHeap.physicalBase)
+            if (g_userHeap.physicalBase)
                 s_sharedBytes = VkDeviceSize(g_userHeap.physicalBase & 0x1FFFFFFF);
 #endif
             if (const char* v = std::getenv("NFSMW_COPY_MB"); v && std::atoi(v) > 0)
                 s_sharedBytes = VkDeviceSize(std::clamp(std::atoi(v), 64, 512)) << 20;
             if (s_splitMemory)
-                s_sharedBytes = kSharedSize;  // (four 128 MB parts)
+                s_sharedBytes = std::max<VkDeviceSize>(s_sharedBytes, 3 * kSharedPart + (16ull << 20));  // (something in each part)
             VkMemoryRequirements req;
             VkBuffer copy = NewCopyBuffer(req);
             in.bits = req.memoryTypeBits;
@@ -12494,7 +12495,7 @@ void main()
         }
 
         // Android with less than 6 GB (s_leanBlocks), or NFSMW_TEXTURE_EVICT=<seconds> (0: never): a texture no draw
-        // looked up for 45 s (at 30 fps: kept by frames) leaves the cache, and its image goes once the GPU is past the
+        // looked up for 90 s (at 30 fps: kept by frames) leaves the cache, and its image goes once the GPU is past the
         // last submission that could use it. The cache kept every texture it ever loaded: the owner's 23-minute free
         // roam on the Galaxy ended with 4,135 textures (524 MB, growing all the way), a Moto g06's had 143 MB after
         // 2 minutes, on a phone where the system was already swapping the game out. One that is needed again is
@@ -12503,7 +12504,7 @@ void main()
         const uint32_t s_evictFrames = [] {
             if (const char* v = std::getenv("NFSMW_TEXTURE_EVICT"))
                 return uint32_t(std::max(0, std::atoi(v))) * 30u;
-            return s_leanBlocks ? 45u * 30u : 0u;
+            return s_leanBlocks ? 90u * 30u : 0u;
         }();
         struct EvictedTexture
         {
