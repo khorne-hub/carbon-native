@@ -93,6 +93,7 @@ namespace
     float s_carLodPoke = 0.0f;  // "set carlod N" (tenths: 25 = x2.5), measuring; 0: the world detail's (ApplyCarLod)
     float s_copLodPoke = 0.0f;  // "set coplod N" (tenths), measuring; 0: the world detail's (CopLodFactor)
     bool s_flaresOff = false;   // "set flares 0": the cars' lights not drawn (measuring only)
+    float s_racerLodPoke = 0.0f;  // "set racerlod N" (tenths): the same for the racing cars, the player's too (pictures only)
     // The rear-view mirror is off in this port, always (the owner's call, 2026-11-25: the look-back button covers it):
     // "set mirror 1" (measuring only) gives the game its own way again.
     bool s_mirrorGame = false;
@@ -147,6 +148,7 @@ namespace
                 else if (!std::strcmp(key, "carlod")) s_carLodPoke = float(iv) / 10.0f;
                 else if (!std::strcmp(key, "coplod")) s_copLodPoke = float(iv) / 10.0f;
                 else if (!std::strcmp(key, "flares")) s_flaresOff = iv == 0;
+                else if (!std::strcmp(key, "racerlod")) s_racerLodPoke = float(iv) / 10.0f;
                 fprintf(stderr, "[detail] set %s %d\n", key, iv);
                 continue;
             }
@@ -500,7 +502,7 @@ PPC_FUNC(sub_825A4278)
 #ifdef __ANDROID__
     const uint32_t drawView = ctx.r4.u32;
     const int usage = CarUsage(base, ctx.r3.u32);
-    const float copLod = usage == 1 ? CopLodFactor() : 0.0f;
+    const float copLod = usage == 1 ? CopLodFactor() : usage == 0 ? s_racerLodPoke : 0.0f;
     if (copLod > 1.0f)
     {
         t_carPixelScale = copLod;
