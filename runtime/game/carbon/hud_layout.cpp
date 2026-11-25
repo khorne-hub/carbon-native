@@ -315,6 +315,10 @@ namespace
     };
     ClipBox s_moved[kPartCount];
     std::atomic<int> s_movedCount{ 0 };
+    // Every part drawn in the last HUD frame, the same way (video/frame_gen.h: never warped), and when.
+    ClipBox s_frameBoxes[kPartCount];
+    int s_frameBoxCount = 0;
+    uint64_t s_frameBoxesMs = 0;
 
     // NFSC_HUD_DUMP=1 (env.txt, set after the library loads: read on first use): the packages, their objects and boxes.
     bool Dump() { static const bool on = [] { const char* v = std::getenv("NFSC_HUD_DUMP"); return v && v[0] == '1'; }(); return on; }
@@ -441,7 +445,7 @@ namespace
             s_halfY = 240.0f;
         const uint64_t now = NowMs();
         std::lock_guard lock(s_mutex);
-        int moved = 0;
+        int moved = 0, boxes = 0;
         const float fx = game::FrontEndScaleX(), fy = game::FrontEndScaleY();
         for (int p = 0; p < kPartCount; p++)
         {
@@ -461,6 +465,9 @@ namespace
                 if (!at.Identity() && fx > 0.0f && fy > 0.0f && moved < kPartCount)
                     s_moved[moved++] = { (b.x0 / 320.0f - 1.0f) * fx, (b.x1 / 320.0f - 1.0f) * fx, (1.0f - b.y1 / s_halfY) * fy,
                         (1.0f - b.y0 / s_halfY) * fy };
+                if (fx > 0.0f && boxes < kPartCount)
+                    s_frameBoxes[boxes++] = { (b.x0 / 320.0f - 1.0f) * fx, (b.x1 / 320.0f - 1.0f) * fx, (1.0f - b.y1 / s_halfY) * fy,
+                        (1.0f - b.y0 / s_halfY) * fy };
             }
             st.now = !s_drawn[p].Empty();  // (in this frame: the editor's "not up now")
             s_drawn[p] = {};
@@ -471,6 +478,8 @@ namespace
                 s_anchorX[p] = 320.0f, s_anchorY[p] = s_halfY;
         }
         s_movedCount.store(moved, std::memory_order_release);
+        s_frameBoxCount = boxes;
+        s_frameBoxesMs = now;
         bool changed = false;
         for (int p = 0; p < kPartCount; p++)
             if (!(s_live[p] == s_places[p]))
@@ -798,6 +807,23 @@ namespace game::hud
     {
         const uint64_t t = s_hudShownMs.load(std::memory_order_relaxed);
         return t && NowMs() - t < 500;
+    }
+
+    int DrawnBoxes(ClipRect* out, int max, uint64_t* ageMs)
+    {
+        std::lock_guard lock(s_mutex);
+        const uint64_t now = NowMs();
+        if (ageMs)
+            *ageMs = s_frameBoxesMs ? now - s_frameBoxesMs : UINT64_MAX;
+        if (!s_frameBoxesMs || now - s_frameBoxesMs >= 500)
+            return 0;
+        int n = 0;
+        for (int i = 0; i < s_frameBoxCount && n < max; i++)
+        {
+            const ClipBox& b = s_frameBoxes[i];
+            out[n++] = { std::min(b.x0, b.x1), std::max(b.x0, b.x1), std::min(b.y0, b.y1), std::max(b.y0, b.y1) };
+        }
+        return n;
     }
 
     bool InMovedPart(float x0, float x1, float y0, float y1)

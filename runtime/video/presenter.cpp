@@ -34,6 +34,7 @@
 #include "hdr_output.h"
 #include "fsr1.h"
 #include "upscale.h"
+#include "frame_gen.h"
 #include <ui/ui.h>
 #if defined(__APPLE__) && TARGET_OS_IOS
 #include <platform/ios_ui.h>
@@ -53,6 +54,7 @@
 #ifdef __ANDROID__
 #include <port/port_look.h>  // the Android port's picture look (colour, sharp pixels, PS1) and its preview
 #include <port/port_settings.h>  // its low-end mode
+#include <game/hud_layout.h>  // the HUD's boxes, never warped (video/frame_gen.h)
 #endif
 
 #include <SDL3/SDL.h>
@@ -253,6 +255,32 @@ namespace video
         uint64_t s_submitSeq = 0, s_pendingSeq = 0, s_betweenSeq = 0;
 #if !defined(__APPLE__)
         int64_t s_lastRealAt = 0;
+#endif
+#ifdef __ANDROID__
+        // Generated in-between pictures (video/frame_gen.h; RunFrame): the game's picture put back as pending after
+        // its made picture was presented, from the history's copy, to follow it a refresh later (under
+        // s_pendingMutex; a new picture from the renderer replaces it). Main thread: the made picture's present time
+        // (VblankLock::PresentAt, moved for the display's deadline as a game picture's) and the last game picture's;
+        // the HUD's boxes of the last picture (a part's box this picture and the last, both never warped); the counts
+        // for the [framegen] line.
+        bool s_pendingFollow = false;
+        int64_t s_fgMadeAt = 0, s_fgRealAt = 0;
+        framegen::Hud s_fgLastHud;
+        struct FrameGenCounts
+        {
+            uint64_t pictures = 0, made = 0, followed = 0, replaced = 0, warm = 0, chosen = 0, menu = 0, settings = 0, format = 0, gap = 0;
+            double tSum = 0.0;
+        } s_fgCounts;
+        int64_t s_fgLogAt = 0;
+        uint64_t s_fgPacingMade = 0;  // ReadAndroidTimings: made pictures seen on screen
+        // The [framegen] window lines (FrameGenLog): what the driver says was shown since the window began
+        // (ReadAndroidTimings): every present, made pictures, Smooth Motion's in-between ones, the game's own.
+        struct FrameGenWindow
+        {
+            int64_t since = 0, firstOn = 0, lastOn = 0;
+            int chosen = -1;
+            uint64_t shown = 0, made = 0, between = 0, game = 0, gaps[6] = {};
+        } s_fgWin;
 #endif
         std::atomic<uint64_t> s_betweenDropped{ 0 }, s_betweenShown{ 0 }, s_betweenPresented{ 0 };
         // Off Apple's systems: Smooth Motion pictures ready too late for their
@@ -498,6 +526,7 @@ namespace video
             float between = 0;  // an in-between picture's fraction of the step (game/hfr.h; its vblank is 0)
             int64_t desired = 0;  // macOS: the time it was asked to be shown at (0: when ready)
             int64_t target = 0;   // off Apple's systems: the refresh a Smooth Motion picture is for (0: none)
+            uint8_t made = 0;     // Android: 1 a made picture (video/frame_gen.h), 2 the game's picture after it
         };
         // Never destroyed: the waiter is detached and blocks on them, and
         // glibc's pthread_cond_destroy waits for blocked waiters, so an exit
@@ -933,6 +962,21 @@ namespace video
                     continue;
                 const int64_t onScreen = int64_t(e.actualPresentTime);
                 OnScreen(t, onScreen, true);
+                {
+                    FrameGenWindow& fw = s_fgWin;
+                    if (fw.lastOn)
+                    {
+                        const double rf = s_androidHz > 0 ? 1e9 / s_androidHz : 1e9 / 60.0;
+                        fw.gaps[std::clamp<int64_t>(std::llround(double(onScreen - fw.lastOn) / rf), 0, 5)]++;
+                    }
+                    else
+                        fw.firstOn = onScreen;
+                    fw.lastOn = onScreen;
+                    fw.shown++;
+                    fw.made += t.made == 1;
+                    fw.between += t.between != 0.0f;
+                    fw.game += (t.vblank != 0 && t.made != 1) || t.made == 2;
+                }
                 if (!log)
                     continue;
                 // The gaps between presents shown, in the display's refreshes.
@@ -946,7 +990,7 @@ namespace video
                 else
                     p.first = onScreen;
                 p.last = onScreen;
-                if (t.vblank || t.between != 0.0f)
+                if (t.vblank || t.between != 0.0f || t.made)
                 {
                     if (p.lastPicture)
                         p.pictureGaps[std::clamp<int64_t>(std::llround(double(onScreen - p.lastPicture) / refresh), 0, 5)]++;
@@ -954,7 +998,9 @@ namespace video
                 }
                 p.timed++;
                 p.between += t.between != 0.0f;
-                p.fresh += t.vblank != 0;
+                p.fresh += t.vblank != 0 && t.made != 1;
+                p.fresh += t.made == 2;
+                s_fgPacingMade += t.made == 1;
                 if (onScreen - p.first >= 10'000'000'000)
                 {
                     const VblankLock::Status st = GuestVblank().GetStatus();
@@ -965,12 +1011,12 @@ namespace video
                         if (s_refreshCycle(s_device, s_swapchain, &rc) == VK_SUCCESS)
                             refreshNs = rc.refreshDuration;
                     }
-                    fprintf(stderr, "[pacing] %llu presents shown in %.1f s (%llu new game frames, %llu in-between): gaps of 0/1/2/3/4/5+ refreshes "
+                    fprintf(stderr, "[pacing] %llu presents shown in %.1f s (%llu new game frames, %llu in-between%s): gaps of 0/1/2/3/4/5+ refreshes "
                                     "%llu/%llu/%llu/%llu/%llu/%llu at %.2f Hz (driver: %.3f ms); fit %s %.4f ms rms %.3f ms x%d; guest vblank %s, "
                                     "%d refreshes a vblank held, latency %.2f ms, even/shorter/longer %llu/%llu/%llu; pictures' gaps %llu/%llu/%llu/%llu/%llu/%llu; "
                                     "replaced before shown: %llu real, %llu in-between; real targets moved on %llu refreshes for the deadline\n",
                         (unsigned long long)p.timed, double(onScreen - p.first) / 1e9, (unsigned long long)p.fresh, (unsigned long long)p.between,
-                        (unsigned long long)p.gaps[0], (unsigned long long)p.gaps[1], (unsigned long long)p.gaps[2], (unsigned long long)p.gaps[3],
+                        s_fgPacingMade ? std::format(", {} made", s_fgPacingMade).c_str() : "", (unsigned long long)p.gaps[0], (unsigned long long)p.gaps[1], (unsigned long long)p.gaps[2], (unsigned long long)p.gaps[3],
                         (unsigned long long)p.gaps[4], (unsigned long long)p.gaps[5], s_androidHz > 0 ? s_androidHz : 60.0, double(refreshNs) / 1e6,
                         st.display.valid ? "valid" : "not yet", st.display.periodNs / 1e6, st.display.rmsNs / 1e6, st.display.multiple,
                         st.locked ? "locked" : "free-running", GuestVblank().HoldMultiple(), st.latencyNs / 1e6, (unsigned long long)st.even,
@@ -980,6 +1026,7 @@ namespace video
                         (unsigned long long)(s_dropped.load() - p.droppedAt), (unsigned long long)(s_betweenDropped.load() - p.betweenDroppedAt),
                         (unsigned long long)s_androidShifted.exchange(0));
                     p = {};
+                    s_fgPacingMade = 0;
                     p.droppedAt = s_dropped.load();
                     p.betweenDroppedAt = s_betweenDropped.load();
                 }
@@ -4736,6 +4783,7 @@ void main()
             return;
         std::lock_guard lock(s_pendingMutex);
         s_pendingSeq = ++s_submitSeq;
+        s_pendingFollow = false;
         s_pending = std::move(bgra);
         s_pendingWidth = width;
         s_pendingHeight = height;
@@ -4830,6 +4878,9 @@ void main()
         if (s_pendingNew)
             s_dropped++;
         s_pendingSeq = ++s_submitSeq;
+#ifdef __ANDROID__
+        s_pendingFollow = false;
+#endif
         s_pending = std::move(pixels);
         s_pendingWidth = width;
         s_pendingHeight = height;
@@ -5330,6 +5381,157 @@ void main()
         }
     }
 
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+    namespace
+    {
+        // Frame generation (video/frame_gen.h), for a game picture just taken (RunFrame): keep it in the history
+        // (`keep`), and make the picture between the last one and it (`make`, `t` of the way, its HUD boxes). Not
+        // while Smooth Motion's own pictures are chosen, a menu of ours is open, or the game's HUD is not up (its
+        // menus, its movies, the pause, the title): the history starts over then.
+        void FrameGenDecide(uint32_t w, uint32_t h, bool hdr, int64_t vblank, float shift, bool& keep, bool& make, float& t,
+            framegen::Hud& hud)
+        {
+            s_fgCounts.pictures++;
+            game::hud::ClipRect boxes[12];
+            uint64_t age = 0;
+            const int n = FrameGenChosen() ? game::hud::DrawnBoxes(boxes, 12, &age) : 0;
+            const char* why = nullptr;
+            if (!FrameGenChosen())
+                why = "", s_fgCounts.chosen++;
+            else if (ui::SettingsOpen() || ui::CapturingInput())
+                why = "a menu of ours is open", s_fgCounts.settings++;
+            else if (n == 0 || age > 150)
+                why = "the game's HUD isn't up (a menu, a movie, the pause)", s_fgCounts.menu++;
+            else if (hdr)
+                why = "HDR pictures", s_fgCounts.format++;
+            static int state = -1, lines = 0;  // the last change logged (0 off, 1 on)
+            if (why)
+            {
+                framegen::Restart();
+                s_fgLastHud.count = 0;
+                if (state != 0 && *why && lines < 40)
+                    fprintf(stderr, "[framegen] not making pictures: %s\n", why), lines++;
+                state = *why ? 0 : state;
+                return;
+            }
+            if (state != 1 && lines < 40)
+                fprintf(stderr, "[framegen] making pictures (%d HUD parts up)\n", n), lines++;
+            state = 1;
+            keep = true;
+            // The HUD's boxes in the picture's pixels, a few pixels wider all round, with the last picture's (the HUD
+            // moves little; a part that was there is kept unwarped too).
+            framegen::Hud now;
+            const float pad = 6.0f * float(h) / 720.0f;
+            for (int i = 0; i < n && now.count < 12; i++)
+            {
+                float* b = now.box[now.count];
+                b[0] = (boxes[i].x0 + 1.0f) * 0.5f * float(w) - pad;
+                b[2] = (boxes[i].x1 + 1.0f) * 0.5f * float(w) + pad;
+                b[1] = (1.0f - boxes[i].y1) * 0.5f * float(h) - pad;
+                b[3] = (1.0f - boxes[i].y0) * 0.5f * float(h) + pad;
+                if (b[2] > b[0] && b[3] > b[1])
+                    now.count++;
+            }
+            hud = now;
+            for (int i = 0; i < s_fgLastHud.count && hud.count < 12; i++)
+            {
+                bool same = false;
+                for (int k = 0; k < now.count && !same; k++)
+                    same = std::fabs(now.box[k][0] - s_fgLastHud.box[i][0]) < 1.0f && std::fabs(now.box[k][1] - s_fgLastHud.box[i][1]) < 1.0f &&
+                        std::fabs(now.box[k][2] - s_fgLastHud.box[i][2]) < 1.0f && std::fabs(now.box[k][3] - s_fgLastHud.box[i][3]) < 1.0f;
+                if (!same)
+                    std::copy(s_fgLastHud.box[i], s_fgLastHud.box[i] + 4, hud.box[hud.count++]);
+            }
+            s_fgLastHud = now;
+            static int boxLines = 0;
+            if (boxLines < 6 && s_fgCounts.pictures % 600 == 1)
+            {
+                boxLines++;
+                std::string text;
+                for (int i = 0; i < hud.count; i++)
+                    text += std::format(" [{:.0f} {:.0f} {:.0f} {:.0f}]", hud.box[i][0], hud.box[i][1], hud.box[i][2], hud.box[i][3]);
+                fprintf(stderr, "[framegen] HUD boxes (pixels of %ux%u, kept unwarped):%s\n", w, h, text.c_str());
+            }
+            if (!framegen::Paired(w, h))
+            {
+                s_fgCounts.warm++;
+                return;
+            }
+            // Its place between the last game picture shown and its own (a refresh after the made one): from the
+            // made picture's present time, VblankLock::PresentAt moved for the display's deadline as RunFrame does.
+            const int multiple = GuestVblank().HoldMultiple();
+            int64_t at = GuestVblank().PresentAt(vblank, shift);
+            if (multiple < 2 || at <= 0 || !s_fgRealAt)
+            {
+                s_fgCounts.gap++;
+                return;
+            }
+            const double refresh = GuestVblank().PeriodNs() / double(multiple);
+            const int64_t ready = NowNs() + 1'000'000;
+            const int64_t deadline = s_androidDeadlineNs > 0 ? s_androidDeadlineNs : int64_t(refresh) + 1'000'000;
+            int64_t target = at - VblankLock::kHoldAfterRefreshNs + int64_t(std::llround(refresh));
+            for (int k = 0; k < 4 && target - ready < deadline + 1'000'000; k++)
+            {
+                at += int64_t(std::llround(refresh));
+                target += int64_t(std::llround(refresh));
+            }
+            const double gap = double(at - s_fgRealAt);
+            if (gap < 0.5 * refresh || gap > 8.5 * refresh)
+            {
+                s_fgCounts.gap++;  // (the last game picture long ago: a load, a pause; or not before this one)
+                return;
+            }
+            t = float(std::round(gap / refresh) / (std::round(gap / refresh) + 1.0));
+            make = true;
+        }
+
+        // A line every 10 s while pictures are made or chosen (main thread, after a present).
+        void FrameGenLog()
+        {
+            const int64_t now = NowNs();
+            {
+                // A window line when generated pictures are chosen or not (NFSC_FRAMEGEN_ALT's turns) and every 10 s:
+                // pictures shown a second, as the driver reports them, by kind; gaps between them in refreshes.
+                FrameGenWindow& fw = s_fgWin;
+                const int chosen = FrameGenChosen() ? 1 : 0;
+                if (!fw.since)
+                    fw.since = now, fw.chosen = chosen;
+                if (chosen != fw.chosen || now - fw.since >= 10'000'000'000)
+                {
+                    const double sec = fw.lastOn > fw.firstOn ? double(fw.lastOn - fw.firstOn) / 1e9 : 0.0;
+                    if (sec > 1.0 && fw.shown > 1)
+                        fprintf(stderr, "[framegen] window %s, %.1f s: %.1f pictures shown a second (the game's %.1f, made %.1f, redrawn in-between "
+                                        "%.1f); gaps of 0/1/2/3/4/5+ refreshes %llu/%llu/%llu/%llu/%llu/%llu\n",
+                            fw.chosen ? "generated" : "redrawn", sec, double(fw.shown - 1) / sec, double(fw.game) / sec, double(fw.made) / sec,
+                            double(fw.between) / sec, (unsigned long long)fw.gaps[0], (unsigned long long)fw.gaps[1], (unsigned long long)fw.gaps[2],
+                            (unsigned long long)fw.gaps[3], (unsigned long long)fw.gaps[4], (unsigned long long)fw.gaps[5]);
+                    fw = {};
+                    fw.since = now;
+                    fw.chosen = chosen;
+                }
+            }
+            if (!s_fgLogAt)
+                s_fgLogAt = now;
+            if (now - s_fgLogAt < 10'000'000'000)
+                return;
+            const double sec = double(now - s_fgLogAt) / 1e9;
+            s_fgLogAt = now;
+            const framegen::Stats st = framegen::TakeStats();
+            FrameGenCounts& c = s_fgCounts;
+            if (c.pictures && (c.made || FrameGenChosen()))
+                fprintf(stderr, "[framegen] last %.0f s: %llu pictures made between %llu of the game's (%.1f a second; made %.1f a second, %llu "
+                                "game pictures after them, %llu replaced by a newer one first), t %.2f on average; not made: %llu warming up, "
+                                "%llu the HUD not up, %llu a menu of ours, %llu not chosen or not 120 Hz, %llu too far apart, %llu HDR; GPU "
+                                "%.2f ms a made picture (max %.2f, %u measured)\n",
+                    sec, (unsigned long long)c.made, (unsigned long long)c.pictures, double(c.pictures) / sec, double(c.made) / sec,
+                    (unsigned long long)c.followed, (unsigned long long)c.replaced, c.made ? c.tSum / double(c.made) : 0.0,
+                    (unsigned long long)c.warm, (unsigned long long)c.menu, (unsigned long long)c.settings, (unsigned long long)c.chosen,
+                    (unsigned long long)c.gap, (unsigned long long)c.format, st.gpuN ? st.gpuMs / st.gpuN : 0.0, st.gpuMaxMs, st.gpuN);
+            c = {};
+        }
+    }
+#endif
+
     bool RunFrame()
     {
         DeliverTestAppEvents();
@@ -5448,6 +5650,7 @@ void main()
         float frameShift = 0.0f;    // a real picture shown that much of a vblank early (a step's own picture drawn between)
         int64_t frameTarget = 0;    // when to show it (HFR on a grid that isn't a multiple of 60 Hz; 0: the usual way)
         int64_t frameDesired = 0;   // macOS: when it is to be shown (0: when ready)
+        int frameMade = 0;  // Android, frame generation: 1 a made picture (the game's picture follows), 2 the game's after it
         {
             std::lock_guard lock(s_pendingMutex);
 #if defined(__APPLE__)
@@ -5485,6 +5688,10 @@ void main()
                 frameVblank = s_pendingVblank;
                 frameShift = s_pendingShift;
                 frameTarget = s_pendingTarget;
+#ifdef __ANDROID__
+                frameMade = s_pendingFollow ? 2 : 0;
+                s_pendingFollow = false;
+#endif
             }
         }
         const bool upload = !pixels.empty();
@@ -5556,6 +5763,15 @@ void main()
                 w = h = 0;
         }
         const bool haveSource = w && h;
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+        // Frame generation (video/frame_gen.h): this game picture into the history, and with the last one there the
+        // picture between them, presented now; the game's own then follows a refresh later (put back as pending).
+        bool fgKeep = false, fgMake = false;
+        float fgT = 0.5f;
+        framegen::Hud fgHud;
+        if (gpuImage && !upload && frameMade == 0 && frameBetween == 0.0f && frameVblank)
+            FrameGenDecide(w, h, floatFrame.image != VK_NULL_HANDLE, frameVblank, frameShift, fgKeep, fgMake, fgT, fgHud);
+#endif
         s_frameFloat = haveSource && gpuImage ? floatFrame : FloatFrame{};
         const bool uiFrame = s_uiReady && ui::BeginFrame();
         // Screenshots asked for (CaptureFrame): this frame's game image,
@@ -5587,6 +5803,9 @@ void main()
 
         Frame& f = s_frames[s_frameIndex];
         vkWaitForFences(s_device, 1, &f.inFlight, VK_TRUE, UINT64_MAX);
+#ifdef __ANDROID__
+        framegen::SlotDone(s_frameIndex);
+#endif
         for (auto& [capture, promise] : f.pendingRegions)
             promise.set_value(FinishRegionCapture(capture));
         f.pendingRegions.clear();
@@ -5699,6 +5918,30 @@ void main()
         VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         pushfb::BeginCommandBuffer(cmd, &bi);
+
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+        VkImage fgKept = VK_NULL_HANDLE;  // the game's picture as kept, to follow the made one
+        if (fgKeep)
+        {
+            if (framegen::SizeChanges(w, h))
+                for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; i++)  // (the old images' last uses; this slot's fence is reset)
+                    if (i != s_frameIndex)
+                        vkWaitForFences(s_device, 1, &s_frames[i].inFlight, VK_TRUE, UINT64_MAX);
+            const framegen::Gpu g{ s_device, s_physical, s_queueFamily, FindMemoryType, pushfb::Push() };
+            framegen::Out out;
+            if (!framegen::Record(g, cmd, s_frameIndex, gpuImage, w, h, fgMake, fgT, fgHud, out))
+                framegen::Restart();
+            else if (out.made && out.kept)
+            {
+                gpuImage = out.made;
+                s_lastImage = out.made;
+                fgKept = out.kept;
+                frameMade = 1;
+                s_fgCounts.made++;
+                s_fgCounts.tSum += fgT;
+            }
+        }
+#endif
 
         VkImage source = gpuImage;
         VkImageLayout sourceLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -6305,7 +6548,7 @@ void main()
         // refresh at a time; the in-between picture follows it (s_lastRealAt)
         // and the lock's AdaptHold settles where none is needed.
         static const bool androidDesired = [] { const char* v = std::getenv("NFSMW_ANDROID_DESIRED"); return !(v && v[0] == '0'); }();
-        if (s_androidTiming && androidDesired && at > 0 && frameBetween == 0.0f && GuestVblank().HoldMultiple() >= 2)
+        if (s_androidTiming && androidDesired && at > 0 && frameBetween == 0.0f && frameMade != 2 && GuestVblank().HoldMultiple() >= 2)
         {
             const double refresh = GuestVblank().PeriodNs() / double(GuestVblank().HoldMultiple());
             const int64_t deadline = s_androidDeadlineNs > 0 ? s_androidDeadlineNs : int64_t(refresh) + 1'000'000;
@@ -6317,6 +6560,19 @@ void main()
                 s_androidShifted++;
             }
         }
+#endif
+#ifdef __ANDROID__
+        // Frame generation: the made picture where the game's would have been (above), the game's own a refresh
+        // after it (frame_gen.h: one refresh more of input delay).
+        if (frameMade && at > 0 && GuestVblank().HoldMultiple() >= 2)
+        {
+            if (frameMade == 2 && s_fgMadeAt)
+                at = s_fgMadeAt + int64_t(std::llround(GuestVblank().PeriodNs() / double(GuestVblank().HoldMultiple())));
+            if (frameMade == 1)
+                s_fgMadeAt = at;
+        }
+        if (frameVblank && at > 0 && frameMade != 1 && frameBetween == 0.0f)
+            s_fgRealAt = at;  // (the last game picture's, for the next made picture's place between)
 #endif
         // HFR on a grid that isn't a multiple of 60 Hz: just after the refresh
         // before the picture's own, so FIFO shows it on that one (a Mac shows
@@ -6446,13 +6702,39 @@ void main()
         {
             {
                 std::lock_guard lock(s_timingMutex);
-                s_timings.push_back({ id, s_swapchainGeneration, presented, frameBetween != 0.0f ? 0 : frameVblank, ready, frameBetween, frameDesired,
-                    frameRefresh });
+                s_timings.push_back({ id, s_swapchainGeneration, presented, frameBetween != 0.0f || frameMade == 2 ? 0 : frameVblank, ready,
+                    frameBetween, frameDesired, frameRefresh, uint8_t(frameMade) });
                 while (s_timings.size() > 64)  // never reported (a dropped buffer): forgotten
                     s_timings.pop_front();
             }
             ReadAndroidTimings();
         }
+#ifdef SB_GAME_CARBON
+        if (frameMade == 1 && fgKept)
+        {
+            std::lock_guard lock(s_pendingMutex);
+            if (!s_pendingNew)
+            {
+                s_pendingSeq = ++s_submitSeq;
+                s_pending.clear();
+                s_pendingImage = fgKept;
+                s_pendingFloat = {};
+                s_pendingWidth = w;
+                s_pendingHeight = h;
+                s_pendingAspectW = aspectW;
+                s_pendingAspectH = aspectH;
+                s_pendingNew = true;
+                s_pendingVblank = frameVblank;
+                s_pendingShift = frameShift;
+                s_pendingTarget = frameTarget;
+                s_pendingFollow = true;
+            }
+            else
+                s_fgCounts.replaced++;  // (a newer game picture came meanwhile: it is shown instead)
+        }
+        s_fgCounts.followed += frameMade == 2;
+        FrameGenLog();
+#endif
 #endif
         s_lastPresent = std::chrono::steady_clock::now();
         if (frameBetween != 0.0f)
@@ -6619,9 +6901,17 @@ void main()
         if (!s_window)
             return;
         std::lock_guard lock(s_pendingMutex);
+#ifdef __ANDROID__
+        if (s_pendingNew && s_pendingFollow)
+            s_fgCounts.replaced++;  // (a game picture after its made picture, not shown: this one is newer)
+        else
+#endif
         if (s_pendingNew)
             s_dropped++;
         s_pendingSeq = ++s_submitSeq;
+#ifdef __ANDROID__
+        s_pendingFollow = false;
+#endif
         s_pending.clear();
         s_pendingImage = image;
         s_pendingFloat = floatFrame;
@@ -6768,6 +7058,21 @@ void main()
         // (VK_GOOGLE_display_timing), as SteamOS's rule (refresh_multiple.h).
         return s_androidTiming && RefreshMultiple::SmoothMotionRate(s_hfrModeHz.load(std::memory_order_relaxed),
                                                                      s_refreshMultiple.load(std::memory_order_relaxed));
+#else
+        return false;
+#endif
+    }
+
+    bool FrameGenChosen()
+    {
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+        // Generated in-between pictures chosen (port::FrameGenWanted) and shown where Smooth Motion's would be at
+        // 120 Hz: the guest vblank locked to every 2nd refresh, presents timed by the driver (not a 90 Hz grid).
+        if (!port::FrameGenWanted() || GuestVblankDivider() != 1 || s_hfrGridForcedHz > 0 || !s_androidTiming)
+            return false;
+        double period = 0;
+        int64_t grid = 0;
+        return GuestVblank().HoldMultiple() == 2 && HfrOffered() && !HfrGrid(period, grid);
 #else
         return false;
 #endif

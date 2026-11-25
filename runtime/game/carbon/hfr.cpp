@@ -317,7 +317,9 @@ namespace
             CheckCuts();
         core::FractionInput in;
         in.enabled = s_enabled;
-        in.overloaded = s_load.Overloaded();
+        // Generated in-between pictures (video/frame_gen.h): the presenter makes them from the game's own, so none is
+        // drawn here (as the load check's even 60).
+        in.overloaded = s_load.Overloaded() || video::FrameGenChosen();
         in.settleOn = !kApple;
         in.forcedPictures = s_forcedPictures;
         in.forced = &s_forcedFractions;

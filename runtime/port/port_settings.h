@@ -35,6 +35,9 @@ namespace port
         // The 3D resolution while racing: the scene up to the colour grade drawn at this % of the internal resolution
         // (the grade, the HUD and the menus stay at 100 %, sharp). 0: Auto (low-end mode: the GPU's, SceneScaleAuto).
         int sceneScale = 0;
+        // In-between pictures at Target FPS 90/120: 0 Auto (FrameGenWanted), 1 generated from the game's two around
+        // them (video/frame_gen.h: a few compute passes), 2 redrawn by the game (Smooth Motion: nearly a frame each).
+        int frameGen = 0;
         // Touch controls.
         bool touch = true;
         Steer steer = Steer::Buttons;  // arrows, as mobile racing games
@@ -116,6 +119,10 @@ namespace port
     // The frame-rate target in nfsc-port.ini (Prefs::fps), read without loading the rest: Smooth Motion is decided
     // at launch (game/carbon/hfr.cpp hfr::Init), before port::Init loads the settings.
     int PeekTargetFps();
+    // Any thread: generated in-between pictures (Prefs::frameGen, Auto: generated); NFSC_FRAMEGEN=0|1 (env.txt,
+    // measurements) decides for a start, the saved choice untouched.
+    bool FrameGenWanted();
+    bool FrameGenAutoWanted();
     bool SavePrefs();
     std::filesystem::path DataDir();   // XDG_DATA_HOME/speedbreaker-carbon
     std::filesystem::path GameDir();   // NFSMW_GAME_DIR

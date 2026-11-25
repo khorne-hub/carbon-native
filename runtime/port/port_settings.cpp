@@ -7,6 +7,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -150,6 +151,32 @@ namespace port
     const int s_fpsEnv = [] { const char* v = std::getenv("NFSC_FPS"); return v ? std::atoi(v) : -2; }();
     int s_fpsFile = 60;
 
+    // NFSC_FRAMEGEN=0|1 (env.txt, measurements only): redrawn or generated in-between pictures for this start.
+    const int s_frameGenEnv = [] { const char* v = std::getenv("NFSC_FRAMEGEN"); return v && (v[0] == '0' || v[0] == '1') ? v[0] - '0' : -1; }();
+
+    bool FrameGenAutoWanted()
+    {
+        return true;  // Auto: generated (the Galaxy S25 Ultra with its Game Booster profile: FRAMEGEN.md)
+    }
+
+    // NFSC_FRAMEGEN_ALT=<s> (env.txt, measurements only): generated and redrawn in turns of that many seconds, generated
+    // first (the presenter's [framegen] window lines compare them in the same run).
+    const int s_frameGenAlt = [] { const char* v = std::getenv("NFSC_FRAMEGEN_ALT"); return v ? std::max(0, std::atoi(v)) : 0; }();
+
+    bool FrameGenWanted()
+    {
+        if (s_frameGenAlt > 0)
+        {
+            static const auto start = std::chrono::steady_clock::now();
+            const auto s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count();
+            return (s / s_frameGenAlt) % 2 == 0;
+        }
+        if (s_frameGenEnv >= 0)
+            return s_frameGenEnv == 1;
+        const int v = P().frameGen;
+        return v == 1 || (v == 0 && FrameGenAutoWanted());
+    }
+
     int PeekTargetFps()
     {
         if (s_fpsEnv != -2)
@@ -197,6 +224,7 @@ namespace port
             else if (k == "low_end_applied") p.lowEndApplied = i != 0;
             else if (k == "low_end_linear_applied") p.lowEndLinearApplied = i != 0;
             else if (k == "scene_scale") p.sceneScale = i;
+            else if (k == "frame_gen") p.frameGen = i;
             else if (k == "sustained") p.sustained = i != 0;
             else if (k == "keep_on") p.keepOn = i != 0;
             else if (k == "touch") p.touch = i != 0;
@@ -277,7 +305,7 @@ namespace port
         static const char* steer[] = { "wheel", "buttons", "slider", "tilt" };
         o << "# nfsc-android: the port's options (the runtime's are in settings.toml)\n"
           << "lang=" << (p.lang == Lang::En ? "en" : "es") << "\nfps=" << (s_fpsEnv != -2 && p.fps == s_fpsEnv ? s_fpsFile : p.fps) << "\nfps_counter=" << p.fpsCounter << "\nsustained=" << p.sustained << "\nkeep_on=" << p.keepOn
-          << "\nlow_end=" << p.lowEnd << "\nlow_end_applied=" << p.lowEndApplied << "\nlow_end_linear_applied=" << p.lowEndLinearApplied << "\nscene_scale=" << p.sceneScale
+          << "\nlow_end=" << p.lowEnd << "\nlow_end_applied=" << p.lowEndApplied << "\nlow_end_linear_applied=" << p.lowEndLinearApplied << "\nscene_scale=" << p.sceneScale << "\nframe_gen=" << p.frameGen
           << "\ntouch=" << p.touch << "\nsteer=" << steer[int(p.steer)] << "\ntilt_range=" << p.tiltRange
           << "\ntilt_deadzone=" << p.tiltDeadzone << "\ntilt_center=" << p.tiltCenter << "\nsteer_smooth=" << p.steerSmooth
           << "\nsteer_speed=" << p.steerSpeed << "\nopacity=" << p.opacity << "\nhaptics=" << p.haptics
