@@ -188,7 +188,7 @@ namespace
     }
 
     // The cars' models by size on screen (CarRenderInfo::Render, as Most Wanted's decomp has it: a car's body and
-    // tires step down a LOD for each threshold its size in pixels is below; below the last one it isn't drawn):
+    // tires step down a LOD, to the simplest, for each threshold its size in pixels is below; culling is PixelMinSize's):
     // the racing cars' thresholds at 0x8205DBF0 {120, 25, 20, 10, 0} and the traffic's at 0x8205DC08 {80, 40, 20,
     // 10, 0}, read-only data the game only reads. With the world detail Low / Very low they're raised (x1.5 / x2.5;
     // NFSC_CAR_LOD=<factor> overrides): cars that look the same at the 3D resolution take their simpler models
