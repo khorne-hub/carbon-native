@@ -10277,7 +10277,15 @@ void main()
             bool verify)
         {
             if (!verify && s_leanBlitMode && LeanBlitOn() && LeanBlit(source, t, rc, r, shiftX, shiftY))
+            {
+                // NFSMW_LEAN_BLIT_VERIFY=1: the dispatch's words compared with what the copy engine stored (the [renderer] lean
+                // scaled resolves: verify line).
+                static const bool blitVerify = [] { const char* v = std::getenv("NFSMW_LEAN_BLIT_VERIFY"); return v && v[0] == '1'; }();
+                if (blitVerify)
+                    ScaledCopyDispatch(source, t.storeView, t.width, t.height, t.guestWidth, t.guestHeight, t.endian, t.convert, rc, r, shiftX,
+                        shiftY, true, false);
                 return;
+            }
             ScaledCopyDispatch(source, t.storeView, t.width, t.height, t.guestWidth, t.guestHeight, t.endian, t.convert, rc, r, shiftX, shiftY,
                 verify, t.attachable);
         }
