@@ -10085,7 +10085,7 @@ void main()
                     s_afterGradeFrame = s_frame;
                     s_afterGradePending = true;
                     s_afterGradeSkipped = skipAfterGrade && !port::P().gameMotionBlur && (skipAfterGrade == 1 || s_frame / 120 % 2 == 1) &&
-                        (!s_afterGradeReadFrame || s_frame > s_afterGradeReadFrame + 600);
+                        s_frame > s_afterGradeReadFrame + 600;  // (not in the first 600 frames either: the menus at the start read it)
                     if (s_afterGradeSkipped)
                     {
                         mirrorSkipped = true;
