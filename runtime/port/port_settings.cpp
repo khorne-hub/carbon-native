@@ -170,7 +170,10 @@ namespace port
 
     bool FrameGenAutoWanted()
     {
-        return true;  // Auto: generated (the Galaxy S25 Ultra with its Game Booster profile: FRAMEGEN.md)
+        // Auto: generated. Galaxy S25 Ultra with Game Booster's battery saver (GPU at 222-389 MHz), 120 Hz, the same
+        // runs turn by turn: a race 100-103 pictures shown a second against 76-90 redrawn, the city 104-116 against
+        // 93-99 (FRAMEGEN.md).
+        return true;
     }
 
     // NFSC_FRAMEGEN_ALT=<s> (env.txt, measurements only): generated and redrawn in turns of that many seconds, generated

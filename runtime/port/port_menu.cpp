@@ -523,17 +523,19 @@ namespace port
                             L("Cómo se hace el cuadro que va entre cada dos del juego a 90/120. Generados: el juego dibuja solo sus "
                               "cuadros y cada intermedio se arma de los dos que lo rodean, siguiendo el movimiento, sin dibujar la "
                               "escena otra vez: cuesta poco, así que con el teléfono limitado se ven muchos más cuadros por segundo. "
-                              "Puede verse algún borde borroso en giros muy rápidos y suma 8 ms de retraso. El HUD, los controles "
-                              "táctiles y los menús no se deforman; en menús, películas y pausa no se generan. Solo a 120 Hz (a 90 "
-                              "se recalculan). Recalculados: el juego vuelve a dibujar la escena entera a mitad de camino: más "
-                              "nítido, pero cuesta casi un cuadro más cada uno.",
+                              "En objetos finos que pasan muy rápido (postes, palmeras) y en los brillos de la ciudad puede verse un "
+                              "defecto breve, y suma 8 ms de retraso. El HUD, los controles táctiles y los menús no se deforman; "
+                              "solo se generan con el HUD del juego a la vista (en menús, películas, pausa y la cámara de espera se "
+                              "recalculan). Solo a 120 Hz (a 90 se recalculan). Recalculados: el juego vuelve a dibujar la escena "
+                              "entera a mitad de camino: más nítido, pero cuesta casi un cuadro más cada uno.",
                                 "How the picture between each two of the game's is made at 90/120. Generated: the game draws only its "
                                 "own pictures and each in-between one is built from the two around it, following the motion, without "
-                                "drawing the scene again: cheap, so a limited phone shows many more pictures a second. An edge may "
-                                "blur in very fast turns, and it adds 8 ms of delay. The HUD, the touch controls and the menus are "
-                                "never warped; none are made in menus, movies or the pause. 120 Hz only (at 90 they are redrawn). "
-                                "Redrawn: the game draws the whole scene again halfway: sharper, but each costs nearly one more "
-                                "frame.")))
+                                "drawing the scene again: cheap, so a limited phone shows many more pictures a second. Thin things passing "
+                                "very fast (poles, palms) and the city's glows may show a brief flaw, and it adds 8 ms of delay. The "
+                                "HUD, the touch controls and the menus are never warped; they are made only with the game's HUD up "
+                                "(in menus, movies, the pause and the idle camera they are redrawn). 120 Hz only (at 90 they are "
+                                "redrawn). Redrawn: the game draws the whole scene again halfway: sharper, but each costs nearly one "
+                                "more frame.")))
                         P().frameGen = k == 0 ? 1 : 2;
                 }
             }
