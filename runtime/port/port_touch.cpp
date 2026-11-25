@@ -137,6 +137,9 @@ namespace port::touch
         uint16_t s_buttons = 0;
         float s_gas = 0, s_brake = 0;
         bool s_any = false;          // anything held (Merge takes the axes)
+        // Touch > Gas as a lever (Prefs::analogPedals): the gas stays where the finger left it (0..1); racing only.
+        float s_gasLever = 0;
+        uint64_t s_gasTapAt = 0;     // the last quick tap on the lever (two in a row: back to 0)
         // Arrows (Buttons mode): fingers on the left and right arrows.
         SDL_FingerID s_leftFinger = 0, s_rightFinger = 0;
         // Tilt.
@@ -290,15 +293,18 @@ namespace port::touch
         bool s_active = true;
         bool Shown() { return s_active && P().touch && !(P().hideWithPad && s_lastPad > s_lastTouch); }
 
+        // The gas as a lever (Touch > Gas as a lever); else the pedals are buttons: pressed is full, let go is nothing.
+        bool Lever() { return P().analogPedals; }
+
         float PedalDepth(const Control& c, float py)
         {
-            if (!P().analogPedals)
+            if (!Lever() || c.kind != Kind::Gas)
                 return 1.0f;
+            // The lever: the finger's height on it, the bottom tenth 0 (let go), the top tenth full.
             ImVec2 a, b;
             Rect(c, a, b);
-            // The lower 15% is already a fifth; the top is full.
             const float t = std::clamp((b.y - py) / (b.y - a.y), 0.0f, 1.0f);
-            return std::clamp(0.2f + t * 0.95f, 0.0f, 1.0f);
+            return t < 0.1f ? 0.0f : t > 0.9f ? 1.0f : (t - 0.1f) / 0.8f;
         }
 
         // What a button presses now: PAUSA in the game's pause menu is its Back (the menu takes B to resume, not
@@ -336,7 +342,7 @@ namespace port::touch
             s_buttons = buttons | s_pulseBits;
             s_gas = std::max(gas, s_pulseGas);
             s_brake = std::max(brake, s_pulseBrake);
-            s_any = any || s_steerHeld || P().steer == Steer::Tilt || s_pulseBits || s_g.camera;
+            s_any = any || s_steerHeld || P().steer == Steer::Tilt || s_pulseBits || s_g.camera || s_gasLever > 0;
         }
 
         uint64_t NowMs() { return SDL_GetTicks(); }
@@ -495,6 +501,10 @@ namespace port::touch
                 c.startX = px;
                 s_steerHeld = true;
             }
+            if (c.kind == Kind::Gas && Lever())
+                s_gasLever = c.value;
+            if (c.kind == Kind::Brake && Lever())
+                s_gasLever = 0;  // braking lets the gas lever go, as a foot off the pedal
             if (c.kind == Kind::Button && P().haptics)
                 jni::Vibrate(12);
             if (!std::strcmp(c.id, "torace"))
@@ -911,10 +921,24 @@ namespace port::touch
             const float cut = 16 * s;
             const ImVec2 box[6] = { ImVec2(a.x + cut, a.y), ImVec2(b.x, a.y), ImVec2(b.x, b.y - cut), ImVec2(b.x - cut, b.y), ImVec2(a.x, b.y), ImVec2(a.x, a.y + cut) };
             d->AddConvexPolyFilled(box, 6, pal::Alpha(pal::HALO, 0.16f * alpha));
-            // The depth, from the bottom up, and its edge.
-            if (c.held)
             {
-                const float top = b.y - (b.y - a.y) * c.value;
+                const float in = 4.0f * s;
+                const ImVec2 inner[6] = { ImVec2(box[0].x, box[0].y + in), ImVec2(box[1].x - in, box[1].y + in), ImVec2(box[2].x - in, box[2].y),
+                    ImVec2(box[3].x, box[3].y - in), ImVec2(box[4].x + in, box[4].y - in), ImVec2(box[5].x + in, box[5].y) };
+                d->AddPolyline(inner, 6, pal::Alpha(pal::HALO, 0.30f * alpha), ImDrawFlags_Closed, 6.0f * s);
+            }
+            const bool lever = gas && Lever();
+            const float level = lever ? (c.held ? c.value : s_gasLever) : c.held ? c.value : 0.0f;
+            if (lever)
+                for (int k = 1; k < 4; k++)
+                {
+                    const float y = b.y - (b.y - a.y) * (0.1f + 0.8f * float(k) / 4.0f);
+                    d->AddLine(ImVec2(b.x - 14 * s, y), ImVec2(b.x - 4 * s, y), pal::Alpha(lit, 0.75f * alpha), 2.0f * s);
+                }
+            // The depth (a button: all of it while held; the lever: where it was left), from the bottom up, and its edge.
+            if (level > 0.001f)
+            {
+                const float top = b.y - (b.y - a.y) * (lever ? 0.1f + 0.8f * level : level);
                 d->PushClipRect(ImVec2(a.x, top), b, true);
                 d->AddConvexPolyFilled(box, 6, pal::Alpha(lit, 0.10f * alpha));
                 d->AddRectFilledMultiColor(ImVec2(a.x, top), b, pal::Alpha(lit, 0.08f * alpha), pal::Alpha(lit, 0.08f * alpha), pal::Alpha(lit, 0.40f * alpha),
@@ -1335,6 +1359,7 @@ namespace port::touch
         s_pulseBits = 0;
         s_pulseGas = s_pulseBrake = 0;
         s_camOut = 0;
+        s_gasLever = 0;
         Recompute();
     }
 
@@ -1414,7 +1439,11 @@ namespace port::touch
             if (e.type == SDL_EVENT_FINGER_MOTION)
             {
                 if (c.kind == Kind::Gas || c.kind == Kind::Brake)
+                {
                     c.value = PedalDepth(c, py);
+                    if (c.kind == Kind::Gas && Lever())
+                        s_gasLever = c.value;
+                }
                 else if (c.kind == Kind::Steer)
                 {
                     if (P().steer == Steer::Buttons)
@@ -1441,6 +1470,22 @@ namespace port::touch
                 c.value = 0;
                 if (c.extra && !s_editing)
                     s_moreOpen = false;  // one of MORE's buttons pressed: they fold away again
+                if (c.kind == Kind::Gas && Lever())
+                {
+                    // The lever stays where it was left; two quick taps in a row put it back to 0.
+                    if (now - c.downAt < 250)
+                    {
+                        if (s_gasTapAt && now - s_gasTapAt < 450)
+                        {
+                            s_gasLever = 0;
+                            s_gasTapAt = 0;
+                        }
+                        else
+                            s_gasTapAt = now;
+                    }
+                    else
+                        s_gasTapAt = 0;
+                }
                 if (c.kind == Kind::Steer)
                 {
                     s_steerHeld = false;
@@ -1546,8 +1591,11 @@ namespace port::touch
         {
             s_wasRacing = racing;
             s_pauseMenu = false;
+            s_gasLever = 0;
+            Recompute();
         }
         StepFx();
+        SetNeonBoost(1.0f);
         for (const Control& c : s_controls)
             if (c.visible && OnLayer(c))
                 DrawControl(d, c, P().opacity * c.alpha);
@@ -1579,6 +1627,8 @@ namespace port::touch
             lx = s_steerOut;
         lt = std::max(lt, s_brake);
         rt = std::max(rt, s_gas);
+        if (Lever() && ActiveLayer() == kRace)
+            rt = std::max(rt, s_gasLever);  // (racing only: not in the pause menu)
     }
 
     // --- Profiles ---------------------------------------------------------

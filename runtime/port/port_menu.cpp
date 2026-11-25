@@ -646,8 +646,15 @@ namespace port
             if (P().steer == Steer::Buttons)
                 Slider(L("Velocidad de las flechas", "Arrow speed"), &P().steerSpeed, 1.0f, 10.0f, 0.5f, "%.1f",
                     L("Tope de giro en 1/n segundos.", "Full lock in 1/n seconds."));
-            Toggle(L("Pedales analógicos", "Analog pedals"), &P().analogPedals,
-                L("Cuanto más arriba en el pedal, más fuerte. Apagado: a fondo siempre.", "The higher on the pedal, the harder. Off: always full."));
+            Toggle(L("Acelerador como palanca", "Gas as a lever"), &P().analogPedals,
+                L("Apagado (de fábrica): acelerador y freno son botones, apretado a fondo y suelto nada. Encendido: el acelerador es "
+                  "una palanca que queda donde la dejás: tocá o deslizá a la altura que quieras (arriba, a fondo) y soltá. Para "
+                  "soltarla del todo deslizá hasta abajo o tocala dos veces rápido; frenar también la suelta. El freno sigue siendo "
+                  "un botón: uno que quedara apretado al levantar el dedo frenaría el auto sin querer.",
+                  "Off (the default): the gas and the brake are buttons, pressed full, let go nothing. On: the gas is a lever that "
+                  "stays where you leave it: tap or slide to the height you want (the top: full) and let go. To let it go entirely "
+                  "slide to the bottom or tap it twice quickly; braking lets it go too. The brake stays a button: one that stayed "
+                  "pressed after lifting the finger would stop the car unwanted."));
             Slider(L("Opacidad", "Opacity"), &P().opacity, 0.1f, 1.0f, 0.05f, "%.2f", nullptr);
             Toggle(L("Vibrar al tocar", "Vibrate on touch"), &P().haptics, nullptr);
             Toggle(L("Ocultar con mando", "Hide with a controller"), &P().hideWithPad,
@@ -787,6 +794,7 @@ namespace port
                 const Lang lang0 = P().lang;
                 P() = Prefs();
                 P().lang = lang0;
+                P().pedalButtonsApplied = true;
                 for (int i = 0; i < kPadButtons; i++)
                     P().padMap[i] = int8_t(i);
                 fps::Apply();

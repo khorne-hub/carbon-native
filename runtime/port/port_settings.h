@@ -46,7 +46,10 @@ namespace port
         float opacity = 0.75f;
         bool haptics = true;
         bool hideWithPad = true;    // hide the touch controls while a controller is used
-        bool analogPedals = true;   // the pedals' depth is how far up the finger is
+        // The gas as a lever (Touch > Gas as a lever): it stays where the finger left it. Off (the default): the gas
+        // and the brake are buttons, pressed full, let go nothing. The brake is a button either way.
+        bool analogPedals = false;
+        bool pedalButtonsApplied = false;  // installs from before (pedals by depth) moved to buttons once
         bool padStyle = false;      // controller-style controls: a D-pad and A/B/X/Y in the menus (else gestures)
         bool dragCamera = true;     // racing: a drag on the free part of the screen turns the camera
         float cameraSpeed = 1.0f;   // how far a drag turns it
