@@ -11116,41 +11116,60 @@ void main()
             static const uint32_t frames = [] { const char* v = std::getenv("NFSMW_SHD_AB"); return v ? uint32_t(std::atoi(v)) : 0u; }();
             return frames;
         }
+        // Two generations, swapped at each switch: the other mode's shaders and pipelines are kept for its next turn
+        // (no growth), the shaders in use now are translated in the new mode if that generation hasn't them yet.
         void RetranslateShaders()
         {
-            static std::vector<std::unique_ptr<Shader>> graveyard;
-            uint32_t n = 0;
-            for (auto& [h, p] : s_shaders)
+            static std::unordered_map<uint64_t, std::unique_ptr<Shader>> other;
+            static std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> otherPipelines;
+            // The depth-only pixel shader (no microcode) belongs to both.
+            std::unique_ptr<Shader> depthOnly;
+            if (auto it = s_shaders.find(kDepthOnlyPsHash); it != s_shaders.end())
             {
-                if (!p || p->ucodeKept.empty())
-                    continue;
-                auto fresh = std::make_unique<Shader>();
-                fresh->stage = p->stage;
-                fresh->hash = p->hash;
-                fresh->ucodeKept = p->ucodeKept;
-                fresh->info = TranslateShader(fresh->stage, fresh->ucodeKept.data(), fresh->ucodeKept.size());
-#ifdef SB_GAME_CARBON
-                if (h == kHdrGradeShader && fresh->stage == ShaderStage::Pixel && fresh->info.ok)
-                    fresh->hdrGrade = HdrGradePatch(fresh->info.glsl);
-#endif
-                if (s_vs == p.get())
-                    s_vs = fresh.get();
-                if (s_ps == p.get())
-                    s_ps = fresh.get();
-                graveyard.push_back(std::move(p));
-                p = std::move(fresh);
-                n++;
+                depthOnly = std::move(it->second);
+                s_shaders.erase(it);
             }
+            std::swap(s_shaders, other);
+            std::swap(s_pipelines, otherPipelines);
+            if (depthOnly)
+                s_shaders[kDepthOnlyPsHash] = std::move(depthOnly);
+            uint32_t n = 0;
+            auto ensure = [&](Shader*& cur) {
+                if (!cur)
+                    return;
+                auto& slot = s_shaders[cur->hash];
+                if (!slot)
+                {
+                    if (cur->ucodeKept.empty())
+                    {
+                        s_shaders.erase(cur->hash);
+                        return;
+                    }
+                    slot = std::make_unique<Shader>();
+                    slot->stage = cur->stage;
+                    slot->hash = cur->hash;
+                    slot->ucodeKept = cur->ucodeKept;
+                    slot->info = TranslateShader(slot->stage, slot->ucodeKept.data(), slot->ucodeKept.size());
+#ifdef SB_GAME_CARBON
+                    if (slot->hash == kHdrGradeShader && slot->stage == ShaderStage::Pixel && slot->info.ok)
+                        slot->hdrGrade = HdrGradePatch(slot->info.glsl);
+#endif
+                    n++;
+                }
+                cur = slot.get();
+            };
+            ensure(s_vs);
+            ensure(s_ps);
             for (auto& e : s_shaderCache->entries)
             {
                 e.words = nullptr;
                 e.shader = nullptr;
                 e.copy.clear();
             }
-            s_pipelines.clear();
             s_pendingPipelines.clear();
             s_pipelineEpoch++;
-            fprintf(stderr, "[shd-ab] %u shaders translated again\n", n);
+            fprintf(stderr, "[shd-ab] generations swapped: %zu shaders and %zu pipelines in this one (%u translated now)\n",
+                s_shaders.size(), s_pipelines.size(), n);
         }
     }
 
