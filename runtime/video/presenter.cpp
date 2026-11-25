@@ -5482,8 +5482,19 @@ void main()
             // keep the UI moving at about 60 Hz over the last frame. While
             // the game presents, the UI rides its frames; a redraw between
             // them would only delay the next one behind the vblank.
+            // Android (Mali): 100 ms. A race on a slow phone has 40-60 ms frames: at 50 ms nearly every frame
+            // got a redraw too, the whole picture and the touch controls again (~3.5 ms of a Mali-G52 each)
+            // right when the GPU was the bottleneck. NFSMW_REDRAW_AFTER_MS overrides.
+            static const auto redrawAfter = std::chrono::milliseconds([] {
+                const char* v = std::getenv("NFSMW_REDRAW_AFTER_MS");
+#ifdef __ANDROID__
+                return v ? std::atoi(v) : 100;
+#else
+                return v ? std::atoi(v) : 50;
+#endif
+            }());
             auto now = std::chrono::steady_clock::now();
-            if (now - s_lastGameFrame < std::chrono::milliseconds(50) || now - s_lastPresent < std::chrono::milliseconds(15))
+            if (now - s_lastGameFrame < redrawAfter || now - s_lastPresent < std::chrono::milliseconds(15))
             {
                 frontLock.unlock();
                 SDL_Delay(1);

@@ -2008,7 +2008,7 @@ namespace gpu::renderer
         void EnsureShadow(uint32_t base, uint32_t size, ShadowUse use);
         const int s_snapStaticMode = [] {
             const char* v = std::getenv("NFSMW_SNAP_STATIC");
-            return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
+            return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
         }();
         uint64_t s_snapStaticSkipped = 0, s_snapStaticBytes = 0, s_snapDynamicCopies = 0;
         bool StaticSmallRange(uint32_t base, uint32_t size)
@@ -13752,7 +13752,9 @@ void main()
         vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fixedFront ? s_frontFixedPipeline : s_frontPipeline);
         s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, frontLayout, 0, AddSharedParts(w, 4), w);
         vkCmdPushConstants(s_cmd, frontLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+        const bool frontTimed = s_profiling && ProfileWorkBegin(std::format("front buffer untile {}x{} -> the presenter's image", outW, outH));
         vkCmdDispatch(s_cmd, (outW + 7) / 8, (outH + 7) / 8, 1);
+        ProfileWorkEnd(frontTimed);
         VkImage floatImage = VK_NULL_HANDLE;
         VkImageView floatView = VK_NULL_HANDLE;
 #ifdef SB_GAME_CARBON
