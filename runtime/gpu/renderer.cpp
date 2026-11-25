@@ -13963,7 +13963,7 @@ void main()
                 fprintf(stderr, "[renderer] 3D resolution %d%%%s: the scene %ux%u while racing, the grade and the HUD 1x (%zu targets dropped)\n",
                     pct, fixedPct ? " (NFSMW_SCENE_SCALE)" : "", s_sceneScale.x.Size(1280), s_sceneScale.y.Size(720), dropped);
             }
-            const bool low = !s_sceneScale.IsOne() && port::touch::RacingUnpaused();
+            const bool low = !s_sceneScale.IsOne() && port::touch::RacingScene();
             if (low)
             {
                 s_lowFrames++;

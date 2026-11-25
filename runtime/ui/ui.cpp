@@ -22,6 +22,7 @@
 #ifdef __ANDROID__
 #include <port/port.h>  // the Android port's menu, touch controls and screens
 #include <port/port_theme.h>  // its colours for our windows, the toast
+#include <port/port_touch.h>  // its controls' editor takes the input as a menu does
 #endif
 #if defined(__APPLE__) && TARGET_OS_IOS
 #include <platform/ios_ui.h>
@@ -282,7 +283,11 @@ namespace ui
         void ReleaseHeldPress(bool deliver)
         {
             // (A menu closed meanwhile: nothing to give it to.)
-            if (deliver && s_capturing.load(std::memory_order_relaxed))
+            bool capturing = s_capturing.load(std::memory_order_relaxed);
+#ifdef __ANDROID__
+            capturing = capturing || port::touch::Editing();  // (the controls' editor: a menu too)
+#endif
+            if (deliver && capturing)
                 for (const SDL_Event& e : s_heldPress)
                     ImGui_ImplSDL3_ProcessEvent(&e);
             s_heldPress.clear();
@@ -780,6 +785,11 @@ namespace ui
             return;
 #endif
         bool forward = s_capturing.load(std::memory_order_relaxed);
+#ifdef __ANDROID__
+        // The touch controls' editor is a menu too (its toolbar is ImGui's): opened in a race the settings had closed
+        // and the toolbar got no touches (the editor stuck, Done included).
+        forward = forward || port::touch::Editing();
+#endif
         switch (e.type)
         {
         case SDL_EVENT_KEY_DOWN:

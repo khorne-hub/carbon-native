@@ -32,19 +32,9 @@ namespace port
         int lowEnd = 0;
         bool lowEndApplied = false; // its one-time choices (the game's motion blur off) made
         bool lowEndLinearApplied = false; // its later one-time choice (bilinear scaling to the screen) made
-        bool compatRenderer = false; // the renderer's compatible path (NfscActivity sets its variables at the start)
         // The 3D resolution while racing: the scene up to the colour grade drawn at this % of the internal resolution
         // (the grade, the HUD and the menus stay at 100 %, sharp). 0: Auto (low-end mode: the GPU's, SceneScaleAuto).
         int sceneScale = 0;
-        // Diagnostics (Settings > System > Diagnostics), for a GPU that hangs (VK_ERROR_DEVICE_LOST): draws left out or
-        // safer paths, as the renderer's NFSMW_* switches (ApplyDiagnostics). At the next start.
-        bool diagNoPost = false;        // the post-processing chain (bloom, blurs)
-        bool diagNoGrade = false;       // the colour grade
-        bool diagNoReflect = false;     // the cars' reflection cube (its 256x256 faces)
-        bool diagNoShadow = false;      // the soft shadows' 640x360 pass
-        bool diagSkipLost = false;      // the pixel shaders of the last lost device's submissions (lost_shaders.txt)
-        bool diagRobust = false;        // robustBufferAccess (out-of-range reads give 0, writes dropped)
-        bool diagNoOcclusion = false;   // the game's occlusion queries not counted on the GPU
         // Touch controls.
         bool touch = true;
         Steer steer = Steer::Buttons;  // arrows, as mobile racing games
@@ -56,7 +46,10 @@ namespace port
         float opacity = 0.75f;
         bool haptics = true;
         bool hideWithPad = true;    // hide the touch controls while a controller is used
-        bool analogPedals = true;   // the pedals' depth is how far up the finger is
+        // The gas as a lever (Touch > Gas as a lever): it stays where the finger left it. Off (the default): the gas
+        // and the brake are buttons, pressed full, let go nothing. The brake is a button either way.
+        bool analogPedals = false;
+        bool pedalButtonsApplied = false;  // installs from before (pedals by depth) moved to buttons once
         bool padStyle = false;      // controller-style controls: a D-pad and A/B/X/Y in the menus (else gestures)
         bool dragCamera = true;     // racing: a drag on the free part of the screen turns the camera
         float cameraSpeed = 1.0f;   // how far a drag turns it
@@ -92,6 +85,8 @@ namespace port
         int logCapMb = 8;           // the log is cut at this size
         int logsKept = 10;          // older sessions' logs deleted
         uint32_t uiScale = 100;     // %, our screens
+
+        bool operator==(const Prefs&) const = default;  // (the menu's changes waiting for SAVE)
     };
 
     Prefs& P();
@@ -102,12 +97,14 @@ namespace port
     // The world's detail: the main view's smallest object, in pixels (eView::PixelMinSize; the game's is 12).
     constexpr int kWorldDetailPixels[4] = { 64, 40, 24, 0 };
     bool LowEndActive();
+    // The low-end mode on by the player's choice or Auto (not only for a safe-mode start): its one-time choices,
+    // saved in the settings, are made only then.
+    bool LowEndChosen();
+    // Safe mode: the last start ended before the game got going (NfscActivity sets NFSC_SAFE_MODE). This start
+    // runs at 60 FPS at most, in the low-end mode and on the renderer's compatible path; nothing of it is saved.
+    bool SafeMode();
     // The 3D resolution in effect (Prefs::sceneScale, Auto resolved), 50..100 %, and what Auto picks on this GPU.
     int SceneScalePercent();
-    // The diagnostics' switches as the renderer's environment (before the device is made: NoteGpu), and a line
-    // for the log. LostShadersFile: where the renderer lists the last lost device's shaders.
-    void ApplyDiagnostics();
-    std::filesystem::path LostShadersFile();
     int SceneScaleAuto();
     const char* GpuName();
     void LoadPrefs();

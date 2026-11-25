@@ -66,7 +66,7 @@ namespace port
             s_work.line.clear();
             if (r.Ok())
             {
-                s_work.result = std::format("{}: {}", what, L("listo, los 78 archivos coinciden con el disco conocido", "done, all 78 files match the known disc"));
+                s_work.result = std::format("{}: {}", what, L("listo, el juego está completo y sin daños", "done, the game is complete and undamaged"));
                 if (installs)
                     s_work.installed = true;
             }
@@ -168,13 +168,13 @@ namespace port
                 fprintf(stderr, "[port] import image: opened: %s\n", r.Ok() ? "ok" : r.message.c_str());
                 if (r.Ok())
                 {
-                    SetLine(L("Revisando default.xex (la edición del juego)", "Checking default.xex (the game's edition)"));
+                    SetLine(L("Revisando la edición del juego", "Checking the game's edition"));
                     r = install::CheckGameVersion(*source);
                     fprintf(stderr, "[port] import image: default.xex: %s\n", r.Ok() ? "the Collector's Edition (USA)" : r.message.c_str());
                 }
                 if (r.Ok())
                 {
-                    SetLine(L("Revisando la lista de archivos", "Checking the list of files"));
+                    SetLine(L("Revisando los archivos", "Checking the files"));
                     r = install::CheckSource(*source);
                     fprintf(stderr, "[port] import image: files: %s\n", r.Ok() ? "all 78" : r.message.c_str());
                 }
@@ -343,7 +343,7 @@ namespace port
             const ImVec2 wa(vp->WorkPos.x + 24 * s, vp->WorkPos.y + 16 * s), wb(vp->WorkPos.x + vp->WorkSize.x - 24 * s, vp->WorkPos.y + vp->WorkSize.y - 16 * s);
             ImGui::SetCursorScreenPos(wa);
             ImGui::BeginChild("##mhdr", ImVec2(wb.x - wa.x, 80 * s), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
-            Header(L("FALTA EL JUEGO", "GAME MISSING"), L("NFS Carbon · port Android · importá tu propio disco", "NFS Carbon · Android port · import your own disc"));
+            Header(L("FALTA EL JUEGO", "GAME MISSING"), L("NFS Carbon para Android · se juega con tu propio disco", "NFS Carbon for Android · played from your own disc"));
             ImGui::EndChild();
 
             // Left: what is needed. Right: the actions.
@@ -352,19 +352,14 @@ namespace port
             ImGui::SetCursorScreenPos(ImVec2(wa.x + 20 * s, top + 14 * s));
             ImGui::BeginChild("##need", ImVec2(split - wa.x - 54 * s, wb.y - top - 28 * s), ImGuiChildFlags_None, ImGuiWindowFlags_NoBackground);
             Section(L("QUÉ HACE FALTA", "WHAT IS NEEDED"));
-            Note(L("Tu copia de Need for Speed: Carbon Collector's Edition de Xbox 360, región USA (NTSC-U). "
+            Note(L("Tu copia de Need for Speed: Carbon Collector's Edition de Xbox 360, región USA. "
                    "Otras ediciones todavía no funcionan.",
-                   "Your copy of Need for Speed: Carbon Collector's Edition for Xbox 360, USA region (NTSC-U). "
+                   "Your copy of Need for Speed: Carbon Collector's Edition for Xbox 360, USA region. "
                    "Other editions don't work yet."), kText);
-            Note(L("Como imagen .iso / XISO, o la carpeta con el disco extraído (78 archivos, unos 6 GB).",
-                   "As an .iso / XISO image, or the folder with the extracted disc (78 files, about 6 GB)."), kText);
-            Note(L("Se verifica el default.xex (SHA-256 922c7a1a…bec1815) y cada archivo contra el disco conocido.",
-                   "default.xex is checked (SHA-256 922c7a1a…bec1815), and every file against the known disc."));
-            Section(L("CÓDIGO DEL JUEGO", "GAME CODE"));
-            Note(L("El código recompilado (libspeedbreaker.so) se arma en la PC desde tu default.xex y se copia al teléfono: "
-                   "la app no trae nada del juego.",
-                   "The recompiled code (libspeedbreaker.so) is built on a PC from your default.xex and copied to the phone: "
-                   "the app carries nothing of the game."));
+            Note(L("Como imagen .iso, o la carpeta con el disco extraído (unos 6 GB). Al importarlo, la app revisa que esté "
+                   "completo y sin daños.",
+                   "As an .iso image, or the folder with the extracted disc (about 6 GB). Importing it, the app checks that it is "
+                   "complete and undamaged."), kText);
             Section(L("ESTADO", "STATUS"));
             std::string line, result;
             bool ok = false;
@@ -374,12 +369,9 @@ namespace port
                 result = s_work.result;
                 ok = s_work.ok;
             }
-            static std::string folder;
-            folder = std::format("{} {}", L("Carpeta:", "Folder:"), GameDir().string());
-            StatusLine(pal::NEON, L("Código del juego (libspeedbreaker.so): listo", "The game's code (libspeedbreaker.so): ready"));
-            StatusLine(ok ? pal::NEON : pal::WARM, ok ? L("Archivos del disco: verificados", "The disc's files: verified")
-                                                      : L("Archivos del disco: faltan o no se verificaron", "The disc's files: missing or not verified"));
-            Note(folder.c_str());
+            StatusLine(pal::NEON, L("Código del juego: listo", "The game's code: ready"));
+            StatusLine(ok ? pal::NEON : pal::WARM, ok ? L("Archivos del juego: listos", "The game's files: ready")
+                                                      : L("Archivos del juego: faltan o están dañados", "The game's files: missing or damaged"));
             if (s_work.running)
             {
                 Note(line.c_str(), kNeon);
@@ -601,12 +593,12 @@ namespace port
             r = install::OpenDiscSource(name, source, options);
             if (r.Ok())
             {
-                sink(0.0f, L("Revisando default.xex (la edición del juego)", "Checking default.xex (the game's edition)"));
+                sink(0.0f, L("Revisando la edición del juego", "Checking the game's edition"));
                 r = install::CheckGameVersion(*source);
             }
             if (r.Ok())
             {
-                sink(0.0f, L("Revisando la lista de archivos", "Checking the list of files"));
+                sink(0.0f, L("Revisando los archivos", "Checking the files"));
                 r = install::CheckSource(*source);
             }
             if (r.Ok())

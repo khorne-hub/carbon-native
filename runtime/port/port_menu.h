@@ -14,6 +14,10 @@ namespace port::menu
     // (0 graphics .. 6 credits), scrolled to `scroll` points, or its preview
     // with a scene (1 night, 2 day).
     void OpenAt(int tab, float scroll, bool preview, int scene);
+    // Back (Android's, a pad's B): the question, the preview or the licences close, else the menu asks to
+    // save if something waits (else closes). Watch: each frame; the menu closed another way drops what wasn't saved.
+    void Back();
+    void Watch();
 }
 
 namespace port

@@ -4,9 +4,12 @@
 #include "port.h"
 #include "port_fps.h"
 #include "port_jni.h"
+#include "port_menu.h"
 #include "port_settings.h"
 #include "port_touch.h"
 
+#include <apu/audio.h>
+#include <cpu/guest_time.h>
 #include <ui/ui.h>
 #include <video/presenter.h>
 
@@ -26,6 +29,7 @@ namespace port
     namespace
     {
         bool s_menuInModal = false;  // our menu opened from the missing-game screen
+        bool s_frozen = false;       // the game frozen under one of our screens (FreezeUnderOurScreens)
         std::chrono::steady_clock::time_point s_last = std::chrono::steady_clock::now();
     }
 
@@ -35,14 +39,11 @@ namespace port
     void Init()
     {
         LoadPrefs();
-        // Safe mode (the app saw the last start end before the game got going: NfscActivity): 60 FPS, the
-        // low-end mode, no Smooth Motion (port_fps.cpp, hfr.cpp read NFSC_SAFE_MODE too).
-        if (std::getenv("NFSC_SAFE_MODE"))
-        {
-            P().fps = 60;
-            SavePrefs();
-            fprintf(stderr, "[port] safe mode: the last start ended early; 60 FPS, the low-end mode, no Smooth Motion\n");
-        }
+        // Safe mode (the app saw the last start end before the game got going: NfscActivity): 60 FPS at most, the
+        // low-end mode, no Smooth Motion, the renderer's compatible path (port_fps.cpp, hfr.cpp read it too). Quiet:
+        // only this start, nothing of it saved.
+        if (SafeMode())
+            fprintf(stderr, "[port] safe mode: the last start ended early; 60 FPS at most, the low-end mode, no Smooth Motion\n");
         touch::Init();
         fps::Apply();
         fprintf(stderr, "[port] ready: language %s, touch %s, frame rate %d\n", P().lang == Lang::Es ? "es" : "en",
@@ -61,22 +62,18 @@ namespace port
         {
             if (touch::Editing())
             {
-                touch::EndEdit();
+                touch::EditorBack();
                 return true;
             }
             if (s_menuInModal)
             {
-                SavePrefs();
-                s_menuInModal = false;
+                menu::Back();
                 return true;
             }
             if (ui::HasModal())
                 return true;
             if (ui::SettingsOpen())
-            {
-                SavePrefs();
-                ui::CloseSettings();
-            }
+                menu::Back();
             else
                 ui::OpenSettings();
             return true;
@@ -89,7 +86,8 @@ namespace port
         return touch::ProcessEvent(e);
     }
 
-    bool WantsFrame() { return touch::Visible(); }
+    // (Frozen: frames until our screen closes and Update lets the game go, which then presents again.)
+    bool WantsFrame() { return touch::Visible() || s_frozen; }
 
     void DrawOverlay()
     {
@@ -98,8 +96,38 @@ namespace port
         touch::Draw();
     }
 
+    // Our screens over the game (the settings, the controls' editor) freeze it whole: every guest clock stops at
+    // once (its logic, timers, vblank: no world steps, a race's clock stands still), the audio output pauses, and
+    // the game reads no input; the presenter keeps drawing its last picture under our screen at the display's rate.
+    // Closing the screen lets it go on where it stood. As the app's background suspension does
+    // (video::SuspendGame), without holding the GPU. If the app goes to the background meanwhile, coming back resumes
+    // the clocks: they are stopped again here.
+    void FreezeUnderOurScreens()
+    {
+        const bool over = !s_menuInModal && (ui::SettingsOpen() || touch::Editing());
+        if (over && (!s_frozen || !guesttime::Suspended()))
+        {
+            if (guesttime::Suspend())
+            {
+                apu::SuspendOutput();
+                if (!s_frozen)
+                    fprintf(stderr, "[port] the game frozen under our %s\n", touch::Editing() ? "controls' editor" : "settings");
+                s_frozen = true;
+            }
+        }
+        else if (!over && s_frozen)
+        {
+            s_frozen = false;
+            if (guesttime::Resume())
+                apu::ResumeOutput();
+            fprintf(stderr, "[port] the game goes on\n");
+        }
+    }
+
     void Update()
     {
+        menu::Watch();
+        FreezeUnderOurScreens();
         const auto now = std::chrono::steady_clock::now();
         const double dt = std::min(std::chrono::duration<double>(now - s_last).count(), 0.1);
         s_last = now;
@@ -128,7 +156,11 @@ namespace port
     void Pause()
     {
         touch::ReleaseAll();
-        SavePrefs();
+        if (!ui::SettingsOpen() && !s_menuInModal)
+            SavePrefs();  // (the settings' changes wait for SAVE)
+        // Leaving the app isn't a start that went wrong: the next one is not in safe mode.
+        std::error_code ec;
+        std::filesystem::remove(DataDir() / "launch_pending", ec);
     }
 
     void Resume() { fps::Apply(); }

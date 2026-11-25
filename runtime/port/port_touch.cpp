@@ -65,6 +65,7 @@ namespace port::touch
             float value = 0;     // pedals: depth; steer: -1..1
             float startX = 0;    // the wheel: where the thumb landed
             uint64_t downAt = 0; // when the finger landed (a quick tap is held a moment: MinHold)
+            uint16_t pressBits = 0;  // what it presses, decided as the finger lands (Bits)
         };
 
         // Defaults. The game's own controls are to be checked with it (phase 2):
@@ -136,6 +137,9 @@ namespace port::touch
         uint16_t s_buttons = 0;
         float s_gas = 0, s_brake = 0;
         bool s_any = false;          // anything held (Merge takes the axes)
+        // Touch > Gas as a lever (Prefs::analogPedals): the gas stays where the finger left it (0..1); racing only.
+        float s_gasLever = 0;
+        uint64_t s_gasTapAt = 0;     // the last quick tap on the lever (two in a row: back to 0)
         // Arrows (Buttons mode): fingers on the left and right arrows.
         SDL_FingerID s_leftFinger = 0, s_rightFinger = 0;
         // Tilt.
@@ -160,6 +164,10 @@ namespace port::touch
         bool s_wasRacing = false;
         int s_editLayer = kRace;      // the layer the editor shows
         bool s_editing = false;
+        // The editor's changes wait for SAVE: its layout and profile as it opened (CANCEL / Back puts them back).
+        std::vector<Control> s_editSaved;
+        std::string s_editProfile;
+        bool s_editAsk = false;  // "save the changes?" over the editor
         bool s_moreOpen = false;      // the menus' MORE buttons shown
 
         // Gestures on the free part of the screen. Menus (racing style): a tap is A, a slide steps the D-pad
@@ -185,6 +193,7 @@ namespace port::touch
         struct Mark { float x, y; int dir; uint64_t at; };  // dir: -1 tap, 0..3 up/down/left/right, 4/5 LB/RB
         std::vector<Mark> s_marks;
         uint64_t s_layerSince = 0;    // the menus' hint shows for a while after they come up
+        bool s_hintAgain = false;     // show it again from now (the session's first tap in the menus)
         int s_lastLayer = -1;
         float s_camOut = 0;           // the camera's turn, -1..1, eased
         std::atomic<float> s_camYaw{ 0.0f };  // radians, for the game's camera hook (CameraYaw)
@@ -288,15 +297,27 @@ namespace port::touch
         bool s_active = true;
         bool Shown() { return s_active && P().touch && !(P().hideWithPad && s_lastPad > s_lastTouch); }
 
+        // The gas as a lever (Touch > Gas as a lever); else the pedals are buttons: pressed is full, let go is nothing.
+        bool Lever() { return P().analogPedals; }
+
         float PedalDepth(const Control& c, float py)
         {
-            if (!P().analogPedals)
+            if (!Lever() || c.kind != Kind::Gas)
                 return 1.0f;
+            // The lever: the finger's height on it, the bottom tenth 0 (let go), the top tenth full.
             ImVec2 a, b;
             Rect(c, a, b);
-            // The lower 15% is already a fifth; the top is full.
             const float t = std::clamp((b.y - py) / (b.y - a.y), 0.0f, 1.0f);
-            return std::clamp(0.2f + t * 0.95f, 0.0f, 1.0f);
+            return t < 0.1f ? 0.0f : t > 0.9f ? 1.0f : (t - 0.1f) / 0.8f;
+        }
+
+        // What a button presses now: PAUSA in the game's pause menu is its Back (the menu takes B to resume, not
+        // START), so the same button pauses and resumes.
+        uint16_t Bits(const Control& c)
+        {
+            if (c.bits == kStart && !std::strcmp(c.id, "pause") && Racing() && GamePaused())
+                return kB;
+            return c.bits;
         }
 
         void Recompute()  // s_mutex held
@@ -315,7 +336,7 @@ namespace port::touch
                     brake = std::max(brake, c.value);
                 else if (c.kind == Kind::Button)
                 {
-                    buttons |= c.bits;
+                    buttons |= c.pressBits;
                     if (c.gasToo || !std::strcmp(c.id, "rt") || !std::strcmp(c.id, "mrt"))
                         gas = 1.0f;
                     if (!std::strcmp(c.id, "lt") || !std::strcmp(c.id, "mlt"))
@@ -325,7 +346,7 @@ namespace port::touch
             s_buttons = buttons | s_pulseBits;
             s_gas = std::max(gas, s_pulseGas);
             s_brake = std::max(brake, s_pulseBrake);
-            s_any = any || s_steerHeld || P().steer == Steer::Tilt || s_pulseBits || s_g.camera;
+            s_any = any || s_steerHeld || P().steer == Steer::Tilt || s_pulseBits || s_g.camera || s_gasLever > 0;
         }
 
         uint64_t NowMs() { return SDL_GetTicks(); }
@@ -459,6 +480,14 @@ namespace port::touch
             {
                 QueuePulse(kA);
                 AddMark(px, py, -1);
+                // The first tap of the session (it skips the movies or takes PRESS START): the gestures' hint
+                // again, for the screens that come next (the alias, the first menus).
+                static bool firstTap = true;
+                if (firstTap)
+                {
+                    firstTap = false;
+                    s_hintAgain = true;
+                }
             }
             s_g = {};
         }
@@ -468,6 +497,7 @@ namespace port::touch
             c.finger = f;
             c.held = true;
             c.downAt = SDL_GetTicks();
+            c.pressBits = Bits(c);
             if (c.kind == Kind::Gas || c.kind == Kind::Brake)
                 c.value = PedalDepth(c, py);
             else if (c.kind == Kind::Steer)
@@ -475,6 +505,10 @@ namespace port::touch
                 c.startX = px;
                 s_steerHeld = true;
             }
+            if (c.kind == Kind::Gas && Lever())
+                s_gasLever = c.value;
+            if (c.kind == Kind::Brake && Lever())
+                s_gasLever = 0;  // braking lets the gas lever go, as a foot off the pedal
             if (c.kind == Kind::Button && P().haptics)
                 jni::Vibrate(12);
             if (!std::strcmp(c.id, "torace"))
@@ -505,6 +539,8 @@ namespace port::touch
         // --- The editor ---------------------------------------------------
         bool EditorEvent(const SDL_Event& e)
         {
+            if (s_editAsk)
+                return false;  // the question takes every touch (ImGui's)
             const float px = e.tfinger.x * W(), py = e.tfinger.y * H();
             const bool inBar = px >= s_barA.x && px <= s_barB.x && py >= s_barA.y && py <= s_barB.y;
             if (e.type == SDL_EVENT_FINGER_DOWN)
@@ -849,7 +885,20 @@ namespace port::touch
                 const ImVec2 box[6] = { ImVec2(pa.x + cut, pa.y), ImVec2(pb.x, pa.y), ImVec2(pb.x, pb.y - cut), ImVec2(pb.x - cut, pb.y), ImVec2(pa.x, pb.y),
                     ImVec2(pa.x, pa.y + cut) };
                 d->AddConvexPolyFilled(box, 6, pal::Alpha(held ? pal::NEON : pal::HALO, (held ? 0.22f : 0.14f) * alpha));
+                {
+                    const float in = 4.0f * s;
+                    const ImVec2 inner[6] = { ImVec2(box[0].x, box[0].y + in), ImVec2(box[1].x - in, box[1].y + in), ImVec2(box[2].x - in, box[2].y),
+                        ImVec2(box[3].x, box[3].y - in), ImVec2(box[4].x + in, box[4].y - in), ImVec2(box[5].x + in, box[5].y) };
+                    d->AddPolyline(inner, 6, pal::Alpha(pal::HALO, 0.30f * alpha), ImDrawFlags_Closed, 6.0f * s);
+                }
                 NeonPolyline(d, box, 6, true, pal::NEON, (held ? 3.2f : 2.2f) * s, alpha, true);
+                // Segments along the bottom edge, from the centre outwards (lit while held).
+                for (int k = 0; k < 5; k++)
+                {
+                    const float t0 = 0.18f + 0.14f * float(k), x0 = side == 0 ? pb.x - (pb.x - pa.x) * t0 : pa.x + (pb.x - pa.x) * t0;
+                    const float x1 = x0 + (side == 0 ? -1.0f : 1.0f) * (pb.x - pa.x) * 0.09f, y = pb.y - 9.0f * s;
+                    d->AddLine(ImVec2(x0, y), ImVec2(x1, y), pal::Alpha(held ? pal::NEON_CORE : pal::NEON, (held ? 0.95f : 0.35f) * alpha), 3.0f * s);
+                }
                 const float cx = (pa.x + pb.x) * 0.5f, cy = (pa.y + pb.y) * 0.5f, h = (pb.y - pa.y) * 0.24f, dir = side == 0 ? -1.0f : 1.0f;
                 for (int k = 0; k < 2; k++)
                 {
@@ -891,16 +940,39 @@ namespace port::touch
             const float cut = 16 * s;
             const ImVec2 box[6] = { ImVec2(a.x + cut, a.y), ImVec2(b.x, a.y), ImVec2(b.x, b.y - cut), ImVec2(b.x - cut, b.y), ImVec2(a.x, b.y), ImVec2(a.x, a.y + cut) };
             d->AddConvexPolyFilled(box, 6, pal::Alpha(pal::HALO, 0.16f * alpha));
-            // The depth, from the bottom up, and its edge.
-            if (c.held)
             {
-                const float top = b.y - (b.y - a.y) * c.value;
+                const float in = 4.0f * s;
+                const ImVec2 inner[6] = { ImVec2(box[0].x, box[0].y + in), ImVec2(box[1].x - in, box[1].y + in), ImVec2(box[2].x - in, box[2].y),
+                    ImVec2(box[3].x, box[3].y - in), ImVec2(box[4].x + in, box[4].y - in), ImVec2(box[5].x + in, box[5].y) };
+                d->AddPolyline(inner, 6, pal::Alpha(pal::HALO, 0.30f * alpha), ImDrawFlags_Closed, 6.0f * s);
+            }
+            const bool lever = gas && Lever();
+            const float level = lever ? (c.held ? c.value : s_gasLever) : c.held ? c.value : 0.0f;
+            if (lever)
+                for (int k = 1; k < 4; k++)
+                {
+                    const float y = b.y - (b.y - a.y) * (0.1f + 0.8f * float(k) / 4.0f);
+                    d->AddLine(ImVec2(b.x - 14 * s, y), ImVec2(b.x - 4 * s, y), pal::Alpha(lit, 0.75f * alpha), 2.0f * s);
+                }
+            // The depth (a button: all of it while held; the lever: where it was left), from the bottom up, and its edge.
+            if (level > 0.001f)
+            {
+                const float top = b.y - (b.y - a.y) * (lever ? 0.1f + 0.8f * level : level);
                 d->PushClipRect(ImVec2(a.x, top), b, true);
                 d->AddConvexPolyFilled(box, 6, pal::Alpha(lit, 0.10f * alpha));
                 d->AddRectFilledMultiColor(ImVec2(a.x, top), b, pal::Alpha(lit, 0.08f * alpha), pal::Alpha(lit, 0.08f * alpha), pal::Alpha(lit, 0.40f * alpha),
                     pal::Alpha(lit, 0.40f * alpha));
                 d->PopClipRect();
                 NeonLine(d, ImVec2(a.x + 5 * s, top), ImVec2(b.x - 5 * s, top), lit, 2.4f * s, alpha, true);
+                if (lever)
+                {
+                    // The lever's mark: notches on both sides, so where it stands reads at a glance.
+                    const float n = 7.0f * s;
+                    const ImVec2 l[3] = { ImVec2(a.x - n, top - n), ImVec2(a.x + 2 * s, top), ImVec2(a.x - n, top + n) };
+                    const ImVec2 r[3] = { ImVec2(b.x + n, top - n), ImVec2(b.x - 2 * s, top), ImVec2(b.x + n, top + n) };
+                    d->AddTriangleFilled(l[0], l[1], l[2], pal::Alpha(pal::NEON_CORE, alpha));
+                    d->AddTriangleFilled(r[0], r[1], r[2], pal::Alpha(pal::NEON_CORE, alpha));
+                }
             }
             // Grip ridges.
             for (int k = 1; k < 7; k++)
@@ -933,12 +1005,16 @@ namespace port::touch
             const float r = Radius(c), s = S();
             const Fx& f = FxOf(c);
             const float g = f.glow;
-            // A clear face, a lit ring with ticks, the icon; held: lit through.
+            // A clear face with a soft inner shadow, a lit ring with ticks, the icon; held: lit through, and a pulse of
+            // light round it while the finger stays.
             d->AddCircleFilled(o, r, pal::Alpha(pal::HALO, (0.15f - 0.05f * g) * alpha), 48);
+            d->AddCircle(o, r - 4.0f * s, pal::Alpha(pal::HALO, 0.30f * alpha), 48, 6.0f * s);
             if (g > 0.01f)
             {
+                const float beat = 0.75f + 0.25f * std::sin(float(ImGui::GetTime()) * 9.0f);
                 d->AddCircleFilled(o, r, pal::Alpha(pal::NEON, 0.24f * g * alpha), 48);
-                d->AddCircleFilled(o, r * 1.18f, pal::Alpha(pal::NEON, 0.06f * g * alpha), 48);
+                for (int k = 1; k <= 3; k++)
+                    d->AddCircleFilled(o, r * (1.0f + 0.14f * float(k)), pal::Alpha(pal::NEON, (0.09f / float(k)) * g * beat * alpha), 48);
             }
             NeonCircle(d, o, r, pal::NEON, (2.2f + 1.2f * g) * s, alpha, true);
             d->AddCircle(o, r * 0.84f, pal::Alpha(pal::NEON, (0.28f + 0.3f * g) * alpha), 48, 1.0f * s);
@@ -1049,11 +1125,19 @@ namespace port::touch
             const int layer = ActiveLayer();
             if (layer != s_lastLayer)
             {
+                // The hint the first few times the menus come up in a session (the movies, the first pauses), not
+                // at every pause.
+                static int hints = 0;
                 s_lastLayer = layer;
-                s_layerSince = now;
+                s_layerSince = layer == kMenu && hints++ < 3 ? now : 0;
                 s_moreOpen = false;
             }
-            if (layer == kMenu && !PadStyle() && now - s_layerSince < 6000)
+            if (s_hintAgain)
+            {
+                s_hintAgain = false;
+                s_layerSince = now + 1500;  // after the screen the tap leads to has come up
+            }
+            if (layer == kMenu && !PadStyle() && now >= s_layerSince && now - s_layerSince < 6000)
             {
                 const float age = float(now - s_layerSince) / 1000.0f;
                 const float a = std::clamp(std::min(age * 3.0f, (6.0f - age) * 1.5f), 0.0f, 1.0f);
@@ -1065,6 +1149,67 @@ namespace port::touch
                 NeonLine(d, ImVec2(a0.x, a0.y), ImVec2(a1.x, a0.y), pal::NEON, 1.6f * s, a, true);
                 Hud(d, p, 15, pal::Alpha(pal::TEXT, a), t, 0.0f, 0.14f);
             }
+        }
+
+        bool EditChanged()
+        {
+            if (P().profile != s_editProfile)
+                return true;
+            std::lock_guard lock(s_mutex);
+            if (s_controls.size() != s_editSaved.size())
+                return true;
+            for (size_t i = 0; i < s_controls.size(); i++)
+            {
+                const Control &a = s_controls[i], &b = s_editSaved[i];
+                if (a.x != b.x || a.y != b.y || a.size != b.size || a.alpha != b.alpha || a.visible != b.visible)
+                    return true;
+            }
+            return false;
+        }
+
+        // "Save the changes?" over the editor: SAVE / DISCARD / KEEP EDITING.
+        void DrawEditAsk()
+        {
+            const ImGuiIO& io = ImGui::GetIO();
+            const float s = S();
+            ImGui::SetNextWindowPos(ImVec2(0, 0));
+            ImGui::SetNextWindowSize(io.DisplaySize);
+            ImGui::SetNextWindowFocus();
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(0, 0, 0, 0));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+            ImGui::Begin("##port_edit_ask", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+            ImDrawList* d = ImGui::GetWindowDrawList();
+            d->AddRectFilled(ImVec2(0, 0), io.DisplaySize, pal::Alpha(pal::VOID_, 0.72f));
+            const float pw = std::min(620 * s, io.DisplaySize.x - 40 * s), ph = 236 * s;
+            const ImVec2 pa((io.DisplaySize.x - pw) * 0.5f, (io.DisplaySize.y - ph) * 0.5f), pb(pa.x + pw, pa.y + ph);
+            Plate(d, pa, pb, 18 * s, true, 0.97f);
+            Hud(d, ImVec2(pa.x + 28 * s, pa.y + 22 * s), 22, kText, L("¿GUARDAR CAMBIOS?", "SAVE CHANGES?"), 0.6f, 0.1f);
+            NeonLine(d, ImVec2(pa.x + 28 * s, pa.y + 62 * s), ImVec2(pa.x + 200 * s, pa.y + 62 * s), pal::NEON, 1.6f * s);
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s, pa.y + 78 * s));
+            ImGui::PushTextWrapPos(pb.x - 28 * s);
+            ImGui::PushFont(nullptr, TextSize(16));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kText));
+            ImGui::TextUnformatted(L("Los controles cambiaron. Guardar deja este diseño; Descartar vuelve al de antes.",
+                "The controls changed. Save keeps this layout; Discard goes back to the one before."));
+            ImGui::PopStyleColor();
+            ImGui::PopFont();
+            ImGui::PopTextWrapPos();
+            const float bw = (pw - 56 * s - 2 * 12 * s) / 3.0f, bh = 52 * s, by = pb.y - bh - 22 * s;
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s, by));
+            const bool save = Button(L("GUARDAR##esave", "SAVE##esave"), ImVec2(bw, bh), true);
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s + bw + 12 * s, by));
+            const bool discard = Button(L("DESCARTAR##ediscard", "DISCARD##ediscard"), ImVec2(bw, bh), false);
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s + 2 * (bw + 12 * s), by));
+            const bool keep = Button(L("SEGUIR EDITANDO##ekeep", "KEEP EDITING##ekeep"), ImVec2(bw, bh), false);
+            ImGui::End();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+            if (save)
+                EndEdit();
+            else if (discard)
+                CancelEdit();
+            else if (keep)
+                s_editAsk = false;
         }
 
         void DrawEditor()
@@ -1145,20 +1290,24 @@ namespace port::touch
                 s_profilesRow ? L("perfiles", "profiles") : sel ? Label(*sel) : L("tocá un control y arrastralo", "touch a control and drag it"));
             Hud(ImGui::GetWindowDrawList(), ImVec2(ImGui::GetCursorScreenPos().x + 8 * s, ImGui::GetCursorScreenPos().y + 10 * s), 16, kText, title, 0.4f, 0.08f);
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + inner - 4 * bs.x - 18 * s);
+            ImGui::BeginDisabled(s_editAsk);
             if (Button(s_editLayer == kRace ? L("Ver: menús", "Show: menus") : L("Ver: carrera", "Show: race"), bs))
             {
                 s_editLayer = s_editLayer == kRace ? kMenu : kRace;
                 s_selected = -1;
             }
             ImGui::SameLine();
-            if (Button(s_barBottom ? L("Barra arriba", "Bar up") : L("Barra abajo", "Bar down"), bs))
-                s_barBottom = !s_barBottom;
-            ImGui::SameLine();
             if (Button(s_profilesRow ? L("Controles", "Controls") : L("Perfiles", "Profiles"), bs))
                 s_profilesRow = !s_profilesRow;
             ImGui::SameLine();
-            if (Button(L("Listo##done", "Done##done"), bs, true))
+            const bool changed = EditChanged();
+            if (Button(L("Cancelar##cancel", "Cancel##cancel"), bs))
+                CancelEdit();
+            ImGui::SameLine();
+            if (Button(changed ? L("Guardar##done", "Save##done") : L("Listo##done", "Done##done"), bs, true))
                 EndEdit();
+            ImGui::EndDisabled();
+            ImGui::BeginDisabled(s_editAsk);
             if (!s_profilesRow)
             {
                 ImGui::BeginDisabled(!sel);
@@ -1177,6 +1326,9 @@ namespace port::touch
                 if (Button(sel && !sel->visible ? L("Mostrar", "Show") : L("Ocultar", "Hide"), bs) && sel)
                     sel->visible = !sel->visible;
                 ImGui::EndDisabled();
+                ImGui::SameLine();
+                if (Button(s_barBottom ? L("Barra arriba", "Bar up") : L("Barra abajo", "Bar down"), bs))
+                    s_barBottom = !s_barBottom;
             }
             else
             {
@@ -1218,12 +1370,15 @@ namespace port::touch
                 if (Button(L("Importar", "Import"), bs))
                     jni::PickFile(jni::Pick::Layout);
             }
+            ImGui::EndDisabled();
             s_barA = wa;
             s_barB = ImVec2(wa.x + ImGui::GetWindowSize().x, wa.y + ImGui::GetWindowSize().y);
             ImGui::End();
             ImGui::PopStyleVar(2);
             ImGui::PopStyleColor();
             }
+            if (s_editAsk)
+                DrawEditAsk();
             // A layout picked for import.
             std::string picked;
             if (jni::TakePickedText(jni::Pick::Layout, picked))
@@ -1276,6 +1431,12 @@ namespace port::touch
     void BeginEdit()
     {
         ReleaseAll();
+        {
+            std::lock_guard lock(s_mutex);
+            s_editSaved = s_controls;
+        }
+        s_editProfile = P().profile;
+        s_editAsk = false;
         s_editing = true;
         s_selected = -1;
         s_profileList.clear();
@@ -1286,8 +1447,39 @@ namespace port::touch
         SaveProfile(P().profile);
         SavePrefs();
         s_editing = false;
+        s_editAsk = false;
         s_selected = -1;
         s_dragFinger = 0;
+    }
+
+    void CancelEdit()
+    {
+        const bool otherProfile = P().profile != s_editProfile;
+        {
+            std::lock_guard lock(s_mutex);
+            s_controls = s_editSaved;
+        }
+        P().profile = s_editProfile;
+        if (otherProfile)
+        {
+            SaveProfile(s_editProfile);  // (switching profiles wrote this one as it was edited: as it was again)
+            SavePrefs();
+        }
+        s_editing = false;
+        s_editAsk = false;
+        s_selected = -1;
+        s_dragFinger = 0;
+        ReleaseAll();
+    }
+
+    void EditorBack()
+    {
+        if (s_editAsk)
+            s_editAsk = false;
+        else if (EditChanged())
+            s_editAsk = true;
+        else
+            CancelEdit();
     }
 
     void ReleaseAll()
@@ -1307,6 +1499,7 @@ namespace port::touch
         s_pulseBits = 0;
         s_pulseGas = s_pulseBrake = 0;
         s_camOut = 0;
+        s_gasLever = 0;
         Recompute();
     }
 
@@ -1315,11 +1508,17 @@ namespace port::touch
         switch (e.type)
         {
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+            if (s_lastPad <= s_lastTouch && P().hideWithPad)
+                fprintf(stderr, "[touch] hidden: a controller's button %d\n", int(e.gbutton.button));
             s_lastPad = SDL_GetTicks() + 1;
             return false;
         case SDL_EVENT_GAMEPAD_AXIS_MOTION:
             if (std::abs(int(e.gaxis.value)) > 16000)
+            {
+                if (s_lastPad <= s_lastTouch && P().hideWithPad)
+                    fprintf(stderr, "[touch] hidden: a controller's axis %d at %d\n", int(e.gaxis.axis), int(e.gaxis.value));
                 s_lastPad = SDL_GetTicks() + 1;
+            }
             return false;
         case SDL_EVENT_FINGER_DOWN:
         case SDL_EVENT_FINGER_MOTION:
@@ -1380,7 +1579,11 @@ namespace port::touch
             if (e.type == SDL_EVENT_FINGER_MOTION)
             {
                 if (c.kind == Kind::Gas || c.kind == Kind::Brake)
+                {
                     c.value = PedalDepth(c, py);
+                    if (c.kind == Kind::Gas && Lever())
+                        s_gasLever = c.value;
+                }
                 else if (c.kind == Kind::Steer)
                 {
                     if (P().steer == Steer::Buttons)
@@ -1401,10 +1604,28 @@ namespace port::touch
                 const uint64_t kMinHoldMs = PressMs(160);
                 const uint64_t now = SDL_GetTicks();
                 if (c.kind == Kind::Button && (c.bits || c.gasToo) && now - c.downAt < kMinHoldMs && s_pulses.size() < 16)
-                    s_pulses.push_back({ c.bits, c.gasToo ? 1.0f : 0.0f, 0.0f, now, c.downAt + kMinHoldMs });
+                    s_pulses.push_back({ c.pressBits, c.gasToo ? 1.0f : 0.0f, 0.0f, now, c.downAt + kMinHoldMs });
                 c.held = false;
                 c.finger = 0;
                 c.value = 0;
+                if (c.extra && !s_editing)
+                    s_moreOpen = false;  // one of MORE's buttons pressed: they fold away again
+                if (c.kind == Kind::Gas && Lever())
+                {
+                    // The lever stays where it was left; two quick taps in a row put it back to 0.
+                    if (now - c.downAt < 250)
+                    {
+                        if (s_gasTapAt && now - s_gasTapAt < 450)
+                        {
+                            s_gasLever = 0;
+                            s_gasTapAt = 0;
+                        }
+                        else
+                            s_gasTapAt = now;
+                    }
+                    else
+                        s_gasTapAt = 0;
+                }
                 if (c.kind == Kind::Steer)
                 {
                     s_steerHeld = false;
@@ -1498,7 +1719,9 @@ namespace port::touch
     {
         if (s_editing)
         {
+            SetNeonBoost(1.0f);
             DrawEditor();
+            SetNeonBoost(0.0f);
             return;
         }
         if (!Shown())
@@ -1510,18 +1733,28 @@ namespace port::touch
         {
             s_wasRacing = racing;
             s_pauseMenu = false;
+            s_gasLever = 0;
+            Recompute();
         }
         StepFx();
+        SetNeonBoost(1.0f);
         for (const Control& c : s_controls)
             if (c.visible && OnLayer(c))
                 DrawControl(d, c, P().opacity * c.alpha);
         DrawGestures(d);
+        SetNeonBoost(0.0f);
     }
 
     float CameraYaw() { return s_camYaw.load(std::memory_order_relaxed); }
 
     // Racing and not paused (the game's own state and pause count): the renderer's 3D resolution applies.
     bool RacingUnpaused() { return Racing() && !GamePaused(); }
+
+    bool RacingScene()
+    {
+        static const bool pauseFull = [] { const char* v = std::getenv("NFSC_PAUSE_FULL"); return v && v[0] == '1'; }();
+        return Racing() && (!pauseFull || !GamePaused());
+    }
 
     void Merge(uint16_t& buttons, float& lx, float&, float&, float& ry, float& lt, float& rt)
     {
@@ -1537,6 +1770,8 @@ namespace port::touch
             lx = s_steerOut;
         lt = std::max(lt, s_brake);
         rt = std::max(rt, s_gas);
+        if (Lever() && ActiveLayer() == kRace)
+            rt = std::max(rt, s_gasLever);  // (racing only: not in the pause menu)
     }
 
     // --- Profiles ---------------------------------------------------------

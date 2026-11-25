@@ -55,12 +55,13 @@ namespace port::fps
         // Carbon's Smooth Motion hooks are found but not yet verified with the game on a 120 Hz phone: until they
         // are, above 60 only asks the display for its rate (no in-between pictures). NFSMW_HFR_CARBON=1 tries them.
         const char* v = std::getenv("NFSMW_HFR_CARBON");
-        return hfr::carbon::kHooksReady && v && v[0] == '1' && !std::getenv("NFSC_SAFE_MODE");
+        return hfr::carbon::kHooksReady && v && v[0] == '1' && !SafeMode();
     }
 
     void Apply()
     {
-        const int fps = P().fps;
+        // Safe mode: 60 at most, for this start only (the choice stays saved).
+        const int fps = SafeMode() && (P().fps == 0 || P().fps > 60) ? 60 : P().fps;
         // The game's rate (the runtime's Frame Rate: 30, 60 or Auto).
         const int game = fps == 30 ? 30 : fps < 0 ? settings::kFrameRateAuto : 60;
         if (settings::GetInt(settings::Id::FrameRate) != game)

@@ -10,6 +10,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <format>
+#ifdef __ANDROID__
+#include <port/port_settings.h>
+#endif
 
 namespace video
 {
@@ -84,7 +87,13 @@ namespace video
             if (!show)
                 return;
             s_toasted = true;
+#ifdef __ANDROID__
+            ui::Toast(d.rate == 60 ? port::L("De vuelta a 60 FPS", "Back to 60 fps")
+                : d.reason == FrameRateReason::Hot ? port::L("30 FPS: el teléfono está caliente", "30 fps: the phone is warm")
+                : port::L("30 FPS: más parejo que un 60 que no se sostiene", "30 fps: steadier than a 60 it can't hold"), kToastSeconds);
+#else
             ui::Toast(toast, kToastSeconds);
+#endif
         }
     }
 

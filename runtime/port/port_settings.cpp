@@ -3,6 +3,8 @@
 #ifdef __ANDROID__
 #include "port_settings.h"
 
+#include <SDL3/SDL.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -30,6 +32,7 @@ namespace port
     {
         char s_gpu[256] = {};
         int s_lowEnd = -1;  // decided once (at the device's creation): the mode holds until the next start
+        bool s_lowEndChosen = false;  // by the player or Auto, not only for safe mode
         bool s_loaded = false;
     }
 
@@ -38,18 +41,20 @@ namespace port
         if (!s_loaded)
             LoadPrefs();  // (the device is made before port::Init)
         snprintf(s_gpu, sizeof(s_gpu), "%s", name ? name : "");
-        ApplyDiagnostics();
         const bool mali = std::strstr(s_gpu, "Mali") != nullptr;
-        s_lowEnd = P().lowEnd == 1 || (P().lowEnd == 0 && mali) || std::getenv("NFSC_SAFE_MODE") != nullptr;
-        fprintf(stderr, "[port] low-end mode %s (%s, %s)\n", s_lowEnd ? "on" : "off", P().lowEnd == 0 ? "Auto" : "chosen", s_gpu);
-        if (s_lowEnd && !P().lowEndApplied)
+        s_lowEndChosen = P().lowEnd == 1 || (P().lowEnd == 0 && mali);
+        s_lowEnd = s_lowEndChosen || SafeMode();
+        fprintf(stderr, "[port] low-end mode %s (%s, %s)\n", s_lowEnd ? "on" : "off",
+            !s_lowEndChosen && SafeMode() ? "safe mode" : P().lowEnd == 0 ? "Auto" : "chosen", s_gpu);
+        // (Its one-time choices are saved: not for a start that is in the low-end mode only for safe mode.)
+        if (s_lowEndChosen && !P().lowEndApplied)
         {
             // Once: the game's motion blur (its pass costs Mali ~10 ms a frame at speed); the player can turn it back on.
             P().gameMotionBlur = 0;
             P().lowEndApplied = true;
             SavePrefs();
         }
-        if (s_lowEnd && !P().lowEndDetailApplied)
+        if (s_lowEndChosen && !P().lowEndDetailApplied)
         {
             // Once (also on installs from before): the game's own detail where it draws the most for the least seen
             // (Moto g06, racing): the world's small far objects culled sooner, the cars' reflection cube two faces a
@@ -69,55 +74,9 @@ namespace port
 
     bool LowEndActive() { return s_lowEnd == 1; }
 
-    std::filesystem::path LostShadersFile() { return DataDir() / "lost_shaders.txt"; }
+    bool LowEndChosen() { return s_lowEnd == 1 && s_lowEndChosen; }
 
-    void ApplyDiagnostics()
-    {
-        static bool applied = false;
-        if (applied)
-            return;
-        applied = true;
-        const Prefs& p = P();
-        std::string ps;
-        auto add = [&](const char* list) {
-            if (!ps.empty())
-                ps += ',';
-            ps += list;
-        };
-        if (const char* v = std::getenv("NFSMW_SKIP_PS"); v && *v)
-            add(v);
-        // (Hashes from the race and menu frames' profiles, MALI.md.)
-        if (p.diagNoPost)
-            add("40aabd2c2cd47faa,d434a5333859e425,cacf5e555122683b,9e654f11dd7768ec");
-        if (p.diagNoGrade)
-            add("e1db6ca59e1163be");
-        if (p.diagNoShadow)
-            add("b0537700dc8d4ac6");
-        int lost = 0;
-        if (p.diagSkipLost)
-        {
-            std::ifstream in(LostShadersFile());
-            std::string line;
-            while (std::getline(in, line))
-                if (line.rfind("ps_", 0) == 0 && line.size() >= 19)
-                {
-                    add(line.substr(3, 16).c_str());
-                    lost++;
-                }
-        }
-        if (!ps.empty())
-            setenv("NFSMW_SKIP_PS", ps.c_str(), 1);
-        if (p.diagNoReflect)
-            setenv("NFSMW_SKIP_PITCH", "280", 1);
-        if (p.diagRobust)
-            setenv("NFSMW_ROBUST", "1", 1);
-        if (p.diagNoOcclusion)
-            setenv("NFSMW_OCCLUSION", "0", 1);
-        if (p.diagNoPost || p.diagNoGrade || p.diagNoReflect || p.diagNoShadow || p.diagSkipLost || p.diagRobust || p.diagNoOcclusion)
-            fprintf(stderr, "[port] diagnostics: no post %d, no grade %d, no reflections %d, no shadows %d, last lost device's shaders %d (%d), "
-                "robust buffer access %d, no occlusion queries %d; NFSMW_SKIP_PS=%s\n", p.diagNoPost, p.diagNoGrade, p.diagNoReflect,
-                p.diagNoShadow, p.diagSkipLost, lost, p.diagRobust, p.diagNoOcclusion, ps.c_str());
-    }
+    bool SafeMode() { return std::getenv("NFSC_SAFE_MODE") != nullptr; }
 
     // Auto's 3D resolution: 100 % unless the low-end mode is on; then by the GPU, measured racing (MALI.md, round 2).
     int SceneScaleAuto()
@@ -149,13 +108,27 @@ namespace port
         return g ? std::filesystem::path(g) : DataDir() / "game";
     }
 
+    // Our screens' language until the player picks one: the phone's (Spanish for any Spanish, else English), as the
+    // app's own Java pages (Look.L) speak.
+    Lang PhoneLang()
+    {
+        int count = 0;
+        SDL_Locale** locales = SDL_GetPreferredLocales(&count);
+        const bool es = locales && count > 0 && locales[0] && locales[0]->language && !std::strcmp(locales[0]->language, "es");
+        SDL_free(locales);
+        return es ? Lang::Es : Lang::En;
+    }
+
     void LoadPrefs()
     {
         s_loaded = true;
+        s_prefs.lang = PhoneLang();
         std::ifstream in(File());
         if (!in)
         {
-            fprintf(stderr, "[port] no %s yet: defaults\n", File().string().c_str());
+            fprintf(stderr, "[port] no %s yet: defaults (language %s, the phone's)\n", File().string().c_str(),
+                s_prefs.lang == Lang::Es ? "es" : "en");
+            s_prefs.pedalButtonsApplied = true;
             return;
         }
         Prefs& p = s_prefs;
@@ -178,15 +151,7 @@ namespace port
             else if (k == "low_end") p.lowEnd = i;
             else if (k == "low_end_applied") p.lowEndApplied = i != 0;
             else if (k == "low_end_linear_applied") p.lowEndLinearApplied = i != 0;
-            else if (k == "compat_renderer") p.compatRenderer = i != 0;
             else if (k == "scene_scale") p.sceneScale = i;
-            else if (k == "diag_no_post") p.diagNoPost = i != 0;
-            else if (k == "diag_no_grade") p.diagNoGrade = i != 0;
-            else if (k == "diag_no_reflect") p.diagNoReflect = i != 0;
-            else if (k == "diag_no_shadow") p.diagNoShadow = i != 0;
-            else if (k == "diag_skip_lost") p.diagSkipLost = i != 0;
-            else if (k == "diag_robust") p.diagRobust = i != 0;
-            else if (k == "diag_no_occlusion") p.diagNoOcclusion = i != 0;
             else if (k == "sustained") p.sustained = i != 0;
             else if (k == "keep_on") p.keepOn = i != 0;
             else if (k == "touch") p.touch = i != 0;
@@ -200,6 +165,7 @@ namespace port
             else if (k == "haptics") p.haptics = i != 0;
             else if (k == "hide_with_pad") p.hideWithPad = i != 0;
             else if (k == "analog_pedals") p.analogPedals = i != 0;
+            else if (k == "pedal_buttons_applied") p.pedalButtonsApplied = i != 0;
             else if (k == "pad_style") p.padStyle = i != 0;
             else if (k == "drag_camera") p.dragCamera = i != 0;
             else if (k == "camera_speed") p.cameraSpeed = f;
@@ -240,6 +206,14 @@ namespace port
                 n--;
         }
         fprintf(stderr, "[port] %s: %d values\n", File().string().c_str(), n);
+        if (!p.pedalButtonsApplied)
+        {
+            // Once, on installs from before: the pedals were by depth (analog_pedals=1 by default); now buttons.
+            p.analogPedals = false;
+            p.pedalButtonsApplied = true;
+            SavePrefs();
+            fprintf(stderr, "[port] the gas and the brake are buttons now (once)\n");
+        }
     }
 
     bool SavePrefs()
@@ -249,14 +223,11 @@ namespace port
         static const char* steer[] = { "wheel", "buttons", "slider", "tilt" };
         o << "# nfsc-android: the port's options (the runtime's are in settings.toml)\n"
           << "lang=" << (p.lang == Lang::En ? "en" : "es") << "\nfps=" << p.fps << "\nfps_counter=" << p.fpsCounter << "\nsustained=" << p.sustained << "\nkeep_on=" << p.keepOn
-          << "\nlow_end=" << p.lowEnd << "\nlow_end_applied=" << p.lowEndApplied << "\nlow_end_linear_applied=" << p.lowEndLinearApplied << "\ncompat_renderer=" << p.compatRenderer << "\nscene_scale=" << p.sceneScale
-          << "\ndiag_no_post=" << p.diagNoPost << "\ndiag_no_grade=" << p.diagNoGrade << "\ndiag_no_reflect=" << p.diagNoReflect
-          << "\ndiag_no_shadow=" << p.diagNoShadow << "\ndiag_skip_lost=" << p.diagSkipLost << "\ndiag_robust=" << p.diagRobust
-          << "\ndiag_no_occlusion=" << p.diagNoOcclusion
+          << "\nlow_end=" << p.lowEnd << "\nlow_end_applied=" << p.lowEndApplied << "\nlow_end_linear_applied=" << p.lowEndLinearApplied << "\nscene_scale=" << p.sceneScale
           << "\ntouch=" << p.touch << "\nsteer=" << steer[int(p.steer)] << "\ntilt_range=" << p.tiltRange
           << "\ntilt_deadzone=" << p.tiltDeadzone << "\ntilt_center=" << p.tiltCenter << "\nsteer_smooth=" << p.steerSmooth
           << "\nsteer_speed=" << p.steerSpeed << "\nopacity=" << p.opacity << "\nhaptics=" << p.haptics
-          << "\nhide_with_pad=" << p.hideWithPad << "\nanalog_pedals=" << p.analogPedals << "\npad_style=" << p.padStyle
+          << "\nhide_with_pad=" << p.hideWithPad << "\nanalog_pedals=" << p.analogPedals << "\npedal_buttons_applied=" << p.pedalButtonsApplied << "\npad_style=" << p.padStyle
           << "\ndrag_camera=" << p.dragCamera << "\ncamera_speed=" << p.cameraSpeed << "\nprofile=" << p.profile
           << "\nlog_cap_mb=" << p.logCapMb << "\nlogs_kept=" << p.logsKept << "\nui_scale=" << p.uiScale
           << "\nlook_preset=" << p.lookPreset << "\ncontrast=" << p.contrast << "\nsaturation=" << p.saturation << "\ngamma=" << p.gamma

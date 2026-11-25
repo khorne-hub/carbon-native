@@ -24,6 +24,8 @@
 #include <imgui_internal.h>  // IM_PI
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -46,6 +48,105 @@ namespace port
         bool s_dragging = false;
         bool s_resetScroll = false;
         float s_pendingScroll = -1.0f;  // menu::OpenAt's
+        float s_scrollVel = 0.0f;       // the list's glide after a flick (points a second)
+
+        // Changes wait for SAVE: the menu applies them at once (to see them: opacity, 3D resolution, brightness),
+        // but writes nothing; CLOSE (or Back) with changes asks; Discard puts back what was saved.
+        enum class After { Close, ImportPage, Editor };
+        struct Saved
+        {
+            bool valid = false;
+            Prefs prefs;
+            std::array<double, settings::kCount> stored{};
+        };
+        Saved s_saved;
+        Prefs s_prevPrefs;
+        std::array<double, settings::kCount> s_prevStored{};
+        bool s_tabDirty[kTabs] = {};
+        bool s_ask = false;
+        After s_askThen = After::Close;
+
+        std::array<double, settings::kCount> StoredValues()
+        {
+            std::array<double, settings::kCount> v{};
+            for (size_t i = 0; i < settings::kCount; i++)
+                if (!settings::Info(settings::Id(i)).hidden)
+                    v[i] = settings::GetStoredValue(settings::Id(i));
+            return v;
+        }
+
+        void TakeSnapshot()
+        {
+            s_saved.valid = true;
+            s_saved.prefs = P();
+            s_saved.stored = StoredValues();
+            s_prevPrefs = s_saved.prefs;
+            s_prevStored = s_saved.stored;
+            for (bool& t : s_tabDirty)
+                t = false;
+        }
+
+        bool Pending() { return s_saved.valid && (!(P() == s_saved.prefs) || StoredValues() != s_saved.stored); }
+
+        void SaveChanges()
+        {
+            SavePrefs();
+            if (settings::Dirty() && !settings::Save())
+                ui::Toast(settings::LastError());
+            TakeSnapshot();
+            ui::Toast(L("Cambios guardados", "Changes saved"), 2.0);
+        }
+
+        void DiscardChanges()
+        {
+            if (!s_saved.valid)
+                return;
+            const std::array<double, settings::kCount> now = StoredValues();
+            for (size_t i = 0; i < settings::kCount; i++)
+                if (!settings::Info(settings::Id(i)).hidden && now[i] != s_saved.stored[i])
+                    settings::Set(settings::Id(i), s_saved.stored[i]);
+            P() = s_saved.prefs;
+            fps::Apply();
+            TakeSnapshot();
+        }
+
+        void CloseNow()
+        {
+            s_saved.valid = false;
+            s_ask = false;
+            if (MenuInModal())
+                MenuInModal(false);
+            else
+                ui::CloseSettings();
+        }
+
+        void Proceed(After then)
+        {
+            switch (then)
+            {
+            case After::Close: CloseNow(); break;
+            case After::ImportPage:
+                CloseNow();
+                jni::OpenImportPage();
+                break;
+            case After::Editor:
+                CloseNow();
+                touch::BeginEdit();
+                break;
+            }
+        }
+
+        // Close, the import page or the editor: at once without changes, else the question first.
+        void Leave(After then)
+        {
+            if (Pending())
+            {
+                s_ask = true;
+                s_askThen = then;
+            }
+            else
+                Proceed(then);
+        }
 
         const char* TabName(int t)
         {
@@ -145,7 +246,7 @@ namespace port
         {
             static const std::map<std::string, const char*> es = {
                 { "Internal Resolution", "Resolución interna" }, { "Upscaling", "Escalado" }, { "Scaling", "Escalado" },
-                { "Sharpening", "Nitidez (FSR)" }, { "Anti-Aliasing", "Antialiasing" }, { "Anisotropic Filtering", "Filtrado anisotrópico" },
+                { "Sharpening", "Nitidez" }, { "Anti-Aliasing", "Antialiasing" }, { "Anisotropic Filtering", "Filtrado anisotrópico" },
                 { "Anisotropy", "Filtrado anisotrópico" }, { "Mipmaps", "Mipmaps" }, { "Shadow Resolution", "Resolución de sombras" },
                 { "Aspect Ratio", "Relación de aspecto" }, { "Brightness", "Brillo" }, { "Display Gamma", "Gamma de la 360" },
                 { "Cooler Colors", "Colores más fríos" }, { "Xbox 360 Display Gamma", "Gamma de la Xbox 360" }, { "Bilinear", "Lineal" }, { "Upscaling", "Escalado" }, { "V-Sync", "Sincronía vertical (V-Sync)" }, { "VSync", "Sincronía vertical (V-Sync)" },
@@ -171,7 +272,7 @@ namespace port
             case Id::Sharpening: return "Cuánto afila FSR la imagen agrandada.";
             case Id::AntiAliasing: return "Suaviza los bordes dentados.";
             case Id::AspectRatio: return "Llenar la pantalla (más campo de visión, el HUD en 16:9) o 16:9 con bandas.";
-            case Id::Anisotropy: return "Nitidez de las texturas del piso a lo lejos. Auto: 4x en GPU integradas.";
+            case Id::Anisotropy: return "Nitidez de las texturas del piso a lo lejos. Auto: 4x en la GPU de un teléfono.";
             case Id::Mipmaps: return "Las versiones chicas de las texturas: menos parpadeo a lo lejos.";
             case Id::ShadowResolution: return "Resolución del mapa de sombras del sol (1x = 1600x1600).";
             case Id::Brightness: return "El brillo de la imagen del juego.";
@@ -190,11 +291,25 @@ namespace port
             }
         }
 
+        // English for the runtime's descriptions that speak of other platforms (Steam Deck, iPad, a wheel).
+        const char* EnHelp(Id id)
+        {
+            switch (id)
+            {
+            case Id::InternalResolution: return "The resolution the game draws at (multiples of 720p). Auto picks it by the screen and the GPU.";
+            case Id::Anisotropy: return "Keeps roads and walls sharp at a distance. Auto: 4x on a phone's GPU.";
+            case Id::AspectRatio: return "Fill the screen (a wider view, the HUD at 16:9) or 16:9 with bars.";
+            case Id::Vibration: return "The controller's rumble.";
+            case Id::AntiAliasing: return "Smooths jagged edges.";
+            default: return nullptr;
+            }
+        }
+
         std::string HelpFor(Id id)
         {
             const settings::Option& o = settings::Info(id);
-            const char* es = P().lang == Lang::Es ? EsHelp(id) : nullptr;
-            std::string h = es ? es : o.description ? o.description : "";
+            const char* own = P().lang == Lang::Es ? EsHelp(id) : EnHelp(id);
+            std::string h = own ? own : o.description ? o.description : "";
             if (o.apply == settings::Apply::Restart)
                 h += L(" (se aplica al reiniciar)", " (applies at the next start)");
             if (settings::EnvOverride(id))
@@ -253,14 +368,6 @@ namespace port
                 break;
             }
             ImGui::PopID();
-        }
-
-        void Phase2Row(const char* es, const char* en)
-        {
-            ImGui::BeginDisabled();
-            ActionRow(L(es, en), L("con el juego", "needs the game"),
-                L("El runtime todavía no lo expone: se agrega cuando esté el juego (fase 2).", "The runtime doesn't expose it yet: added once the game is here (phase 2)."));
-            ImGui::EndDisabled();
         }
 
         // The look's presets: contrast, saturation, gamma, temperature.
@@ -330,10 +437,7 @@ namespace port
                           "The races' 3D scene at a lower resolution than the internal one, enlarged with a bilinear filter; the HUD, text and "
                           "menus stay sharp. Lower is faster (50 %: a quarter of the pixels). Auto: 100 % except in low-end mode, where it "
                           "uses the one that keeps a race playable on this phone.")))
-                {
                     P().sceneScale = values[cur];
-                    SavePrefs();
-                }
                 const int pct = SceneScalePercent();
                 char now[128];
                 snprintf(now, sizeof(now), "%s: %d %% (%dx%d)", L("Ahora", "Now"), pct, 1280 * pct / 100, 720 * pct / 100);
@@ -360,27 +464,35 @@ namespace port
             }
             SbRow(Id::Sharpening);
             SbRow(Id::AntiAliasing);
-            Note(L("MSAA: el renderer resuelve las superficies de la 360 sin multimuestreo; el antialiasing es un pase de posproceso (arriba).",
-                   "MSAA: the renderer resolves the 360's surfaces without multisampling; anti-aliasing is a post-processing pass (above)."));
             SbRow(Id::AspectRatio);
 
             Section(L("PRESENTACIÓN", "PRESENTATION"));
             {
-                static const int values[] = { -1, 30, 60, 90, 120, 144, 0 };
-                static const char* names[] = { "Auto (30 si calienta)", "30", "60", "90", "120", "144", "Sin tope" };
-                static const char* namesEn[] = { "Auto (30 when hot)", "30", "60", "90", "120", "144", "No cap" };
+                // Above 60 only with Smooth Motion (in-between pictures): without it the game still draws 60.
+                const bool high = fps::HighRateReady();
+                static const int valuesHigh[] = { -1, 30, 60, 90, 120, 144, 0 }, values60[] = { -1, 30, 60, 0 };
+                static const char* namesHigh[] = { "Auto (30 si calienta)", "30", "60", "90", "120", "144", "Sin tope" };
+                static const char* namesHighEn[] = { "Auto (30 when hot)", "30", "60", "90", "120", "144", "No cap" };
+                static const char* names60[] = { "Auto (30 si calienta)", "30", "60", "Sin tope" };
+                static const char* names60En[] = { "Auto (30 when hot)", "30", "60", "No cap" };
+                const int* values = high ? valuesHigh : values60;
+                const int count = high ? 7 : 4;
+                if (!high && P().fps > 60)
+                {
+                    P().fps = 60;
+                    fps::Apply();
+                }
                 int cur = 2;
-                for (int i = 0; i < 7; i++)
+                for (int i = 0; i < count; i++)
                     if (values[i] == P().fps)
                         cur = i;
                 static std::string help;
-                help = std::string(L("El juego corre su mundo a 60 pasos por segundo. Por encima de 60 se pide esa frecuencia a la pantalla y "
-                                     "se dibujan cuadros intermedios (movimiento suave: 120 en una pantalla de 120 Hz; se aplica al reiniciar; "
-                                     "conectado con el juego en la fase 2). Pantalla: ",
-                                     "The game runs its world at 60 steps a second. Above 60 the display is asked for that rate and pictures in "
-                                     "between are drawn (smooth motion: 120 on a 120 Hz screen; applies at the next start; connected with the "
-                                     "game in phase 2). Display: ")) + jni::RefreshRates() + " Hz.";
-                if (Choice(L("FPS objetivo", "Target FPS"), &cur, P().lang == Lang::Es ? names : namesEn, 7, help.c_str()))
+                help = std::string(L("Cuántos cuadros por segundo dibuja el juego. Auto: 60, o 30 si el teléfono se calienta. Sin tope: sin "
+                                     "sincronía vertical. Pantalla: ",
+                                     "How many pictures a second the game draws. Auto: 60, or 30 when the phone gets hot. No cap: no "
+                                     "V-Sync. Display: ")) + jni::RefreshRates() + " Hz.";
+                const char* const* names = high ? (P().lang == Lang::Es ? namesHigh : namesHighEn) : (P().lang == Lang::Es ? names60 : names60En);
+                if (Choice(L("FPS objetivo", "Target FPS"), &cur, names, count, help.c_str()))
                 {
                     P().fps = values[cur];
                     fps::Apply();
@@ -466,36 +578,23 @@ namespace port
             {
                 static const char* noYes[] = { "No", "Sí" };
                 static const char* noYesEn[] = { "No", "Yes" };
-                int wob = P().ps1Wobble ? 1 : 0, aff = P().ps1Affine ? 1 : 0;
+                int wob = P().ps1Wobble ? 1 : 0;
                 if (Choice(L("Temblor de vértices", "Vertex wobble"), &wob, P().lang == Lang::Es ? noYes : noYesEn, 2,
                         L("Los vértices del mundo y los autos pegados a una grilla de 320x240, como en la PS1: los polígonos tiemblan al moverse. "
                           "El HUD y los menús no.",
                           "The world's and the cars' vertices snapped to a 320x240 grid, as on the PS1: polygons wobble as they move. Not the HUD "
                           "or the menus.")))
                     P().ps1Wobble = wob != 0;
-                if (PendingChoice(L("Texturas sin perspectiva", "Affine textures"), &aff, P().lang == Lang::Es ? noYes : noYesEn, 2,
-                        L("Texturas sin corrección de perspectiva (se deforman de cerca). Va en los shaders del juego: se conecta con el disco.",
-                          "Textures without perspective correction (they warp up close). It goes in the game's shaders: connected with the disc.")))
-                    P().ps1Affine = aff != 0;
             }
             ImGui::EndDisabled();
             PreviewRow();
 
             Section(L("DETALLE DEL JUEGO", "THE GAME'S DETAIL"));
             {
-                const char* help = L("Una opción del propio juego: se elige y se guarda ya, y se aplica cuando se conecte con su código (fase 2, con el disco).",
-                                     "One of the game's own options: chosen and saved now, applied once it is connected with its code (phase 2, with the disc).");
-                static const char* shadows[] = { "No", "Baja", "Alta", "Máxima" };
-                static const char* shadowsEn[] = { "Off", "Low", "High", "Highest" };
                 static const char* onOff[] = { "No", "Sí" };
                 static const char* onOffEn[] = { "Off", "On" };
-                static const char* amount[] = { "Pocas", "Normales", "Muchas" };
-                static const char* amountEn[] = { "Few", "Normal", "Many" };
                 const bool es = P().lang == Lang::Es;
-                P().gameShadows = std::clamp(P().gameShadows, 0, 3);
                 P().gameMotionBlur = std::clamp(P().gameMotionBlur, 0, 1);
-                P().gameBloom = std::clamp(P().gameBloom, 0, 1);
-                P().gameParticles = std::clamp(P().gameParticles, 0, 2);
                 static const char* world[] = { "Muy bajo", "Bajo", "Medio", "Original" };
                 static const char* worldEn[] = { "Very low", "Low", "Medium", "Original" };
                 static const char* carRefl[] = { "Mínimos", "Bajos", "Medios", "Originales" };
@@ -528,9 +627,6 @@ namespace port
                 Choice(L("Desenfoque de movimiento", "Motion blur"), &P().gameMotionBlur, es ? onOff : onOffEn, 2,
                     L("El desenfoque del propio juego a alta velocidad. Se aplica al instante.",
                       "The game's own blur at speed. Applies at once."));
-                PendingChoice(L("Sombras", "Shadows"), &P().gameShadows, es ? shadows : shadowsEn, 4, help);
-                PendingChoice(L("Resplandor (bloom)", "Bloom"), &P().gameBloom, es ? onOff : onOffEn, 2, help);
-                PendingChoice(L("Partículas", "Particles"), &P().gameParticles, es ? amount : amountEn, 3, help);
             }
         }
 
@@ -612,19 +708,16 @@ namespace port
                 static const char* modesEn[] = { "Auto", "On", "Off" };
                 P().lowEnd = std::clamp(P().lowEnd, 0, 2);
                 Choice(L("Modo gama baja", "Low-end mode"), &P().lowEnd, P().lang == Lang::Es ? modes : modesEn, 3,
-                    L("Auto: activo con GPU Mali. Resolución interna Auto a 720p, sin antialiasing, anisotrópico 2x y el desenfoque de "
-                      "movimiento del juego apagado (se puede volver a prender). Se aplica al reiniciar.",
-                      "Auto: on with a Mali GPU. Internal Resolution Auto at 720p, no anti-aliasing, 2x anisotropic filtering and the "
-                      "game's motion blur off (it can be turned back on). Applies at the next start."));
+                    L("Menos resolución y efectos para que el juego vaya más fluido en teléfonos más débiles. Auto: se activa solo "
+                      "donde hace falta. Se aplica al reiniciar.",
+                      "Less resolution and fewer effects so the game runs smoother on weaker phones. Auto: on by itself where it is "
+                      "needed. Applies at the next start."));
                 char now[160];
-                snprintf(now, sizeof(now), "%s: %s (%s)", L("Ahora", "Now"), LowEndActive() ? L("activo", "on") : L("apagado", "off"),
-                    GpuName()[0] ? GpuName() : "GPU ?");
+                snprintf(now, sizeof(now), "%s: %s", L("Ahora", "Now"), LowEndActive() ? L("activo", "on") : L("apagado", "off"));
                 Note(now);
             }
             Section(L("MOTOR", "ENGINE"));
             SbRow(Id::AsyncShaders);
-            Note(L("Mali sin texturas BC: se decodifican a RGBA8 al cargarlas (más memoria). Los Adreno las usan directo.",
-                   "Mali without BC textures: decoded to RGBA8 as they load (more memory). Adreno uses them as they are."));
         }
 
         void TabTouch()
@@ -651,21 +744,18 @@ namespace port
             if (P().steer == Steer::Buttons)
                 Slider(L("Velocidad de las flechas", "Arrow speed"), &P().steerSpeed, 1.0f, 10.0f, 0.5f, "%.1f",
                     L("Tope de giro en 1/n segundos.", "Full lock in 1/n seconds."));
-            Toggle(L("Pedales analógicos", "Analog pedals"), &P().analogPedals,
-                L("Cuanto más arriba en el pedal, más fuerte. Apagado: a fondo siempre.", "The higher on the pedal, the harder. Off: always full."));
+            Toggle(L("Acelerador como palanca", "Gas as a lever"), &P().analogPedals,
+                L("Apagado (de fábrica): acelerador y freno son botones. Encendido: el acelerador queda donde lo dejás; para "
+                  "soltarlo deslizá hasta abajo o tocalo dos veces (frenar también). El freno sigue siendo botón.",
+                  "Off (the default): the gas and the brake are buttons. On: the gas stays where you leave it; to let it go "
+                  "slide to the bottom or tap it twice (braking too). The brake stays a button."));
             Slider(L("Opacidad", "Opacity"), &P().opacity, 0.1f, 1.0f, 0.05f, "%.2f", nullptr);
             Toggle(L("Vibrar al tocar", "Vibrate on touch"), &P().haptics, nullptr);
             Toggle(L("Ocultar con mando", "Hide with a controller"), &P().hideWithPad,
                 L("Se esconden mientras usás un mando; vuelven al tocar la pantalla.", "Hidden while a controller is used; back on a touch."));
             if (ActionRow(L("Editar controles", "Edit controls"), L("Abrir editor", "Open editor"),
                     L("Mover, agrandar, cambiar la opacidad, ocultar, perfiles, exportar e importar.", "Move, resize, fade, hide, profiles, export and import.")))
-            {
-                if (MenuInModal())
-                    MenuInModal(false);
-                else
-                    ui::CloseSettings();
-                touch::BeginEdit();
-            }
+                Leave(After::Editor);
             Section(L("INCLINACIÓN (GIROSCOPIO)", "TILT (MOTION)"));
             const bool tilt = touch::TiltAvailable();
             ImGui::BeginDisabled(!tilt);
@@ -711,7 +801,6 @@ namespace port
             SbRow(Id::MasterVolume);
             SbRow(Id::Mute);
             SbRow(Id::MuteInBackground);
-            Phase2Row("Música / efectos / voces", "Music / effects / speech");
             Note(L("El volumen de música y efectos por separado está en las opciones de audio del propio juego.",
                    "Music and effects volumes are in the game's own audio options."));
         }
@@ -741,51 +830,15 @@ namespace port
             if (Slider(L("Tamaño de la interfaz", "Interface size"), &scale, 70.0f, 140.0f, 5.0f, "%.0f%%", nullptr))
                 P().uiScale = uint32_t(scale);
             Section(L("JUEGO", "GAME"));
-            static std::string dir;
-            dir = GameDir().string();
-            ActionRow(L("Carpeta del juego", "Game folder"), L("Ver", "Show"), dir.c_str());
+            if (ActionRow(L("Actualizar el código del juego", "Update the game's code"), L("Abrir", "Open"),
+                    L("Para una versión nueva: vuelve a la pantalla de importar (el juego se cierra). Ahí tocá SOLO EL CÓDIGO (.SO) y "
+                      "elegí el libspeedbreaker.so nuevo, o JUGAR para volver.",
+                      "For a new version: back to the import page (the game closes). There tap JUST THE CODE (.SO) and pick the new "
+                      "libspeedbreaker.so, or PLAY to come back.")))
+                Leave(After::ImportPage);
             if (ActionRow(L("Verificar archivos del juego", "Verify the game's files"), L("Verificar", "Verify"),
-                    L("Compara los 78 archivos con el disco conocido (SHA-256).", "Checks the 78 files against the known disc (SHA-256).")))
+                    L("Revisa que los archivos del juego estén completos y sin daños.", "Checks that the game's files are complete and undamaged.")))
                 menu::StartVerify();
-            Section(L("RENDERER", "RENDERER"));
-            Toggle(L("Renderer compatible", "Compatible renderer"), &P().compatRenderer,
-                L("El camino que usan los Mali: sin push descriptors y con las texturas BC decodificadas. Si el juego se cierra, "
-                  "probalo. Se aplica al reiniciar (el modo seguro lo usa solo).",
-                  "The path Mali GPUs use: no push descriptors, BC textures decoded. If the game closes, try it. Applies at the next "
-                  "start (safe mode uses it by itself)."));
-            Section(L("DIAGNÓSTICO", "DIAGNOSTICS"));
-            Note(L("Si el juego se cierra con la GPU colgada: activá uno o varios, reiniciá y probá. Si llega al menú, activá de a uno al "
-                   "revés y fijate con cuál vuelve a cerrarse. Se aplican al reiniciar.",
-                   "If the game closes with the GPU hung: turn one or more on, restart and try. If it reaches the menu, turn them back one "
-                   "at a time and see which one makes it close again. They apply at the next start."));
-            Toggle(L("Sin post-proceso (bloom, desenfoques)", "No post-processing (bloom, blurs)"), &P().diagNoPost,
-                L("Saltea la cadena de bloom y desenfoques (4 shaders).", "Leaves out the bloom and blur chain (4 shaders)."));
-            Toggle(L("Sin grado de color (HDR)", "No colour grade (HDR)"), &P().diagNoGrade,
-                L("Saltea el pase de color final del juego: la imagen puede quedar negra o rara, el HUD se ve.",
-                  "Leaves out the game's final colour pass: the picture may go black or odd, the HUD shows."));
-            Toggle(L("Sin reflejos", "No reflections"), &P().diagNoReflect,
-                L("Saltea el cubo de reflejos de los autos (sus caras de 256x256).", "Leaves out the cars' reflection cube (its 256x256 faces)."));
-            Toggle(L("Sin sombras", "No shadows"), &P().diagNoShadow,
-                L("Saltea el pase de sombras suaves (640x360).", "Leaves out the soft shadows' pass (640x360)."));
-            {
-                int lost = 0;
-                std::ifstream in(LostShadersFile());
-                for (std::string line; std::getline(in, line);)
-                    lost += line.rfind("ps_", 0) == 0;
-                static std::string help;
-                help = lost ? std::string(L("Saltea los ", "Leaves out the ")) + std::to_string(lost) +
-                        L(" shaders de las entregas del último cuelgue de la GPU (lost_shaders.txt).",
-                          " shaders of the last GPU hang's submissions (lost_shaders.txt).")
-                            : std::string(L("Todavía no hubo un cuelgue de la GPU con esta versión: no hay lista.",
-                                            "No GPU hang with this version yet: no list."));
-                Toggle(L("Saltear los shaders del último cierre", "Skip the last crash's shaders"), &P().diagSkipLost, help.c_str());
-            }
-            Toggle(L("Acceso a memoria protegido", "Protected memory access"), &P().diagRobust,
-                L("La GPU lee 0 fuera de los buffers en vez de colgarse (robustBufferAccess). Un poco más lento.",
-                  "The GPU reads 0 past a buffer instead of hanging (robustBufferAccess). A little slower."));
-            Toggle(L("Sin consultas de oclusión", "No occlusion queries"), &P().diagNoOcclusion,
-                L("El brillo del sol no se mide en la GPU (no se atenúa tras los edificios).",
-                  "The sun's glare isn't measured on the GPU (it doesn't fade behind buildings)."));
             Section(L("REGISTRO", "LOG"));
             if (ActionRow(L("Compartir registro", "Share the log"), L("Compartir", "Share"),
                     L("El registro de esta sesión, para un reporte de error.", "This session's log, for a bug report.")))
@@ -826,6 +879,7 @@ namespace port
                 const Lang lang0 = P().lang;
                 P() = Prefs();
                 P().lang = lang0;
+                P().pedalButtonsApplied = true;
                 for (int i = 0; i < kPadButtons; i++)
                     P().padMap[i] = int8_t(i);
                 fps::Apply();
@@ -881,8 +935,44 @@ namespace port
     {
         s_licenses = false;
         s_lookPreview = false;
+        s_ask = false;
+        s_scrollVel = 0.0f;
         touch::ReleaseAll();
         ResetFocusHelp();
+        TakeSnapshot();
+    }
+
+    namespace menu
+    {
+        void Back()
+        {
+            if (s_ask)
+                s_ask = false;  // keep editing
+            else if (s_lookPreview)
+            {
+                s_lookPreview = false;
+                look::SetPreviewScene(0);
+            }
+            else if (s_licenses)
+                s_licenses = false;
+            else
+                Leave(After::Close);
+        }
+
+        void Watch()
+        {
+            // Closed another way (three fingers): what wasn't saved goes back.
+            if (s_saved.valid && !ui::SettingsOpen() && !MenuInModal())
+            {
+                if (Pending())
+                {
+                    DiscardChanges();
+                    fprintf(stderr, "[port] settings closed without saving: changes discarded\n");
+                }
+                s_saved.valid = false;
+                s_ask = false;
+            }
+        }
     }
 
     void DrawMenu()
@@ -910,38 +1000,48 @@ namespace port
         // Header and Close.
         ImGui::SetCursorScreenPos(wa);
         ImGui::BeginGroup();
-        ImGui::PushItemWidth(wb.x - wa.x - 180 * s);
-        ImGui::BeginChild("##hdr", ImVec2(wb.x - wa.x - 170 * s, 78 * s), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
-        Header(L("AJUSTES", "SETTINGS"), L("NFS Carbon · port Android", "NFS Carbon · Android port"));
+        // (Clear of SAVE and CLOSE: a child over them would take their touches.)
+        ImGui::PushItemWidth(wb.x - wa.x - 330 * s);
+        ImGui::BeginChild("##hdr", ImVec2(wb.x - wa.x - 320 * s, 78 * s), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
+        Header(L("AJUSTES", "SETTINGS"), L("NFS Carbon para Android", "NFS Carbon for Android"));
         ImGui::EndChild();
         ImGui::PopItemWidth();
         ImGui::EndGroup();
+        // SAVE (lit while something waits to be saved) and CLOSE (asks first then).
+        const bool pending = Pending();
+        if (!pending)
+            for (bool& t : s_tabDirty)
+                t = false;
+        ImGui::BeginDisabled(s_ask);
+        ImGui::SetCursorScreenPos(ImVec2(wb.x - 156 * s - 150 * s, wa.y + 10 * s));
+        if (Button(pending ? L("GUARDAR##save", "SAVE##save") : L("GUARDADO##save", "SAVED##save"), ImVec2(142 * s, 50 * s), pending, pending))
+            SaveChanges();
         ImGui::SetCursorScreenPos(ImVec2(wb.x - 156 * s, wa.y + 10 * s));
-        if (Button(L("CERRAR##close", "CLOSE##close"), ImVec2(156 * s, 50 * s), true) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight) ||
-            ImGui::IsKeyPressed(ImGuiKey_Escape))
-        {
-            if (s_licenses)
-                s_licenses = false;
-            else
-            {
-                SavePrefs();
-                if (MenuInModal())
-                    MenuInModal(false);
-                else
-                    ui::CloseSettings();
-            }
-        }
+        if (Button(L("CERRAR##close", "CLOSE##close"), ImVec2(156 * s, 50 * s), !pending) ||
+            (!s_ask && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight) || ImGui::IsKeyPressed(ImGuiKey_Escape))))
+            menu::Back();
+        ImGui::EndDisabled();
 
         // Tabs.
         const float top = wa.y + 88 * s, tabW = std::clamp((wb.x - wa.x) * 0.22f, 150 * s, 250 * s), tabH = 50 * s;
         for (int t = 0; t < kTabs; t++)
         {
             ImGui::SetCursorScreenPos(ImVec2(wa.x, top + float(t) * (tabH + 8 * s)));
+            ImGui::BeginDisabled(s_ask);
             if (theme::Tab(TabName(t), s_tab == t, ImVec2(tabW, tabH), IconOfTab(t)) && s_tab != t)
             {
                 s_tab = t;
                 s_licenses = false;
                 s_resetScroll = true;
+                s_scrollVel = 0.0f;
+            }
+            ImGui::EndDisabled();
+            if (s_tabDirty[t])
+            {
+                // A changed tab's dot: something there waits for SAVE.
+                const ImVec2 c(wa.x + tabW - 16 * s, top + float(t) * (tabH + 8 * s) + 12 * s);
+                d->AddCircleFilled(c, 7 * s, Alpha(pal::NEON, 0.25f), 16);
+                d->AddCircleFilled(c, 4 * s, pal::NEON_CORE, 16);
             }
         }
 
@@ -954,14 +1054,36 @@ namespace port
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8 * s, 6 * s));
         ImGui::BeginChild("##rows", ImVec2(lb.x - la.x - 16 * s, lb.y - la.y), ImGuiChildFlags_None,
             ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
-        // Drag to scroll (a finger's mouse): past a few points of travel.
-        if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 12 * s))
+        // Drag to scroll (a finger's mouse): a vertical drag past a few points (a horizontal one is a slider's). Let
+        // go moving: the list glides on and slows down. The rows take no tap once it moved (theme: Tapped).
+        ImGui::BeginDisabled(s_ask);
         {
-            ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
-            s_dragging = true;
+            const ImVec2 from = io.MouseClickedPos[0];
+            const bool vertical = std::fabs(io.MousePos.y - from.y) > std::fabs(io.MousePos.x - from.x);
+            if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && (s_dragging || (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+                    ImGui::IsMouseDragging(ImGuiMouseButton_Left, 10 * s) && vertical)))
+            {
+                ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
+                if (io.DeltaTime > 0.0f)
+                    s_scrollVel = 0.7f * s_scrollVel + 0.3f * (-io.MouseDelta.y / io.DeltaTime);
+                s_dragging = true;
+            }
+            else
+            {
+                if (s_dragging && ImGui::IsMouseReleased(ImGuiMouseButton_Left) && std::fabs(io.MouseDelta.y) < 0.5f && io.DeltaTime > 0.08f)
+                    s_scrollVel = 0.0f;  // (a finger that stopped before letting go doesn't fling)
+                s_dragging = false;
+                if (std::fabs(s_scrollVel) > 20.0f * s)
+                {
+                    ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() + s_scrollVel * io.DeltaTime, 0.0f, ImGui::GetScrollMaxY()));
+                    s_scrollVel *= std::exp(-4.0f * io.DeltaTime);
+                    if (ImGui::GetScrollY() <= 0.0f || ImGui::GetScrollY() >= ImGui::GetScrollMaxY())
+                        s_scrollVel = 0.0f;
+                }
+                else
+                    s_scrollVel = 0.0f;
+            }
         }
-        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left))
-            s_dragging = false;
         if (s_resetScroll)
         {
             ImGui::SetScrollY(0.0f);
@@ -1003,8 +1125,20 @@ namespace port
             cd->AddLine(ImVec2(ca.x + cs.x - 2 * s, ca.y), ImVec2(ca.x + cs.x - 2 * s, ca.y + cs.y), Alpha(pal::LINE, 0.8f), 1.0f * s);
             NeonLine(cd, ImVec2(ca.x + cs.x - 2 * s, y), ImVec2(ca.x + cs.x - 2 * s, y + h), pal::NEON, 3.0f * s, 0.85f);
         }
+        ImGui::EndDisabled();
         ImGui::EndChild();
         ImGui::PopStyleVar();
+        // A change this frame marks the tab it was made in.
+        {
+            const std::array<double, settings::kCount> stored = StoredValues();
+            if (!(P() == s_prevPrefs) || stored != s_prevStored)
+            {
+                if (Pending() && !s_licenses)
+                    s_tabDirty[s_tab] = true;
+                s_prevPrefs = P();
+                s_prevStored = stored;
+            }
+        }
 
         // The focused row's help, and a controller's hints.
         const ImVec2 ha(la.x - 8 * s, wb.y - helpH), hb(wb.x, wb.y);
@@ -1043,6 +1177,48 @@ namespace port
             ImGui::PopTextWrapPos();
         }
         ImGui::End();
+        if (s_ask)
+        {
+            // Save the changes? Over the menu, dimmed: SAVE / DISCARD / KEEP EDITING.
+            ImGui::SetNextWindowPos(ImVec2(0, 0));
+            ImGui::SetNextWindowSize(io.DisplaySize);
+            ImGui::SetNextWindowFocus();
+            ImGui::Begin("##port_menu_ask", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+            d = ImGui::GetWindowDrawList();
+            d->AddRectFilled(ImVec2(0, 0), io.DisplaySize, Alpha(pal::VOID_, 0.72f));
+            const float pw = std::min(620 * s, io.DisplaySize.x - 40 * s), ph = 236 * s;
+            const ImVec2 pa((io.DisplaySize.x - pw) * 0.5f, (io.DisplaySize.y - ph) * 0.5f), pb(pa.x + pw, pa.y + ph);
+            Plate(d, pa, pb, 18 * s, true, 0.97f);
+            Hud(d, ImVec2(pa.x + 28 * s, pa.y + 22 * s), 22, kText, L("¿GUARDAR CAMBIOS?", "SAVE CHANGES?"), 0.6f, 0.1f);
+            NeonLine(d, ImVec2(pa.x + 28 * s, pa.y + 62 * s), ImVec2(pa.x + 200 * s, pa.y + 62 * s), pal::NEON, 1.6f * s);
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s, pa.y + 78 * s));
+            ImGui::PushTextWrapPos(pb.x - 28 * s);
+            ImGui::PushFont(nullptr, TextSize(16));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kText));
+            ImGui::TextUnformatted(L("Hay cambios sin guardar. Guardar los escribe; Descartar vuelve a como estaba.",
+                "There are unsaved changes. Save writes them; Discard puts things back as they were."));
+            ImGui::PopStyleColor();
+            ImGui::PopFont();
+            ImGui::PopTextWrapPos();
+            const float bw = (pw - 56 * s - 2 * 12 * s) / 3.0f, bh = 52 * s, by = pb.y - bh - 22 * s;
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s, by));
+            if (Button(L("GUARDAR##asksave", "SAVE##asksave"), ImVec2(bw, bh), true))
+            {
+                SaveChanges();
+                Proceed(s_askThen);
+            }
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s + bw + 12 * s, by));
+            if (Button(L("DESCARTAR##askdiscard", "DISCARD##askdiscard"), ImVec2(bw, bh), false))
+            {
+                DiscardChanges();
+                Proceed(s_askThen);
+            }
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s + 2 * (bw + 12 * s), by));
+            if (Button(L("SEGUIR EDITANDO##askback", "KEEP EDITING##askback"), ImVec2(bw, bh), false) ||
+                ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight) || ImGui::IsKeyPressed(ImGuiKey_Escape))
+                s_ask = false;
+            ImGui::End();
+        }
         ImGui::PopStyleVar(2);
         ImGui::PopStyleColor();
     }

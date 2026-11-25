@@ -34,6 +34,8 @@ namespace port::touch
     // The editor (Settings > Touch > Edit layout, or the missing-game screen).
     void BeginEdit();
     void EndEdit();  // saves the profile
+    void CancelEdit();  // the layout and profile as the editor opened, nothing written
+    void EditorBack();  // Back in the editor: the question closes; else with changes it asks, without them it cancels
     bool Editing();
     // Profiles: touch_<name>.txt in the data folder.
     std::vector<std::string> Profiles();
@@ -56,4 +58,8 @@ namespace port::touch
     float CameraYaw();
     // The game racing (its flow state 6) and not paused: the renderer's 3D resolution (port::SceneScalePercent) applies.
     bool RacingUnpaused();
+    // Racing, its pause menu included: the renderer's 3D resolution holds there too (the world behind the pause
+    // menu is drawn again each frame and blurred: at 1x it cost a Mali-G57 ~130 ms of GPU a frame, 7-9 fps).
+    // NFSC_PAUSE_FULL=1: the pause at 1x, as before.
+    bool RacingScene();
 }

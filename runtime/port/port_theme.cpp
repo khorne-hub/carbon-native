@@ -27,6 +27,28 @@ namespace port::theme
         double s_lastPad = -1.0, s_lastPointer = 0.0;
 
         bool NavLeft() { return ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft) || ImGui::IsKeyPressed(ImGuiKey_LeftArrow) || ImGui::IsKeyPressed(ImGuiKey_GamepadLStickLeft); }
+
+        // A finger that moved before letting go was scrolling the list, not choosing: the row it lands on (the list
+        // scrolls under it, so the finger stays on the same row) must not change. Before, dragging the Graphics list
+        // by its Aspect Ratio row switched it to 16:9 with bars, and a slider took the finger's place.
+        bool Moved()
+        {
+            const ImGuiIO& io = ImGui::GetIO();
+            const float slop = 10.0f * S();
+            return io.MouseDragMaxDistanceSqr[0] > slop * slop;
+        }
+        bool Tapped(bool pressed)
+        {
+            // (Only a press the pointer made: a pad's A or a key activates without moving it.)
+            return pressed && !(ImGui::GetIO().MouseReleased[0] && Moved());
+        }
+        // A finger moving the list up or down (a slider under it keeps its value).
+        bool Scrolling()
+        {
+            const ImGuiIO& io = ImGui::GetIO();
+            const float dy = std::fabs(io.MousePos.y - io.MouseClickedPos[0].y), dx = std::fabs(io.MousePos.x - io.MouseClickedPos[0].x);
+            return io.MouseDown[0] && dy > 10.0f * S() && dy > dx;
+        }
         bool NavRight() { return ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight) || ImGui::IsKeyPressed(ImGuiKey_RightArrow) || ImGui::IsKeyPressed(ImGuiKey_GamepadLStickRight); }
 
         void NoteHelp(const char* help)
@@ -111,7 +133,7 @@ namespace port::theme
             const float w = ImGui::GetContentRegionAvail().x, h = kRowH * s;
             ImGui::PushID(label);
             const ImVec2 a = ImGui::GetCursorScreenPos();
-            const bool clicked = ImGui::InvisibleButton("##c", ImVec2(w, h));
+            const bool clicked = Tapped(ImGui::InvisibleButton("##c", ImVec2(w, h)));
             const ImGuiID id = ImGui::GetItemID();
             const bool focused = ImGui::IsItemFocused(), hot = focused || ImGui::IsItemHovered() || ImGui::IsItemActive();
             const bool off = Disabled();
@@ -312,19 +334,42 @@ namespace port::theme
         }
     }
 
+    namespace
+    {
+        float s_neonBoost = 0.0f;  // SetNeonBoost
+
+        // A neon tube's layers: a dark halo (over the game), soft glows, the line, a white-hot core. Boosted (the
+        // touch controls): a finer line with a wider, brighter glow of two more layers.
+        template <typename Stroke>
+        void NeonLayers(Stroke&& stroke, ImU32 col, float thick, float alpha, bool halo)
+        {
+            if (alpha <= 0.003f)
+                return;
+            const float s = S(), b = s_neonBoost;
+            const bool core = thick >= 1.8f;
+            if (b > 0.0f)
+                thick *= 0.8f;
+            if (halo)
+                stroke(Alpha(HALO, 0.62f * alpha), thick + 4.0f * s);
+            if (b > 0.0f)
+            {
+                stroke(Alpha(col, 0.05f * b * alpha), thick + 26.0f * s);
+                stroke(Alpha(col, 0.09f * b * alpha), thick + 16.0f * s);
+            }
+            stroke(Alpha(col, (0.07f + 0.07f * b) * alpha), thick + 9.0f * s);
+            stroke(Alpha(col, (0.17f + 0.15f * b) * alpha), thick + 4.0f * s);
+            stroke(Alpha(col, alpha), thick);
+            if (core)
+                stroke(Alpha(Mix(col, IM_COL32(255, 255, 255, 255), 0.72f + 0.16f * b), (0.8f + 0.15f * b) * alpha), thick * (0.38f + 0.04f * b));
+        }
+    }
+
+    void SetNeonBoost(float boost) { s_neonBoost = boost; }
+
     void NeonPolyline(ImDrawList* d, const ImVec2* p, int n, bool closed, ImU32 col, float thick, float alpha, bool halo)
     {
-        if (alpha <= 0.003f)
-            return;
-        const float s = S();
         const ImDrawFlags f = closed ? ImDrawFlags_Closed : ImDrawFlags_None;
-        if (halo)
-            d->AddPolyline(p, n, Alpha(HALO, 0.62f * alpha), f, thick + 4.0f * s);
-        d->AddPolyline(p, n, Alpha(col, 0.07f * alpha), f, thick + 9.0f * s);
-        d->AddPolyline(p, n, Alpha(col, 0.17f * alpha), f, thick + 4.0f * s);
-        d->AddPolyline(p, n, Alpha(col, alpha), f, thick);
-        if (thick >= 1.8f)
-            d->AddPolyline(p, n, Alpha(Mix(col, IM_COL32(255, 255, 255, 255), 0.72f), 0.8f * alpha), f, thick * 0.38f);
+        NeonLayers([&](ImU32 k, float t) { d->AddPolyline(p, n, k, f, t); }, col, thick, alpha, halo);
     }
 
     void NeonLine(ImDrawList* d, ImVec2 a, ImVec2 b, ImU32 col, float thick, float alpha, bool halo)
@@ -335,35 +380,18 @@ namespace port::theme
 
     void NeonCircle(ImDrawList* d, ImVec2 c, float r, ImU32 col, float thick, float alpha, bool halo)
     {
-        if (alpha <= 0.003f)
-            return;
-        const float s = S();
-        if (halo)
-            d->AddCircle(c, r, Alpha(HALO, 0.62f * alpha), 0, thick + 4.0f * s);
-        d->AddCircle(c, r, Alpha(col, 0.07f * alpha), 0, thick + 9.0f * s);
-        d->AddCircle(c, r, Alpha(col, 0.17f * alpha), 0, thick + 4.0f * s);
-        d->AddCircle(c, r, Alpha(col, alpha), 0, thick);
-        if (thick >= 1.8f)
-            d->AddCircle(c, r, Alpha(Mix(col, IM_COL32(255, 255, 255, 255), 0.72f), 0.8f * alpha), 0, thick * 0.38f);
+        NeonLayers([&](ImU32 k, float t) { d->AddCircle(c, r, k, 0, t); }, col, thick, alpha, halo);
     }
 
     void NeonArc(ImDrawList* d, ImVec2 c, float r, float a0, float a1, ImU32 col, float thick, float alpha, bool halo)
     {
-        if (alpha <= 0.003f || a0 == a1)
+        if (a0 == a1)
             return;
-        const float s = S();
         const int seg = std::max(6, int(std::fabs(a1 - a0) * 12.0f));
-        auto stroke = [&](ImU32 k, float t) {
+        NeonLayers([&](ImU32 k, float t) {
             d->PathArcTo(c, r, a0, a1, seg);
             d->PathStroke(k, ImDrawFlags_None, t);
-        };
-        if (halo)
-            stroke(Alpha(HALO, 0.62f * alpha), thick + 4.0f * s);
-        stroke(Alpha(col, 0.07f * alpha), thick + 9.0f * s);
-        stroke(Alpha(col, 0.17f * alpha), thick + 4.0f * s);
-        stroke(Alpha(col, alpha), thick);
-        if (thick >= 1.8f)
-            stroke(Alpha(Mix(col, IM_COL32(255, 255, 255, 255), 0.72f), 0.8f * alpha), thick * 0.38f);
+        }, col, thick, alpha, halo);
     }
 
     void Brackets(ImDrawList* d, ImVec2 a, ImVec2 b, float len, ImU32 col, float thick)
@@ -550,7 +578,7 @@ namespace port::theme
         const float s = S();
         ImGui::PushID(label);
         ImGui::BeginDisabled(!enabled);
-        const bool pressed = ImGui::InvisibleButton("##b", size);
+        const bool pressed = Tapped(ImGui::InvisibleButton("##b", size));
         const ImGuiID id = ImGui::GetItemID();
         const bool active = ImGui::IsItemActive();
         const bool hot = ImGui::IsItemHovered() || ImGui::IsItemFocused() || active;
@@ -622,7 +650,7 @@ namespace port::theme
     {
         const float s = S();
         ImGui::PushID(label);
-        const bool pressed = ImGui::InvisibleButton("##t", size);
+        const bool pressed = Tapped(ImGui::InvisibleButton("##t", size));
         const ImGuiID id = ImGui::GetItemID();
         const bool hot = ImGui::IsItemHovered() || ImGui::IsItemFocused() || ImGui::IsItemActive();
         ImGui::PopID();
@@ -680,7 +708,7 @@ namespace port::theme
         const float w = ImGui::GetContentRegionAvail().x, h = kRowH * s;
         ImGui::PushID(label);
         const ImVec2 a = ImGui::GetCursorScreenPos();
-        bool changed = ImGui::InvisibleButton("##s", ImVec2(w, h));
+        bool changed = Tapped(ImGui::InvisibleButton("##s", ImVec2(w, h)));
         const ImGuiID id = ImGui::GetItemID();
         const bool focused = ImGui::IsItemFocused(), hot = focused || ImGui::IsItemHovered() || ImGui::IsItemActive();
         const bool off = Disabled();
@@ -726,8 +754,9 @@ namespace port::theme
         const float w = ImGui::GetContentRegionAvail().x, h = kRowH * s;
         ImGui::PushID(label);
         const ImVec2 a = ImGui::GetCursorScreenPos();
-        ImGui::InvisibleButton("##v", ImVec2(w, h));
+        const bool tapped = Tapped(ImGui::InvisibleButton("##v", ImVec2(w, h)));
         const ImGuiID id = ImGui::GetItemID();
+        const bool activated = ImGui::IsItemActivated();
         const bool focused = ImGui::IsItemFocused(), active = ImGui::IsItemActive(), hot = focused || active || ImGui::IsItemHovered();
         const bool off = Disabled();
         NoteHelp(help);
@@ -736,7 +765,25 @@ namespace port::theme
         const float barW = std::min(300 * s, w * 0.46f);
         const ImVec2 ba(b.x - barW - 10 * s, a.y + 13 * s), bb(b.x - 10 * s, b.y - 13 * s);
         const float old = *value;
-        if (active && ImGui::GetIO().MousePos.x >= ba.x - 20 * s)
+        ImGuiStorage* st = ImGui::GetStateStorage();
+        if (activated)
+            st->SetFloat(id + 7, *value);  // the value when the finger landed
+        // The slider moves only for a finger that set off sideways over it (or a tap on its bar); one going up or
+        // down is scrolling the list, and the value stays as it was.
+        const ImGuiIO& io = ImGui::GetIO();
+        const float dx = std::fabs(io.MousePos.x - io.MouseClickedPos[0].x), dy = std::fabs(io.MousePos.y - io.MouseClickedPos[0].y);
+        if (activated)
+            st->SetInt(id + 8, 0);  // 0 undecided, 1 sliding, 2 scrolling
+        int mode = st->GetInt(id + 8, 0);
+        if (active && mode == 0 && (dx > 8 * s || dy > 8 * s))
+        {
+            mode = dx > dy ? 1 : 2;
+            st->SetInt(id + 8, mode);
+        }
+        const bool onBar = io.MouseClickedPos[0].x >= ba.x - 20 * s;
+        if (active && mode == 2)
+            *value = st->GetFloat(id + 7, *value);
+        else if (((active && mode == 1) || tapped) && onBar)
         {
             float t = std::clamp((ImGui::GetIO().MousePos.x - ba.x) / (bb.x - ba.x), 0.0f, 1.0f);
             float v = min + t * (max - min);
@@ -791,7 +838,7 @@ namespace port::theme
         const float w = ImGui::GetContentRegionAvail().x, h = kRowH * s;
         ImGui::PushID(label);
         const ImVec2 a = ImGui::GetCursorScreenPos();
-        const bool pressed = ImGui::InvisibleButton("##a", ImVec2(w, h));
+        const bool pressed = Tapped(ImGui::InvisibleButton("##a", ImVec2(w, h)));
         const ImGuiID id = ImGui::GetItemID();
         const bool hot = ImGui::IsItemFocused() || ImGui::IsItemHovered() || ImGui::IsItemActive();
         const bool off = Disabled();

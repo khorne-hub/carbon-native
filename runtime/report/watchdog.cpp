@@ -44,6 +44,9 @@
 #else
 #include <pthread.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <port/port_settings.h>
+#endif
 #endif
 
 namespace report
@@ -385,7 +388,12 @@ namespace report
                 fprintf(stderr, "[hang] %s. Hang report: %s\n", reason.c_str(), path.string().c_str());
             else
                 fprintf(stderr, "[hang] %s. Couldn't write the hang report to %s\n", reason.c_str(), path.string().c_str());
+#ifdef __ANDROID__
+            ui::Toast(port::L("El juego parece trabado. Para avisar: Ajustes (botón Atrás) > Sistema > Compartir registro.",
+                "The game seems to have stopped. To report it: Settings (the Back button) > System > Share the log."), 20.0);
+#else
             ui::Toast(std::format("The game seems to have stopped. A hang report was saved; to send it: {}.", detail::kSaveBugReportHint), 20.0);
+#endif
         }
 
 #ifdef _WIN32

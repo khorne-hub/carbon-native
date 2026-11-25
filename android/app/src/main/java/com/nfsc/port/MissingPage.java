@@ -130,7 +130,7 @@ final class MissingPage extends FrameLayout {
         }
     }
 
-    final TextView gpu, xex, code, line;
+    final TextView title, xex, code, line;
     final Light xexLight, codeLight;
     final Button folder, importLib, importIso, play;
     final Bar bar;
@@ -149,8 +149,9 @@ final class MissingPage extends FrameLayout {
         head.addView(new Chevrons(a), new LinearLayout.LayoutParams(Look.pti(a, 46), Look.pti(a, 34)));
         LinearLayout titles = new LinearLayout(a);
         titles.setOrientation(LinearLayout.VERTICAL);
-        titles.addView(Look.hud(a, Look.L("Importá tu juego", "Import your game"), 32, Look.TEXT, true));
-        titles.addView(Look.hud(a, Look.L("NFS Carbon · port Android · la app no trae nada del juego", "NFS Carbon · Android port · the app carries nothing of the game"),
+        title = Look.hud(a, Look.L("Importá tu juego", "Import your game"), 32, Look.TEXT, true);
+        titles.addView(title);
+        titles.addView(Look.hud(a, Look.L("NFS Carbon para Android · se juega con tu propio disco", "NFS Carbon for Android · played from your own disc"),
                 13, Look.TEXT_DIM, false));
         head.addView(titles, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         page.addView(head);
@@ -170,16 +171,15 @@ final class MissingPage extends FrameLayout {
         scroll.addView(steps);
         body.addView(scroll, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.35f));
         String[][] s = {
-            {"01", Look.L("Una carpeta", "One folder"), Look.L("Poné en una carpeta del teléfono tu imagen del juego (.iso / .xiso, o el disco extraído) y el "
-                + "código del juego (libspeedbreaker.so, armado en la PC desde TU disco: Need for Speed: Carbon Collector's Edition, USA).",
-                "Put in a folder on the phone your game image (.iso / .xiso, or the extracted disc) and the game's code "
-                + "(libspeedbreaker.so, built on a PC from YOUR disc: Need for Speed: Carbon Collector's Edition, USA).")},
-            {"02", Look.L("Importar carpeta", "Import folder"), Look.L("Elegí esa carpeta: la app encuentra lo que hay, copia el código, copia y verifica los "
-                + "78 archivos del juego (unos 6 GB, varios minutos: mirá la barra).",
-                "Pick that folder: the app finds what is there, copies the code, copies and verifies the game's 78 files "
-                + "(about 6 GB, several minutes: watch the bar).")},
-            {"03", Look.L("A jugar", "Play"), Look.L("Al terminar, el juego arranca solo. Después podés borrar la carpeta: el juego ya no la usa.",
-                "When it's done, the game starts by itself. Then you can delete the folder: the game no longer uses it.")},
+            {"01", Look.L("Copiá dos archivos", "Copy two files"), Look.L("En una misma carpeta del teléfono: tu juego (el .iso de Need for Speed: "
+                + "Carbon Collector's Edition, USA) y el código del juego (libspeedbreaker.so). Hacen falta unos 6 GB libres.",
+                "Into one folder on the phone: your game (the .iso of Need for Speed: Carbon Collector's Edition, USA) and the game's "
+                + "code (libspeedbreaker.so). About 6 GB of free space is needed.")},
+            {"02", Look.L("Importá la carpeta", "Import the folder"), Look.L("Tocá IMPORTAR CARPETA y elegila. La app copia y revisa todo: tarda "
+                + "unos minutos, mirá la barra.",
+                "Tap IMPORT FOLDER and pick it. The app copies and checks everything: it takes a few minutes, watch the bar.")},
+            {"03", Look.L("A correr", "Race"), Look.L("Al terminar, el juego arranca solo. Después podés borrar esa carpeta.",
+                "When it's done, the game starts by itself. Then you can delete that folder.")},
         };
         for (String[] st : s) {
             LinearLayout r = row(a);
@@ -199,23 +199,16 @@ final class MissingPage extends FrameLayout {
         codeLight = new Light(a);
         codeLight.set(Look.WARM);
         l1.addView(codeLight, light(a));
-        code = Look.text(a, Look.L("Código del juego (libspeedbreaker.so): no está", "The game's code (libspeedbreaker.so): missing"), 15, Look.WARM_SOFT);
+        code = Look.text(a, Look.L("Código del juego: falta", "The game's code: missing"), 15, Look.WARM_SOFT);
         l1.addView(code, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         steps.addView(l1);
         LinearLayout l2 = row(a);
         xexLight = new Light(a);
         xexLight.set(Look.AMBER);
         l2.addView(xexLight, light(a));
-        xex = Look.text(a, Look.L("Archivos del juego: todavía no están", "The game's files: not there yet"), 15, Look.TEXT_DIM);
+        xex = Look.text(a, Look.L("Archivos del juego: faltan", "The game's files: missing"), 15, Look.TEXT_DIM);
         l2.addView(xex, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         steps.addView(l2);
-        LinearLayout l3 = row(a);
-        Light gpuLight = new Light(a);
-        gpuLight.set(Look.NEON);
-        l3.addView(gpuLight, light(a));
-        gpu = Look.text(a, "GPU: …", 15, Look.TEXT_DIM);
-        l3.addView(gpu);
-        steps.addView(l3);
         line = Look.text(a, "", 15, Look.NEON);
         line.setPadding(0, Look.pti(a, 10), 0, Look.pti(a, 6));
         steps.addView(line);
@@ -230,8 +223,8 @@ final class MissingPage extends FrameLayout {
         folder = Look.button(a, Look.L("Importar carpeta", "Import folder"), true, false);
         folder.setOnClickListener(v -> pickFolder.run());
         side.addView(folder, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 58)));
-        TextView hint = Look.text(a, Look.L("La carpeta con la imagen (.iso) y libspeedbreaker.so. O por separado:",
-                "The folder with the image (.iso) and libspeedbreaker.so. Or one at a time:"), 13, Look.TEXT_DIM);
+        TextView hint = Look.text(a, Look.L("La carpeta con el juego (.iso) y libspeedbreaker.so. O de a uno:",
+                "The folder with the game (.iso) and libspeedbreaker.so. Or one at a time:"), 13, Look.TEXT_DIM);
         hint.setPadding(Look.pti(a, 6), Look.pti(a, 8), 0, Look.pti(a, 8));
         side.addView(hint);
         importLib = Look.button(a, Look.L("Solo el código (.so)", "Just the code (.so)"), false, false);
@@ -239,7 +232,7 @@ final class MissingPage extends FrameLayout {
         side.addView(importLib, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 44)));
         View gap = new View(a);
         side.addView(gap, new LinearLayout.LayoutParams(1, Look.pti(a, 8)));
-        importIso = Look.button(a, Look.L("Solo la imagen (.iso)", "Just the image (.iso)"), false, false);
+        importIso = Look.button(a, Look.L("Solo el juego (.iso)", "Just the game (.iso)"), false, false);
         importIso.setOnClickListener(v -> pickIso.run());
         side.addView(importIso, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 44)));
         View fill = new View(a);
@@ -287,13 +280,13 @@ final class MissingPage extends FrameLayout {
 
     /** Both there: PLAY (the game also starts by itself after an import). */
     void ready() {
+        title.setText(Look.L("Todo listo", "All set").toUpperCase(java.util.Locale.ROOT));
         play.setVisibility(View.VISIBLE);
         play.requestFocus();
     }
 
-    /** The launcher's report: the GPU line. */
+    /** The launcher's report (the GPU's line): for the log only. */
     void report(String gpuLine, boolean haveXex) {
-        gpu.setText(gpuLine.replace("BC textures: NO", Look.L("texturas BC: no (se decodifican en la GPU)", "BC textures: no (decoded on the GPU)"))
-                .replace("BC textures: yes", Look.L("texturas BC: sí", "BC textures: yes")));
+        NfscActivity.jlog("launcher: " + gpuLine + ", default.xex " + (haveXex ? "there" : "missing"));
     }
 }
