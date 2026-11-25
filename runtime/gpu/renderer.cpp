@@ -7660,7 +7660,7 @@ void main()
         // guest part from it is the resolve's exactly. Not covered: the CPU
         // reading that memory (never seen), as with LowLend.
         // NFSMW_FRONT_DIRECT=0: as before; =alt: in odd 120-frame windows only.
-        struct FrontKnown { uint32_t base = 0, pitch = 0, width = 0, height = 0, endian = 0; uint64_t frame = 0; bool eligible = false; };
+        struct FrontKnown { uint32_t base = 0, pitch = 0, width = 0, height = 0, endian = 0; uint64_t frame = 0; bool eligible = false, swapRB = false; };
         struct FrontDirect
         {
             uint32_t base = 0, width = 0, height = 0;
@@ -7669,6 +7669,7 @@ void main()
             uint64_t written = 0;  // the direct resolve's write sequence (0: the image isn't this memory's)
             uint64_t frame = 0;    // when it was last resolved into or presented
             bool owed = false;     // guest memory not written yet
+            bool swapRB = false;   // red and blue swapped in the image (the present's swizzle is BGR, Carbon's)
             ResolveConstants rc{}; // the guest part, from the image
             gpu::shadow_lend::WriteSet writes;
             uint32_t rangeBase = 0, rangeBytes = 0;
@@ -7784,7 +7785,7 @@ void main()
 
         // At each present: the front buffer's layout, and an image of its own
         // ready for the next resolve of it when it qualifies (see above).
-        void FrontNote(uint32_t base, uint32_t pitch, uint32_t width, uint32_t height, uint32_t endian, bool eligible)
+        void FrontNote(uint32_t base, uint32_t pitch, uint32_t width, uint32_t height, uint32_t endian, bool eligible, bool swapRB)
         {
             FrontKnown* k = nullptr;
             for (FrontKnown& e : s_frontKnown)
@@ -7797,7 +7798,7 @@ void main()
                     if (e.frame < k->frame)
                         k = &e;
             }
-            *k = FrontKnown{ base, pitch, width, height, endian, s_frame + 1, eligible };
+            *k = FrontKnown{ base, pitch, width, height, endian, s_frame + 1, eligible, swapRB };
             if (!eligible || s_frontDirectMode == 0)
                 return;
             FrontDirect* d = FrontDirectAt(base);
@@ -8995,7 +8996,10 @@ void main()
                                 if (k.eligible && k.base == rc.destBase && k.pitch == rc.destPitch && k.endian == rc.endian &&
                                     rc.width >= k.width && rc.height >= k.height && d->width == k.width && d->height == k.height &&
                                     s_frame < k.frame + 600)
+                                {
                                     frontDirect = d;
+                                    d->swapRB = k.swapRB;
+                                }
                     // A 1x write into a texture whose low image is sampled: its own
                     // image first, unless this write covers all of it.
                     if (!lowThis && fused && fused->low && fused->low->active)
@@ -9185,7 +9189,9 @@ void main()
                         // Into the front buffer's own image alone (its words, as an R32_UINT view), guest memory owed.
                         FrontDirect& d = *frontDirect;
                         ResolveConstants fc = rc;
-                        fc.flags = (rc.flags & 3u) | 4u | 8u;  // into the image alone; four a thread (origin 0)
+                        // Into the image alone, four a thread (origin 0); red and blue swapped there when the present
+                        // shows them swapped (its swizzle), as its untile did.
+                        fc.flags = ((rc.flags & 1u) ^ (d.swapRB ? 1u : 0u)) | (rc.flags & 2u) | 4u | 8u;
                         fc.texWrite = 1;
                         fc.texEndian = rc.endian;  // the image holds the packed word before the endian swap
                         fc.texConvert = 0;
@@ -9205,7 +9211,7 @@ void main()
                         ProfileWorkEnd(timed);
                         // The guest part, owed: from the image, its words as they are (red/blue and the exponent are in them).
                         d.rc = rc;
-                        d.rc.flags = 8u;
+                        d.rc.flags = 8u | (d.swapRB ? 1u : 0u);  // (swapped back)
                         d.rc.expScale = 1.0f;
                         d.rc.srcWidth = d.width;
                         d.rc.srcHeight = d.height;
@@ -14104,7 +14110,8 @@ void main()
                 s_frontBetweenFrame = s_frame;
             FrontDirect* d = FrontDirectAt(pc.base);
             const bool current = d && d->written && d->owed && d->frame + 2 >= s_frame && !scaled && !b && pc.tiled &&
-                d->width == width && d->height == height && !writewatch::WrittenSince(d->rangeBase, d->rangeBytes, d->written);
+                d->width == width && d->height == height && d->swapRB == ((pc.swizzle & 0x1FFu) == 0x00Au) &&
+                !writewatch::WrittenSince(d->rangeBase, d->rangeBytes, d->written);
             if (current)
             {
                 d->frame = s_frame;
@@ -14138,19 +14145,21 @@ void main()
                         (unsigned long long)s_frontCounts.presented, (unsigned long long)s_frontCounts.untiled,
                         (unsigned long long)s_frontCounts.guestRuns, (unsigned long long)s_frontCounts.superseded,
                         (unsigned long long)s_frontCounts.cpuDropped);
-                FrontNote(pc.base, pc.pitch, width, height, pc.endian, true);
+                FrontNote(pc.base, pc.pitch, width, height, pc.endian, true, d->swapRB);
                 return true;
             }
             FrontGuestRead(pc.base, frontBytes);
             s_frontCounts.untiled++;
-            // The next resolve of it may go straight to the presenter: 8_8_8_8 tiled, the colour swizzle plain.
-            const bool eligible = pc.tiled && pc.format == uint32_t(xenos::TextureFormat::k_8_8_8_8) && (pc.swizzle & 0x1FFu) == 0x088u &&
+            // The next resolve of it may go straight to the presenter: 8_8_8_8 tiled, the colour swizzle RGB or BGR
+            // (Carbon's front buffers: A0A, BGR and alpha one).
+            const uint32_t rgb = pc.swizzle & 0x1FFu;
+            const bool eligible = pc.tiled && pc.format == uint32_t(xenos::TextureFormat::k_8_8_8_8) && (rgb == 0x088u || rgb == 0x00Au) &&
                 !scaled && !s_scaled.enabled
 #ifdef SB_GAME_CARBON
                 && !s_hdrScene
 #endif
                 ;
-            FrontNote(pc.base, pc.pitch, width, height, pc.endian, eligible);
+            FrontNote(pc.base, pc.pitch, width, height, pc.endian, eligible, rgb == 0x00Au);
         }
         Image& front = scaled ? (b ? s_frontBetweenScaled : s_frontScaled) : (b ? s_frontBetween : s_front);
         uint32_t& frontW = scaled ? (b ? s_frontBetweenScaledWidth : s_frontScaledWidth) : (b ? s_frontBetweenWidth : s_frontWidth);
