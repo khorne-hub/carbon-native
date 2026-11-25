@@ -590,17 +590,18 @@ namespace
     // picture the camera is put back afterwards, and it is given t of the
     // dt, so its velocity (the motion blur's) stays the step's.
 #ifdef __ANDROID__
-    // nfsc-android: the touch camera (port_touch.h CameraYaw): the player's
-    // view turned round the point it looks at (the car), about the world's up
-    // (z). The matrix Camera::SetCameraMatrix takes (r4) is world to camera
-    // with row vectors (its position is -t R^-1, as the function derives it):
-    // V' = T(-c) Rz T(c) V, written to a matrix of our own so the caller's is
-    // left as it was (its mover keeps its own state). The pivot c is the
-    // camera's target as it stands (+96: the last frame's, the car).
+    // nfsc-android: the touch camera (port_touch.h CameraYaw, CameraPitch):
+    // the player's view turned round the point it looks at (the car), about
+    // the world's up (z), and raised or lowered round it, about the camera's
+    // right across the ground. The matrix Camera::SetCameraMatrix takes (r4)
+    // is world to camera with row vectors (its position is -t R^-1, as the
+    // function derives it): V' = T(-c) Rz Ra T(c) V, written to a matrix of
+    // our own so the caller's is left as it was (its mover keeps its own
+    // state; let go, the game's camera is back at once).
     void OrbitCamera(PPCContext& ctx, uint8_t* base)
     {
-        const float yaw = port::touch::CameraYaw();
-        if (yaw == 0.0f || !ctx.r3.u32 || !ctx.r4.u32)
+        const float yaw = port::touch::CameraYaw(), pitch = port::touch::CameraPitch();
+        if ((yaw == 0.0f && pitch == 0.0f) || !ctx.r3.u32 || !ctx.r4.u32)
             return;
         constexpr uint32_t kViews = 0x82FD7090, kViewBytes = 112, kViewCamera = 64, kPlayerView = 1;
         if (ctx.r3.u32 != PPC_LOAD_U32(kViews + kViewBytes * kPlayerView + kViewCamera))
@@ -621,19 +622,38 @@ namespace
         // the map.)
         const float px = -(v[0] * v[12] + v[1] * v[13] + v[2] * v[14]);
         const float py = -(v[4] * v[12] + v[5] * v[13] + v[6] * v[14]);
-        const float fx = v[2], fy = v[6], fl = std::sqrt(fx * fx + fy * fy);
-        if (!(fl > 1e-3f) || !std::isfinite(px + py))
+        const float pz = -(v[8] * v[12] + v[9] * v[13] + v[10] * v[14]);
+        const float fx = v[2], fy = v[6], fz = v[10], fl = std::sqrt(fx * fx + fy * fy);
+        if (!(fl > 1e-3f) || !std::isfinite(px + py + pz))
             return;
         constexpr float kChase = 5.0f;  // metres: Carbon's chase cameras sit some 4.5-7 m behind the car
+        // (On the view's ray, kChase across the ground on: about the car.)
         c[0] = px + fx / fl * kChase;
         c[1] = py + fy / fl * kChase;
-        c[2] = 0.0f;
+        c[2] = pz + fz / fl * kChase;
+        // Rz (row vectors, about z): rows (cs, sn, 0), (-sn, cs, 0), (0, 0, 1). Ra about a = the camera's right
+        // across the ground, (ax, ay, 0): Rodrigues' matrix, transposed for row vectors.
         const float cs = std::cos(yaw), sn = std::sin(yaw);
-        // M (row vectors): rows (cs, sn, 0, 0), (-sn, cs, 0, 0), (0, 0, 1, 0), (c - c Rz, 1).
-        float m[16] = { cs, sn, 0, 0, -sn, cs, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
-        m[12] = c[0] - (c[0] * cs - c[1] * sn);
-        m[13] = c[1] - (c[0] * sn + c[1] * cs);
-        m[14] = 0.0f;
+        const float rz[9] = { cs, sn, 0, -sn, cs, 0, 0, 0, 1 };
+        float ra[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+        const float rl = std::sqrt(v[0] * v[0] + v[4] * v[4]);
+        if (pitch != 0.0f && rl > 1e-3f)
+        {
+            const float ax = v[0] / rl, ay = v[4] / rl, pc = std::cos(pitch), ps = std::sin(pitch), k = 1.0f - pc;
+            const float r[9] = { pc + k * ax * ax, k * ax * ay, -ps * ay, k * ax * ay, pc + k * ay * ay, ps * ax, ps * ay, -ps * ax, pc };
+            memcpy(ra, r, sizeof(ra));
+        }
+        // The world turned first (Rz), then tilted about the camera's own right (Ra): for the camera, raised
+        // about its right axis and then carried round the car, so the horizon stays level (the other order rolled
+        // the view when both were applied).
+        float rot[9];
+        for (int r = 0; r < 3; r++)
+            for (int k = 0; k < 3; k++)
+                rot[r * 3 + k] = rz[r * 3] * ra[k] + rz[r * 3 + 1] * ra[3 + k] + rz[r * 3 + 2] * ra[6 + k];
+        // M (row vectors): the 3x3 rot, then (c - c rot, 1).
+        float m[16] = { rot[0], rot[1], rot[2], 0, rot[3], rot[4], rot[5], 0, rot[6], rot[7], rot[8], 0, 0, 0, 0, 1 };
+        for (int k = 0; k < 3; k++)
+            m[12 + k] = c[k] - (c[0] * rot[k] + c[1] * rot[3 + k] + c[2] * rot[6 + k]);
         float out[16];
         for (int r = 0; r < 4; r++)
             for (int k = 0; k < 4; k++)

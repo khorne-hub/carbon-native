@@ -52,10 +52,16 @@ namespace port::touch
     // hid/input.cpp, player 1: OR the touch buttons in (XInput bits) and take
     // the touch axes where a control is held.
     void Merge(uint16_t& buttons, float& lx, float& ly, float& rx, float& ry, float& lt, float& rt);
-    // The touch camera (a drag on the free part of the screen while racing): radians to turn the player's view
-    // round the car (game/carbon/hfr.cpp, the camera hook), 0 when none. The game has no free look of its own
-    // (its camera actions are look back, pull back and change view).
+    // The touch camera (a drag on the free part of the screen while racing, or a controller's right stick):
+    // radians to turn the player's view round the car (game/carbon/hfr.cpp, the camera hook), 0 when none. The
+    // game has no free look of its own (its camera actions are look back, pull back and change view; the right
+    // stick up and down shifts gears).
     float CameraYaw();
+    // And to raise it over the car (+) or lower it (-), round the same point.
+    float CameraPitch();
+    // hid/input.cpp, every frame: player 1's controller right stick (-1..1, XInput's way: up positive), its
+    // deadzone applied; while racing it moves the camera as the drag does.
+    void PadCamera(float rx, float ry);
     // The game racing (its flow state 6) and not paused: the renderer's 3D resolution (port::SceneScalePercent) applies.
     bool RacingUnpaused();
     // Racing, its pause menu included: the renderer's 3D resolution holds there too (the world behind the pause
