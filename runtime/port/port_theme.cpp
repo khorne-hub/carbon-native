@@ -126,6 +126,37 @@ namespace port::theme
             return tap;
         }
 
+        // The part of a row a finger acts on: its control (the switch, the value between its arrows, the slider's bar,
+        // the action's button), as tall as the row and at least 48 dp wide, from where it begins to the row's right
+        // end. The name and the rest of the row only pick the row (its light and its help line) and change nothing:
+        // the owner's call, 2026-11-25 (a finger scrolling by the names changed options).
+        bool InArea(ImVec2 p, ImVec2 ca, ImVec2 cb)
+        {
+            ca.x = std::min(ca.x, cb.x - 48.0f * Dp());
+            return p.x >= ca.x && p.x <= cb.x && p.y >= ca.y && p.y <= cb.y;
+        }
+        // The press landed on the control (a pad's or a key's: yes).
+        bool PressOnControl(ImVec2 ca, ImVec2 cb) { return !Track().on || InArea(ImGui::GetIO().MouseClickedPos[0], ca, cb); }
+        // A row's press: a clean tap that landed and let go on its control (a pad's A or a key: always).
+        bool TappedOn(bool pressed, const char* label, ImVec2 ca, ImVec2 cb)
+        {
+            const ImGuiIO& io = ImGui::GetIO();
+            if (!pressed || !io.MouseReleased[0])
+                return pressed;
+            if (!Clean())
+            {
+                LogPress("not a tap", label);
+                return false;
+            }
+            if (!InArea(io.MouseClickedPos[0], ca, cb) || !InArea(io.MousePos, ca, cb))
+            {
+                LogPress("a tap on its name, not its control (only its help)", label);
+                return false;
+            }
+            LogPress("tap", label);
+            return true;
+        }
+
         // A focus the pointer gave a row it then scrolled or slid off (ImGui focuses what is pressed) goes: no row stays
         // lit, no help line, for a touch that only moved the list.
         void DropScrolledFocus()
@@ -219,28 +250,31 @@ namespace port::theme
             const float w = ImGui::GetContentRegionAvail().x, h = kRowH * s;
             ImGui::PushID(label);
             const ImVec2 a = ImGui::GetCursorScreenPos();
-            const bool clicked = Tapped(ImGui::InvisibleButton("##c", ImVec2(w, h)), label);
+            const ImVec2 b(a.x + w, a.y + h);
+            // The value between arrows, right-aligned: the control.
+            const float boxW = std::min(300 * s, w * 0.46f), arrowW = 40 * s;
+            const ImVec2 va(b.x - boxW - 10 * s, a.y + 8 * s), vb(b.x - 10 * s, b.y - 8 * s);
+            const ImVec2 ca(va.x - 6 * s, a.y), cb = b;
+            const bool clicked = TappedOn(ImGui::InvisibleButton("##c", ImVec2(w, h)), label, ca, cb);
             const ImGuiID id = ImGui::GetItemID();
-            const bool focused = ImGui::IsItemFocused(), hot = Hot(ImGui::IsItemHovered(), focused, ImGui::IsItemActive());
+            const bool onCtl = Held(ImGui::IsItemActive()) && PressOnControl(ca, cb);
+            const bool focused = ImGui::IsItemFocused(), hot = focused || onCtl || Hot(ImGui::IsItemHovered(), false, false);
             const bool off = Disabled();
             NoteHelp(help);
             ImGui::PopID();
-            const ImVec2 b(a.x + w, a.y + h);
             ImDrawList* d = ImGui::GetWindowDrawList();
-            const float focus = Anim(id, hot && !off ? 1.0f : 0.0f), press = Anim(id + 1, Held(ImGui::IsItemActive()) ? 1.0f : 0.0f, 20.0f);
-            RowPlate(d, a, b, focus, press);
+            const float focus = Anim(id, hot && !off ? 1.0f : 0.0f), press = Anim(id + 1, onCtl ? 1.0f : 0.0f, 20.0f);
+            RowPlate(d, a, b, focus, 0.0f);
             RowLabel(d, a, h, label, off);
             if (pending)
                 Badge(d, ImVec2(a.x + 32 * s + TextExtent(18, label).x, a.y + (h - 20 * s) * 0.5f), L("CON EL JUEGO", "NEEDS THE GAME"),
                     off ? TEXT_OFF : AMBER);
-            // The value between arrows, right-aligned.
-            const float boxW = std::min(300 * s, w * 0.46f), arrowW = 40 * s;
-            const ImVec2 va(b.x - boxW - 10 * s, a.y + 8 * s), vb(b.x - 10 * s, b.y - 8 * s);
             int changed = 0;
             if (clicked)
             {
+                // (A finger: its arrow; a pad's A or a key: the next one.)
                 const float mx = ImGui::GetIO().MousePos.x;
-                changed = mx >= va.x && mx < va.x + arrowW ? -1 : 1;
+                changed = ImGui::GetIO().MouseReleased[0] && mx < va.x + arrowW ? -1 : 1;
                 if (ImGui::GetIO().MouseReleased[0] && count > 0 && *index >= 0 && *index < count)
                     fprintf(stderr, "[menu]   %.*s: %s -> %s\n", int(strcspn(label, "#")), label, items[*index], items[(*index + changed + count) % count]);
             }
@@ -259,11 +293,14 @@ namespace port::theme
             d->AddConvexPolyFilled(box, 6, WELL);
             if (flashL + flashR > 0.01f)
                 d->AddConvexPolyFilled(box, 6, Alpha(NEON, 0.22f * std::max(flashL, flashR)));
+            if (press > 0.01f)
+                d->AddConvexPolyFilled(box, 6, Alpha(NEON, 0.16f * press));
+            // (The control is what a finger acts on: its edge in neon even unlit.)
             if (focus > 0.05f)
-                NeonPolyline(d, box, 6, true, NEON, 1.3f * s, focus * Pulse());
+                NeonPolyline(d, box, 6, true, NEON, 1.3f * s, std::max(focus * Pulse(), 0.5f));
             else
-                d->AddPolyline(box, 6, off ? Alpha(LINE, 0.5f) : LINE, ImDrawFlags_Closed, 1.0f * s);
-            const ImU32 arrow = off ? TEXT_OFF : Mix(TEXT_DIM, NEON, focus);
+                d->AddPolyline(box, 6, off ? Alpha(LINE, 0.5f) : Alpha(NEON, 0.5f), ImDrawFlags_Closed, 1.1f * s);
+            const ImU32 arrow = off ? TEXT_OFF : Mix(TEXT_DIM, NEON, std::max(focus, 0.55f));
             const float cy = (va.y + vb.y) * 0.5f, ah = 7.5f * s;
             const float lx = va.x + 24 * s - 4 * s * flashL, rx = vb.x - 24 * s + 4 * s * flashR;
             const ImVec2 left[3] = { ImVec2(lx + 4 * s, cy - ah), ImVec2(lx - 4 * s, cy), ImVec2(lx + 4 * s, cy + ah) };
@@ -796,9 +833,14 @@ namespace port::theme
         const float w = ImGui::GetContentRegionAvail().x, h = kRowH * s;
         ImGui::PushID(label);
         const ImVec2 a = ImGui::GetCursorScreenPos();
-        bool changed = Tapped(ImGui::InvisibleButton("##s", ImVec2(w, h)), label);
+        // The switch, at the right: the control.
+        const float pw = 108 * s, ph = 30 * s;
+        const ImVec2 pa(a.x + w - pw - 14 * s, a.y + (h - ph) * 0.5f), pb(a.x + w - 14 * s, a.y + (h + ph) * 0.5f);
+        const ImVec2 ca(pa.x - 12 * s, a.y), cb(a.x + w, a.y + h);
+        bool changed = TappedOn(ImGui::InvisibleButton("##s", ImVec2(w, h)), label, ca, cb);
         const ImGuiID id = ImGui::GetItemID();
-        const bool focused = ImGui::IsItemFocused(), hot = Hot(ImGui::IsItemHovered(), focused, ImGui::IsItemActive());
+        const bool onCtl = Held(ImGui::IsItemActive()) && PressOnControl(ca, cb);
+        const bool focused = ImGui::IsItemFocused(), hot = focused || onCtl || Hot(ImGui::IsItemHovered(), false, false);
         const bool off = Disabled();
         NoteHelp(help);
         ImGui::PopID();
@@ -812,15 +854,15 @@ namespace port::theme
         }
         const ImVec2 b(a.x + w, a.y + h);
         ImDrawList* d = ImGui::GetWindowDrawList();
-        const float focus = Anim(id, hot && !off ? 1.0f : 0.0f), press = Anim(id + 1, Held(ImGui::IsItemActive()) ? 1.0f : 0.0f, 20.0f);
+        const float focus = Anim(id, hot && !off ? 1.0f : 0.0f), press = Anim(id + 1, onCtl ? 1.0f : 0.0f, 20.0f);
         const float t = Anim(id + 2, *value ? 1.0f : 0.0f, 16.0f);
-        RowPlate(d, a, b, focus, press);
+        RowPlate(d, a, b, focus, 0.0f);
         RowLabel(d, a, h, label, off);
         // The switch: a slot with a block that slides and lights.
-        const float pw = 108 * s, ph = 30 * s;
-        const ImVec2 pa(b.x - pw - 14 * s, a.y + (h - ph) * 0.5f), pb(b.x - 14 * s, a.y + (h + ph) * 0.5f);
         const ImU32 lit = off ? TEXT_OFF : NEON;
-        Slant(d, pa, pb, 7 * s, WELL, off ? Alpha(LINE, 0.6f) : Mix(LINE, NEON, 0.35f + 0.65f * t), 1.2f * s);
+        Slant(d, pa, pb, 7 * s, WELL, off ? Alpha(LINE, 0.6f) : Mix(LINE, NEON, 0.5f + 0.5f * t), 1.2f * s);
+        if (press > 0.01f && !off)
+            Slant(d, pa, pb, 7 * s, Alpha(NEON, 0.2f * press), 0);
         if (t > 0.01f && !off)
             Slant(d, pa, pb, 7 * s, Alpha(NEON_DARK, 0.6f * t), 0);
         const float kw = (pw - 10 * s) * 0.46f, kx = pa.x + 5 * s + (pw - 10 * s - kw) * t;
@@ -846,17 +888,18 @@ namespace port::theme
         const float w = ImGui::GetContentRegionAvail().x, h = kRowH * s;
         ImGui::PushID(label);
         const ImVec2 a = ImGui::GetCursorScreenPos();
-        const bool tapped = Tapped(ImGui::InvisibleButton("##v", ImVec2(w, h)), label);
-        const ImGuiID id = ImGui::GetItemID();
-        const bool activated = ImGui::IsItemActivated();
-        const bool focused = ImGui::IsItemFocused(), active = ImGui::IsItemActive();
-        const bool hot = Hot(ImGui::IsItemHovered(), focused, active);
-        const bool off = Disabled();
-        NoteHelp(help);
-        ImGui::PopID();
         const ImVec2 b(a.x + w, a.y + h);
         const float barW = std::min(300 * s, w * 0.46f);
         const ImVec2 ba(b.x - barW - 10 * s, a.y + 13 * s), bb(b.x - 10 * s, b.y - 13 * s);
+        const ImVec2 ca(ba.x - 20 * s, a.y), cb = b;  // the bar: the control
+        const bool tapped = TappedOn(ImGui::InvisibleButton("##v", ImVec2(w, h)), label, ca, cb);
+        const ImGuiID id = ImGui::GetItemID();
+        const bool activated = ImGui::IsItemActivated();
+        const bool focused = ImGui::IsItemFocused(), active = ImGui::IsItemActive();
+        const bool hot = focused || (Held(active) && PressOnControl(ca, cb)) || Hot(ImGui::IsItemHovered(), false, false);
+        const bool off = Disabled();
+        NoteHelp(help);
+        ImGui::PopID();
         const float old = *value;
         // The value follows the finger only for a stroke that set off on the bar and went clearly sideways (Track:
         // decided past the slop, within ~30 degrees), or for a clean tap on the bar; up, down or slanting, the list
@@ -930,25 +973,29 @@ namespace port::theme
         const float w = ImGui::GetContentRegionAvail().x, h = kRowH * s;
         ImGui::PushID(label);
         const ImVec2 a = ImGui::GetCursorScreenPos();
-        const bool pressed = Tapped(ImGui::InvisibleButton("##a", ImVec2(w, h)), label);
+        const ImVec2 b(a.x + w, a.y + h);
+        const ImVec2 te = HudExtent(15, action, 0.09f);
+        const ImVec2 pa(b.x - te.x - 64 * s, a.y + 10 * s), pb(b.x - 10 * s, b.y - 10 * s);  // its button: the control
+        const ImVec2 ca(pa.x - 6 * s, a.y), cb = b;
+        const bool pressed = TappedOn(ImGui::InvisibleButton("##a", ImVec2(w, h)), label, ca, cb);
         const ImGuiID id = ImGui::GetItemID();
-        const bool hot = Hot(ImGui::IsItemHovered(), ImGui::IsItemFocused(), ImGui::IsItemActive());
+        const bool onCtl = Held(ImGui::IsItemActive()) && PressOnControl(ca, cb);
+        const bool hot = ImGui::IsItemFocused() || onCtl || Hot(ImGui::IsItemHovered(), false, false);
         const bool off = Disabled();
         NoteHelp(help);
         ImGui::PopID();
-        const ImVec2 b(a.x + w, a.y + h);
         ImDrawList* d = ImGui::GetWindowDrawList();
-        const float focus = Anim(id, hot && !off ? 1.0f : 0.0f), press = Anim(id + 1, Held(ImGui::IsItemActive()) ? 1.0f : 0.0f, 20.0f);
-        RowPlate(d, a, b, focus, press);
+        const float focus = Anim(id, hot && !off ? 1.0f : 0.0f), press = Anim(id + 1, onCtl ? 1.0f : 0.0f, 20.0f);
+        RowPlate(d, a, b, focus, 0.0f);
         RowLabel(d, a, h, label, off);
         const ImU32 col = off ? TEXT_OFF : danger ? WARM : NEON;
-        const ImVec2 te = HudExtent(15, action, 0.09f);
-        const ImVec2 pa(b.x - te.x - 64 * s, a.y + 10 * s), pb(b.x - 10 * s, b.y - 10 * s);
         const float sl = 8 * s;
         const ImVec2 shape[4] = { ImVec2(pa.x + sl, pa.y), ImVec2(pb.x, pa.y), ImVec2(pb.x - sl, pb.y), ImVec2(pa.x, pb.y) };
         d->AddConvexPolyFilled(shape, 4, WELL);
         if (focus > 0.01f)
             d->AddConvexPolyFilled(shape, 4, Alpha(col, 0.14f * focus));
+        if (press > 0.01f && !off)
+            d->AddConvexPolyFilled(shape, 4, Alpha(col, 0.2f * press));
         if (focus > 0.05f && !off)
             NeonPolyline(d, shape, 4, true, col, 1.3f * s, focus * Pulse());
         else
