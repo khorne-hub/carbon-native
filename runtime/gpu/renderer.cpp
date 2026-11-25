@@ -888,7 +888,14 @@ namespace gpu::renderer
         {
             struct CostMode
             {
-                enum Kind { None, Skip, Flat, Trunc, Res } kind = None;
+                // nfsc-gpu6: dup* (the draw again, cut to its first triangle, right after it: what a draw costs by itself, and
+                // with the state it changes rebound to the same values: dupset the constants' set at an identical copy of
+                // them, duptex its textures pushed again, duppc its push constants pushed again, dupall the three).
+                enum Kind { None, Skip, Flat, Trunc, Res, Dup, DupSet, DupTex, DupPc, DupAll } kind = None;
+                // nfsc-gpu6: switches a mode turns on with "+<name>" (or alone): dedup (NFSMW_CONST_DEDUP), idxfirst
+                // (NFSMW_INDEX_FIRST), dead (NFSMW_DEAD_PASS), for the same-run A/B.
+                enum Flag : uint32_t { kDedup = 1, kIndexFirst = 2, kDeadPass = 4 };
+                uint32_t flags = 0;
                 std::vector<uint64_t> vs, ps;
                 std::vector<uint32_t> res;  // Res: resolves of these guest sizes left out (w << 16 | h, bit 31: depth)
                 bool all = false;
@@ -914,12 +921,21 @@ namespace gpu::renderer
                         at = end == std::string::npos ? all.size() + 1 : end + 1;
                         CostMode mode;
                         mode.text = m;
+                        // "+dedup", "+idxfirst", "+dead" (or one alone): switches for this window.
+                        for (size_t plus; (plus = m.rfind('+')) != std::string::npos || m == "dedup" || m == "idxfirst" || m == "dead";)
+                        {
+                            const std::string f = plus == std::string::npos ? m : m.substr(plus + 1);
+                            mode.flags |= f == "dedup" ? CostMode::kDedup : f == "idxfirst" ? CostMode::kIndexFirst : f == "dead" ? CostMode::kDeadPass : 0u;
+                            m = plus == std::string::npos ? std::string() : m.substr(0, plus);
+                        }
                         const size_t colon = m.find(':');
                         if (colon != std::string::npos)
                         {
                             const std::string kind = m.substr(0, colon);
                             mode.kind = kind == "skip" ? CostMode::Skip : kind == "flat" ? CostMode::Flat : kind == "trunc" ? CostMode::Trunc
-                                : kind == "res" ? CostMode::Res : CostMode::None;
+                                : kind == "res" ? CostMode::Res : kind == "dup" ? CostMode::Dup : kind == "dupset" ? CostMode::DupSet
+                                : kind == "duptex" ? CostMode::DupTex : kind == "duppc" ? CostMode::DupPc : kind == "dupall" ? CostMode::DupAll
+                                : CostMode::None;
                             for (size_t p = colon + 1; p < m.size();)
                             {
                                 size_t e = m.find(',', p);
@@ -953,7 +969,20 @@ namespace gpu::renderer
                 if (cycle.empty() || !s_costScene)
                     return nullptr;
                 const CostMode& m = cycle[size_t(s_frame / CostFrames() % cycle.size())];
-                return m.kind == CostMode::None ? nullptr : &m;
+                return m.kind == CostMode::None && !m.flags ? nullptr : &m;
+            }
+            uint32_t CostFlagsNow()
+            {
+                const CostMode* m = CostModeNow();
+                return m ? m->flags : 0u;
+            }
+            // Whether any mode of the cycle has one of these switches or kinds (decided once: what the run needs).
+            bool CostCycleHas(uint32_t flags, std::initializer_list<CostMode::Kind> kinds = {})
+            {
+                for (const CostMode& m : CostCycle())
+                    if ((m.flags & flags) || std::find(kinds.begin(), kinds.end(), m.kind) != kinds.end())
+                        return true;
+                return false;
             }
             void CostCycleSwap(uint64_t frame)
             {
@@ -1059,6 +1088,27 @@ namespace gpu::renderer
         uint64_t s_completedSubmission = 0;     // guarded by s_submitMutex
         VkDeviceSize s_lastConstantsOffset = 0;
         uint64_t s_lastConstantsSubmission = 0; // submission holding s_lastConstantsOffset
+        // nfsc-gpu6: the constants as they were last uploaded, packed (the vertex shader's used ones, the pixel
+        // shader's, the fetch, bool and loop constants, in that order: what the upload writes), and the next ones.
+        // NFSMW_CONST_DEDUP=1: the game's constant writes that leave every one the shaders read as it was reuse the
+        // last upload (no copy, the same offset: the draw keeps the bound set). Also "+dedup" in an NFSMW_COST_CYCLE mode.
+        alignas(16) uint8_t s_constPacked[2][(512 + 48 + 2 + 8) * 16];
+        uint32_t s_constPackedLen[2] = {};
+        int s_constPackedCur = 0;  // [cur]: the last upload's
+        const int s_constDedup = [] { const char* v = std::getenv("NFSMW_CONST_DEDUP"); return v && v[0] == '1' ? 1 : 0; }();
+        // NFSMW_INDEX_FIRST=1: the ring bound once as the index buffer (per index type), each draw's indices found
+        // by its first index instead of a bind at their offset. Also "+idxfirst" in an NFSMW_COST_CYCLE mode.
+        const int s_indexFirst = [] { const char* v = std::getenv("NFSMW_INDEX_FIRST"); return v && v[0] == '1' ? 1 : 0; }();
+        // NFSMW_DRAW_STATS=1 (measurement): every 120 frames a [draw6] line: per recorded draw, the state it changed
+        // (pipeline, the constants' set, textures, push constants and which of their fields, the index buffer),
+        // constant uploads that equal the last one, and draws that change nothing but their indices.
+        const bool s_drawStats = [] { const char* v = std::getenv("NFSMW_DRAW_STATS"); return v && v[0] == '1'; }();
+        struct DrawStats6
+        {
+            uint64_t draws, uploads, sameUploads, dedups, pipes, sets, texs, pcs, idxBinds, nothing, dups;
+            uint64_t pcIndex, pcAlpha, pcFlags, pcPos, pcRedirect, pcRing;
+        };
+        DrawStats6 s_ds6{};
         const void* s_lastConstLayoutVs = nullptr;  // the layout of that upload (see Draw)
         const void* s_lastConstLayoutPs = nullptr;
         VkCommandBuffer s_cmd = VK_NULL_HANDLE;
@@ -3066,6 +3116,14 @@ namespace gpu::renderer
             VkExtent2D cutReach{};
             bool cut = false;
             bool wholeArea = false;
+            // nfsc-gpu6 (DeadPassSkip): the frame of its last pass and how many it had then, the last frame with two or
+            // more (a later one loads what an earlier one drew), the last one a resolve read it, the frame it was made
+            // in, and whether its passes are left out now (for the log).
+            uint64_t passFrame = ~0ull;
+            uint32_t passesInFrame = 0;
+            uint64_t multiFrame = 0, readFrame = 0, bornFrame = 0;
+            bool deadNow = false;
+            uint64_t deadDraws = 0;
         };
         std::unordered_map<uint64_t, std::unique_ptr<RenderTarget>> s_targets;
 
@@ -3553,6 +3611,7 @@ namespace gpu::renderer
             uint32_t rows = std::clamp((2048u - std::min(base, 2047u)) / tilesPerRow * 16, 16u, 2048u);
 
             auto rt = std::make_unique<RenderTarget>();
+            rt->bornFrame = s_frame;
             rt->base = base;
             rt->format = format;
             rt->pitch = pitch;
@@ -3807,6 +3866,102 @@ namespace gpu::renderer
         // (BeginPass logs one that reaches past its pass).
         PASS_CONST bool s_clearFlushRect = [] { const char* v = std::getenv("NFSMW_CLEAR_FLUSH_RECT"); return v ? v[0] == '1' : kFewerPasses; }();
 
+        // nfsc-gpu6, NFSMW_DEAD_PASS: a pass whose every target nothing reads. A target is read when a resolve copies
+        // it, or when a frame has two or more passes on it (the later ones load what the earlier drew); one that for
+        // 600 frames had neither (one pass a frame, never resolved; not a depth image textures sample in place) holds
+        // pictures nobody sees: its draws are left out (no pass, no load and store). Should something start to read
+        // one (a resolve, a second pass in a frame), it is drawn again from then on: that once, what it read is the
+        // last picture drawn there (for a clear, the same). 0: off, 1: on, alt (measurement): odd 120-frame windows;
+        // or "+dead" in an NFSMW_COST_CYCLE mode.
+        const int s_deadPass = [] { const char* v = std::getenv("NFSMW_DEAD_PASS"); return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0; }();
+        struct DeadOpen
+        {
+            RenderTarget* t[5] = {};
+            uint64_t frame = ~0ull;
+        };
+        DeadOpen s_deadOpen;  // the pass left out last (counted once for its draws)
+        uint64_t s_deadDraws = 0;
+        void NoteTargetPass(RenderTarget* rt)
+        {
+            if (!rt)
+                return;
+            if (rt->passFrame == s_frame)
+            {
+                if (++rt->passesInFrame >= 2)
+                    rt->multiFrame = s_frame;
+            }
+            else
+            {
+                rt->passFrame = s_frame;
+                rt->passesInFrame = 1;
+            }
+        }
+        void NotePassTargets(RenderTarget* const color[4], RenderTarget* depth)
+        {
+            s_deadOpen = {};
+            for (int i = 0; i < 4; i++)
+                if (color[i] && std::find(color, color + i, color[i]) == color + i)
+                    NoteTargetPass(color[i]);
+            NoteTargetPass(depth);
+        }
+        bool TargetDead(const RenderTarget* rt)
+        {
+            return !rt || (!rt->shared && s_frame > std::max({ rt->multiFrame, rt->readFrame, rt->bornFrame }) + 600);
+        }
+        // Back from the dead: logged (DeadPassSkip set deadNow).
+        void DeadPassRead(RenderTarget* rt, const char* why)
+        {
+            if (rt)
+                rt->readFrame = s_frame;
+            if (rt && rt->deadNow)
+            {
+                rt->deadNow = false;
+                fprintf(stderr, "[deadpass] frame %llu: target b%u f%u p%u%s read (%s) after %llu draws left out: drawn again\n",
+                    (unsigned long long)s_frame, rt->base, rt->format, rt->pitch, rt->depth ? " depth" : "", why, (unsigned long long)rt->deadDraws);
+            }
+        }
+        // A draw into these targets (Draw, before its pass): true when it is to be left out.
+        bool DeadPassSkip(RenderTarget* const color[4], RenderTarget* depth, uint32_t costFlags)
+        {
+            const bool on = s_deadPass == 1 || (s_deadPass == 2 && s_frame / 120 % 2 == 1) || (costFlags & CostMode::kDeadPass);
+            if (!on)
+                return false;
+            if (s_passActive && depth == s_passDepth && std::equal(color, color + 4, s_passColor))
+                return false;  // (its pass is open: drawn)
+            RenderTarget* const t[5] = { color[0], color[1], color[2], color[3], depth };
+            bool any = false;
+            for (RenderTarget* rt : t)
+            {
+                if (rt && !TargetDead(rt))
+                    return false;
+                any = any || rt;
+            }
+            if (!any)
+                return false;
+            // Counted as the pass it would have been (once for the draws after it on the same targets).
+            if (!(s_deadOpen.frame == s_frame && std::equal(t, t + 5, s_deadOpen.t)))
+            {
+                NotePassTargets(color, depth);
+                std::copy(t, t + 5, s_deadOpen.t);
+                s_deadOpen.frame = s_frame;
+            }
+            s_deadDraws++;
+            for (RenderTarget* rt : t)
+                if (rt)
+                {
+                    if (!rt->deadNow)
+                    {
+                        rt->deadNow = true;
+                        fprintf(stderr, "[deadpass] frame %llu: target b%u f%u p%u%s left out (no reader for %llu frames; vs_%016llx ps_%016llx)\n",
+                            (unsigned long long)s_frame, rt->base, rt->format, rt->pitch, rt->depth ? " depth" : "",
+                            (unsigned long long)(s_frame - std::max({ rt->multiFrame, rt->readFrame, rt->bornFrame })),
+                            (unsigned long long)s_vs->hash, (unsigned long long)s_ps->hash);
+                    }
+                    rt->deadDraws++;
+                }
+            return true;
+        }
+
         void BeginPass(RenderTarget* const color[4], RenderTarget* depth, VkRect2D area)
         {
             bool sameTargets = s_passActive && depth == s_passDepth && std::equal(color, color + 4, s_passColor);
@@ -3824,6 +3979,7 @@ namespace gpu::renderer
                     area = Union(area, pc.rect);
             EndPass();
             Begin();
+            NotePassTargets(color, depth);
             uint32_t w = UINT32_MAX, h = UINT32_MAX;
             VkRenderingAttachmentInfoKHR colors[4]{};
             for (int i = 0; i < 4; i++)
@@ -3967,6 +4123,32 @@ namespace gpu::renderer
                     uint32_t(now.uploads - s_gapLast.uploads), uint32_t(now.submits - s_gapLast.submits), (now.shadowBytes - s_gapLast.shadowBytes) / 1024 });
                 s_gapLast = now;
                 s_passQueryNext += 2;
+            }
+            // NFSMW_TILE_PROPS=1 (nfsc-gpu6, measurement): the driver's tile size for each kind of pass, once.
+            if (s_vk->tileProperties)
+            {
+                uint64_t sig = uint64_t(s_passArea.extent.width) << 48 | uint64_t(s_passArea.extent.height) << 32 | (depth ? 1u : 0u);
+                for (int i = 0; i < 4; i++)
+                    if (color[i])
+                        sig ^= uint64_t(color[i]->vkFormat) << (8 * i + 1) ^ uint64_t(i + 1) << 28;
+                static std::unordered_set<uint64_t> logged;
+                if (logged.size() < 64 && logged.insert(sig).second)
+                {
+                    VkTilePropertiesQCOM tp{ VK_STRUCTURE_TYPE_TILE_PROPERTIES_QCOM };
+                    const VkResult r = s_vk->tileProperties(s_vk->device, &ri, &tp);
+                    std::string fmts;
+                    for (int i = 0; i < 4; i++)
+                        if (color[i])
+                            fmts += std::format(" C{} f{} p{}", i, uint32_t(color[i]->vkFormat), color[i]->pitch);
+                    if (depth)
+                        fmts += std::format(" D f{} p{}", uint32_t(depth->vkFormat), depth->pitch);
+                    const uint32_t tw = std::max(1u, tp.tileSize.width), th = std::max(1u, tp.tileSize.height);
+                    fprintf(stderr, "[tiles] pass %ux%u%s: %s tile %ux%u (apron %ux%u, origin %d,%d): %u x %u = %u tiles\n",
+                        s_passArea.extent.width, s_passArea.extent.height, fmts.c_str(), r == VK_SUCCESS ? "" : "(failed)",
+                        tp.tileSize.width, tp.tileSize.height, tp.apronSize.width, tp.apronSize.height, tp.origin.x, tp.origin.y,
+                        (s_passArea.extent.width + tw - 1) / tw, (s_passArea.extent.height + th - 1) / th,
+                        ((s_passArea.extent.width + tw - 1) / tw) * ((s_passArea.extent.height + th - 1) / th));
+                }
             }
             dcr::BeginRendering(s_vk->cmdBeginRendering, s_cmd, &ri);
             s_passActive = true;
@@ -10549,6 +10731,7 @@ void main()
                 auto ci = RegAt<reg::RB_COLOR_INFO>(infoRegs[copyControl.copy_src_select & 3]);
                 source = GetTarget(ci.color_base, uint32_t(ci.color_format), false, pitch);
             }
+            DeadPassRead(source, "a resolve");
 
             // Copy.
             auto destInfo = Reg<reg::RB_COPY_DEST_INFO>();
@@ -14236,6 +14419,7 @@ void main()
         // NFSMW_COST_CYCLE (measurement): this window's draws left out, cut to their first triangle, or with the empty
         // pixel shader.
         bool costTrunc = false;
+        CostMode::Kind costDup = CostMode::None;  // (nfsc-gpu6: a dup* mode's draw)
         if (const CostMode* cost = CostModeNow())
         {
             const bool hit = std::find(cost->vs.begin(), cost->vs.end(), s_vs->hash) != cost->vs.end() ||
@@ -14245,6 +14429,8 @@ void main()
             if (hit && cost->kind == CostMode::Flat)
                 s_ps = DepthOnlyPixelShader();
             costTrunc = hit && cost->kind == CostMode::Trunc;
+            if (hit && cost->kind >= CostMode::Dup)
+                costDup = cost->kind;
         }
         uint32_t count = initiator.num_indices;
         if (count == 0)
@@ -14462,6 +14648,9 @@ void main()
                     adoptedDepth ? (adoptedColor ? "colour and depth" : "depth") : "colour");
             }
         }
+        // nfsc-gpu6, NFSMW_DEAD_PASS: targets nothing reads (DeadPassSkip).
+        if (DeadPassSkip(color, depth, CostFlagsNow()))
+            return;
         // Before the textures are looked up: a draw into scaled targets
         // samples scaled textures (every attachment shares the pitch, so the scale).
         s_drawScaled = false;
@@ -14922,20 +15111,98 @@ void main()
         // were 9 KB an upload, ~2,500 uploads a frame into the BAR ring.
         const Shader* constLayoutVs = s_vs->info.constPacked ? s_vs : nullptr;
         const Shader* constLayoutPs = s_ps->info.constPacked ? s_ps : nullptr;
+        // nfsc-gpu6: the packed path (NFSMW_CONST_DEDUP, dupset, NFSMW_DRAW_STATS): the constants gathered first (into
+        // s_constPacked[next]), then copied to the ring in five runs; the same bytes as the direct path writes.
+        static const bool packedPath = s_constDedup || s_drawStats ||
+            CostCycleHas(CostMode::kDedup, { CostMode::DupSet, CostMode::DupAll });
+        const bool dedupNow = s_constDedup || (CostFlagsNow() & CostMode::kDedup);
+        const bool dupSet = costDup == CostMode::DupSet || costDup == CostMode::DupAll;
+        bool packedNew = false;  // s_constPacked[cur ^ 1] holds this draw's
+        auto gatherConstants = [&] {
+            uint8_t* d = s_constPacked[s_constPackedCur ^ 1];
+            uint8_t* const d0 = d;
+            auto stage = [&](const Shader* packed, uint32_t base) {
+                const uint32_t* src = &s_regs[XE_GPU_REG_SHADER_CONSTANT_000_X + base * 4];
+                if (!packed)
+                {
+                    memcpy(d, src, 256 * 16);
+                    d += 256 * 16;
+                    return;
+                }
+                for (uint32_t q = 0; q < 4; q++)
+                    for (uint64_t bits = packed->info.constUsed[q]; bits; bits &= bits - 1, d += 16)
+                        memcpy(d, src + (q * 64 + uint32_t(__builtin_ctzll(bits))) * 4, 16);
+            };
+            stage(constLayoutVs, 0);
+            const uint32_t vsBytes = uint32_t(d - d0);
+            stage(constLayoutPs, 256);
+            memcpy(d, &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], 48 * 16);
+            memcpy(d + 48 * 16, &s_regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031], 2 * 16);
+            memcpy(d + 50 * 16, &s_regs[XE_GPU_REG_SHADER_CONSTANT_LOOP_00], 8 * 16);
+            d += 58 * 16;
+            s_constPackedLen[s_constPackedCur ^ 1] = uint32_t(d - d0) | vsBytes << 16;
+            packedNew = true;
+        };
+        // The packed constants `k` into the ring at `c` (as the direct path lays them out).
+        auto expandConstants = [&](uint8_t* c, int k) {
+            const uint8_t* src = s_constPacked[k];
+            const uint32_t len = s_constPackedLen[k] & 0xFFFF, vsBytes = s_constPackedLen[k] >> 16;
+            const uint32_t psBytes = len - vsBytes - 58 * 16;
+            memcpy(c, src, vsBytes);
+            memcpy(c + 256 * 16, src + vsBytes, psBytes);
+            memcpy(c + 512 * 16, src + vsBytes + psBytes, 58 * 16);
+            memset(c + 570 * 16, 0, 4 * 16);
+        };
+        VkDeviceSize altConstantsOffset = ~VkDeviceSize(0);  // dupset: an identical copy
         while (true)
         {
             bool uploadConstants = g_constantsDirty.load(std::memory_order_relaxed) ||
                 s_lastConstantsSubmission != s_submissionCounter || !s_recording ||
                 constLayoutVs != s_lastConstLayoutVs || constLayoutPs != s_lastConstLayoutPs;
+            // Written again with the same values (NFSMW_CONST_DEDUP): the last upload stands.
+            if (packedPath && uploadConstants && s_lastConstantsSubmission == s_submissionCounter && s_recording &&
+                constLayoutVs == s_lastConstLayoutVs && constLayoutPs == s_lastConstLayoutPs)
+            {
+                if (!packedNew)
+                    gatherConstants();
+                const int n = s_constPackedCur ^ 1;
+                if (s_constPackedLen[n] == s_constPackedLen[s_constPackedCur] &&
+                    memcmp(s_constPacked[n], s_constPacked[s_constPackedCur], s_constPackedLen[n] & 0xFFFF) == 0)
+                {
+                    s_ds6.sameUploads++;
+                    if (dedupNow)
+                    {
+                        g_constantsDirty.store(false, std::memory_order_relaxed);
+                        uploadConstants = false;
+                        s_ds6.dedups++;
+                    }
+                }
+            }
             VkDeviceSize need = (uploadConstants ? kConstantsSize : 0) + (useIndices ? 256 + indexBytes : 0) +
-                (copyCount ? 256 + copyBytes : 0);
+                (copyCount ? 256 + copyBytes : 0) + (dupSet ? 256 + kConstantsSize : 0);
             if (need == 0)
                 break;
             uint64_t before = s_submissionCounter;
             VkDeviceSize at = RingAllocate(need);
             if (!uploadConstants && s_submissionCounter != before)
                 continue;  // submitted meanwhile: the cached constants are gone
-            if (uploadConstants)
+            if (uploadConstants && packedPath)
+            {
+                g_constantsDirty.store(false, std::memory_order_relaxed);
+                constantsOffset = at;
+                if (!packedNew)
+                    gatherConstants();
+                s_constPackedCur ^= 1;
+                packedNew = false;
+                expandConstants(s_ringHost + at, s_constPackedCur);
+                s_lastConstLayoutVs = constLayoutVs;
+                s_lastConstLayoutPs = constLayoutPs;
+                s_lastConstantsOffset = at;
+                s_lastConstantsSubmission = s_submissionCounter;
+                s_stats.constantUploads++;
+                s_ds6.uploads++;
+            }
+            else if (uploadConstants)
             {
                 g_constantsDirty.store(false, std::memory_order_relaxed);
                 constantsOffset = at;
@@ -15010,6 +15277,13 @@ void main()
                     pc.vfRedirect[i][2] = uint32_t(snapshot);
                     snapshot += (copies[i].size + 255) & ~255u;
                 }
+            }
+            if (dupSet && packedPath)
+            {
+                // (Last in the allocation: the constants as this draw reads them, at another offset.)
+                altConstantsOffset = (at + (uploadConstants ? kConstantsSize : 0) + (useIndices ? 256 + indexBytes : 0) +
+                    (copyCount ? 256 + copyBytes : 0) + 255) & ~VkDeviceSize(255);
+                expandConstants(s_ringHost + altConstantsOffset, s_constPackedCur);
             }
             break;
         }
@@ -16124,6 +16398,7 @@ void main()
             VkPipelineLayout textureLayout = VK_NULL_HANDLE;
             VkPipelineLayout uboLayout = VK_NULL_HANDLE;  // (UboSetNow: set 2's)
             bool set0Static = false;
+            uint32_t indexBuffer = 0;  // 1: the ring at 0 (NFSMW_INDEX_FIRST)
             uint32_t textureCount = ~0u;
             VkDescriptorImageInfo textures[96];
             DrawConstants pc{};
@@ -16137,16 +16412,21 @@ void main()
             bound = BoundState{};
             bound.epoch = s_stateEpoch;
         }
+        // nfsc-gpu6 (NFSMW_DRAW_STATS): what this draw changes.
+        bool changed = fresh;
         if (fresh || bound.pipeline != pipeline)
         {
             vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
             s_stats.pipelineBinds++;
             bound.pipeline = pipeline;
+            s_ds6.pipes++;
+            changed = true;
         }
         if (fresh || memcmp(&bound.viewport, &viewport, sizeof(viewport)) != 0)
         {
             vkCmdSetViewport(s_cmd, 0, 1, &viewport);
             bound.viewport = viewport;
+            changed = true;
         }
         // The scissor and the push constants are recorded through these, so
         // the bound state always follows what was recorded: the edge-bar
@@ -16161,7 +16441,10 @@ void main()
             bound.pc = c;
         };
         if (fresh || memcmp(&bound.scissor, &scissor, sizeof(scissor)) != 0)
+        {
             setScissor(scissor);
+            changed = true;
+        }
         auto front = Reg<reg::RB_STENCILREFMASK>();
         auto back = depthControl.backface_enable ? RegAt<reg::RB_STENCILREFMASK>(XE_GPU_REG_RB_STENCILREFMASK_BF) : front;
         uint32_t stencil[6] = { front.stencilmask, back.stencilmask, front.stencilwritemask, back.stencilwritemask,
@@ -16175,6 +16458,7 @@ void main()
             vkCmdSetStencilReference(s_cmd, VK_STENCIL_FACE_FRONT_BIT, front.stencilref);
             vkCmdSetStencilReference(s_cmd, VK_STENCIL_FACE_BACK_BIT, back.stencilref);
             memcpy(bound.stencil, stencil, sizeof(stencil));
+            changed = true;
         }
         float blendConstants[4] = { RegF(XE_GPU_REG_RB_BLEND_RED), RegF(XE_GPU_REG_RB_BLEND_GREEN),
             RegF(XE_GPU_REG_RB_BLEND_BLUE), RegF(XE_GPU_REG_RB_BLEND_ALPHA) };
@@ -16182,6 +16466,7 @@ void main()
         {
             vkCmdSetBlendConstants(s_cmd, blendConstants);
             memcpy(bound.blend, blendConstants, sizeof(blendConstants));
+            changed = true;
         }
         float bias[3] = { 0.0f, 0.0f, 0.0f };
         if (depthBias)
@@ -16194,6 +16479,7 @@ void main()
         {
             vkCmdSetDepthBias(s_cmd, bias[0], bias[1], bias[2]);
             memcpy(bound.bias, bias, sizeof(bias));
+            changed = true;
         }
 
         // Relative constant reads find the constants in g_ring, which every
@@ -16237,6 +16523,8 @@ void main()
             vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 0, 1, &s_set0, 1, &dynamicOffset);
             bound.setOffset = dynamicOffset;
             bound.set0Static = false;
+            s_ds6.sets++;
+            changed = true;
         }
 #endif
 
@@ -16265,6 +16553,8 @@ void main()
             {
                 dcr::PushCached(&pushfb::PushCached, s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 1, writeCount, writes);
                 s_stats.textureBinds++;
+                s_ds6.texs++;
+                changed = true;
                 bound.textureLayout = layout.pipeline;
                 bound.textureCount = writeCount;
                 for (uint32_t i = 0; i < writeCount; i++)
@@ -16273,9 +16563,24 @@ void main()
         }
         if (fresh || memcmp(&bound.pc, &pc, sizeof(pc)) != 0)
         {
+            if (s_drawStats && !fresh)
+            {
+                const DrawConstants& o = bound.pc;
+                s_ds6.pcIndex += o.indexAddress != pc.indexAddress || o.indexInfo != pc.indexInfo || o.indexOffset != pc.indexOffset;
+                s_ds6.pcAlpha += o.alphaTest != pc.alphaTest || memcmp(&o.alphaRef, &pc.alphaRef, 4) != 0;
+                s_ds6.pcFlags += o.flags != pc.flags || o.vsConstBase != pc.vsConstBase || o.psConstBase != pc.psConstBase;
+                s_ds6.pcPos += memcmp(o.posScale, pc.posScale, sizeof(pc.posScale)) != 0;
+                s_ds6.pcRedirect += memcmp(o.vfRedirect, pc.vfRedirect, sizeof(pc.vfRedirect)) != 0;
+                s_ds6.pcRing += o.constRing != pc.constRing;
+            }
             pushConstants(pc);
             s_stats.pushes++;
+            s_ds6.pcs++;
+            changed = true;
         }
+        s_ds6.draws++;
+        if (!changed)
+            s_ds6.nothing++;
 
         // Guest memory this draw reads when the GPU runs it: vertex data, and
         // indices when the shader fetches them itself.
@@ -16336,14 +16641,70 @@ void main()
         ShaderKind(s_vs->hash, s_vs->info.glsl);
         ShaderKind(s_ps->hash, s_ps->info.glsl);
         NoteSubmitDraw(s_vs->hash, s_ps->hash, pitch << 8 | (uint32_t(Reg<reg::RB_COLOR_INFO>().color_format) & 0xFF));
+        // NFSMW_INDEX_FIRST (nfsc-gpu6): the ring bound once per index type, the draw's indices by its first index.
+        uint32_t firstIndex = 0;
         if (useIndices)
         {
-            vkCmdBindIndexBuffer(s_cmd, s_ring, indexOffset, indices16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
-            vkCmdDrawIndexed(s_cmd, vertexCount, 1, 0, 0, 0);
+            const VkIndexType type = indices16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+            if (s_indexFirst || (CostFlagsNow() & CostMode::kIndexFirst))
+            {
+                static uint64_t boundEpoch = 0;
+                static VkIndexType boundType = VK_INDEX_TYPE_MAX_ENUM;
+                if (fresh || boundEpoch != bound.epoch || boundType != type || bound.indexBuffer != 1)
+                {
+                    vkCmdBindIndexBuffer(s_cmd, s_ring, 0, type);
+                    boundEpoch = bound.epoch;
+                    boundType = type;
+                    bound.indexBuffer = 1;
+                    s_ds6.idxBinds++;
+                }
+                firstIndex = uint32_t(indexOffset >> (indices16 ? 1 : 2));
+            }
+            else
+            {
+                vkCmdBindIndexBuffer(s_cmd, s_ring, indexOffset, type);
+                bound.indexBuffer = 0;
+                s_ds6.idxBinds++;
+            }
+            vkCmdDrawIndexed(s_cmd, vertexCount, 1, firstIndex, 0, 0);
         }
         else
         {
             vkCmdDraw(s_cmd, vertexCount, 1, 0, 0);
+        }
+        // NFSMW_COST_CYCLE dup* (nfsc-gpu6, measurement): the draw again, its first triangle, after the state named
+        // rebound to the same values (see CostMode).
+        if (costDup != CostMode::None && polygonal && vertexCount >= 3)
+        {
+            const bool set = costDup == CostMode::DupSet || costDup == CostMode::DupAll;
+            const bool tex = costDup == CostMode::DupTex || costDup == CostMode::DupAll;
+            const bool pcs = costDup == CostMode::DupPc || costDup == CostMode::DupAll;
+#ifndef _WIN32
+            if (set && altConstantsOffset != ~VkDeviceSize(0) && !UboSetNow())
+            {
+                const uint32_t alt = uint32_t(altConstantsOffset);
+                vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 0, 1, &s_set0, 1, &alt);
+            }
+#endif
+            if (tex && writeCount)
+                dcr::PushCached(&pushfb::PushCached, s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 1, writeCount, writes);
+            if (pcs)
+            {
+                DrawConstants other = pc;
+                other.vfRedirect[3][3] ^= 1u;  // (a word no shader reads: a push the driver can't tell is the same)
+                vkCmdPushConstants(s_cmd, layout.pipeline, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(other), &other);
+            }
+            if (useIndices)
+                vkCmdDrawIndexed(s_cmd, 3, 1, firstIndex, 0, 0);
+            else
+                vkCmdDraw(s_cmd, 3, 1, 0, 0);
+            if (pcs)
+                vkCmdPushConstants(s_cmd, layout.pipeline, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+#ifndef _WIN32
+            if (set && altConstantsOffset != ~VkDeviceSize(0) && !UboSetNow())
+                vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 0, 1, &s_set0, 1, &dynamicOffset);
+#endif
+            s_ds6.dups++;
         }
         // Edge bars (above): the same draw again per rectangle, with the
         // stretched posScale and the rectangle as its scissor (inside this
@@ -16383,7 +16744,7 @@ void main()
                 const gpu::bars::Rect& r = barPlan.rects[i];
                 setScissor(VkRect2D{ { r.x0, r.y0 }, { uint32_t(r.x1 - r.x0), uint32_t(r.y1 - r.y0) } });
                 if (useIndices)
-                    vkCmdDrawIndexed(s_cmd, vertexCount, 1, 0, 0, 0);
+                    vkCmdDrawIndexed(s_cmd, vertexCount, 1, firstIndex, 0, 0);
                 else
                     vkCmdDraw(s_cmd, vertexCount, 1, 0, 0);
             }
@@ -17328,6 +17689,25 @@ void main()
         }
         s_frame = frame;
         CostCycleSwap(frame);
+        // nfsc-gpu6, NFSMW_DRAW_STATS: the [draw6] line.
+        if (frame % 120 == 0 && (s_drawStats || s_deadDraws))
+        {
+            static DrawStats6 last{};
+            static uint64_t lastDead = 0;
+            const DrawStats6& n = s_ds6;
+            const double d = double(std::max<uint64_t>(1, n.draws - last.draws));
+            auto per = [&](uint64_t DrawStats6::*f) { return double(n.*f - last.*f) / d; };
+            fprintf(stderr, "[draw6] %.0f draws a frame; per draw: %.2f pipeline, %.2f constants' set, %.2f textures, %.2f push constants "
+                "(index %.2f, alpha %.2f, flags %.2f, position %.2f, vertex snapshots %.2f, constants' ring %.2f), %.2f index binds, "
+                "%.2f nothing changed; %.2f constant uploads (%.2f the same as the last, %.2f reused), %.2f dups; %llu dead-pass draws left out\n",
+                d / 120.0, per(&DrawStats6::pipes), per(&DrawStats6::sets), per(&DrawStats6::texs), per(&DrawStats6::pcs),
+                per(&DrawStats6::pcIndex), per(&DrawStats6::pcAlpha), per(&DrawStats6::pcFlags), per(&DrawStats6::pcPos),
+                per(&DrawStats6::pcRedirect), per(&DrawStats6::pcRing), per(&DrawStats6::idxBinds), per(&DrawStats6::nothing),
+                per(&DrawStats6::uploads), per(&DrawStats6::sameUploads), per(&DrawStats6::dedups), per(&DrawStats6::dups),
+                (unsigned long long)(s_deadDraws - lastDead));
+            last = n;
+            lastDead = s_deadDraws;
+        }
         s_envFace = 0;
         if (s_zpdOn)
             ZpdOnSwap(frame);

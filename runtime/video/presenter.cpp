@@ -4511,6 +4511,25 @@ void main()
         s_hdrMetadataExt = hdrMetadata;
         if (hdrMetadata)
             devExts.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
+#ifdef __ANDROID__
+        // nfsc-gpu6: the Qualcomm extensions the device lists (once, for the log); NFSMW_TILE_PROPS=1 enables
+        // VK_QCOM_tile_properties (a query only) for the renderer's tile sizes.
+        bool tileProps = false;
+        {
+            std::string qcom;
+            for (auto& e : avail)
+                if (strstr(e.extensionName, "QCOM") || strstr(e.extensionName, "qcom"))
+                    qcom += std::string(qcom.empty() ? "" : " ") + e.extensionName;
+            if (!qcom.empty())
+                fprintf(stderr, "[video] Qualcomm extensions: %s\n", qcom.c_str());
+            const char* v = std::getenv("NFSMW_TILE_PROPS");
+            tileProps = v && v[0] == '1' && qcom.find(VK_QCOM_TILE_PROPERTIES_EXTENSION_NAME) != std::string::npos;
+            if (tileProps)
+                devExts.push_back(VK_QCOM_TILE_PROPERTIES_EXTENSION_NAME);
+        }
+        VkPhysicalDeviceTilePropertiesFeaturesQCOM tilePropsFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TILE_PROPERTIES_FEATURES_QCOM };
+        tilePropsFeatures.tileProperties = VK_TRUE;
+#endif
         // NFSMW_PIPE_STATS=1 (measurement): the driver's statistics of each game pipeline (instructions, registers)
         // in the log, where the device has VK_KHR_pipeline_executable_properties (gpu/renderer.cpp).
         VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pipeStats{
@@ -4686,6 +4705,13 @@ void main()
             pipeStats.pNext = const_cast<void*>(dci.pNext);
             dci.pNext = &pipeStats;
         }
+#ifdef __ANDROID__
+        if (tileProps)
+        {
+            tilePropsFeatures.pNext = const_cast<void*>(dci.pNext);
+            dci.pNext = &tilePropsFeatures;
+        }
+#endif
         dci.pEnabledFeatures = &features;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
@@ -4799,6 +4825,10 @@ void main()
             hostQueryReset.hostQueryReset ? (PFN_vkResetQueryPool)vkGetDeviceProcAddr(s_device, "vkResetQueryPool") : nullptr };
 #ifdef _WIN32
         s_context.integratedGpuDefaults = integratedGpuDefaults;
+#endif
+#ifdef __ANDROID__
+        if (tileProps)
+            s_context.tileProperties = (PFN_vkGetDynamicRenderingTilePropertiesQCOM)vkGetDeviceProcAddr(s_device, "vkGetDynamicRenderingTilePropertiesQCOM");
 #endif
         s_contextReady = true;
         s_settingsGeneration = settings::Generation();
