@@ -22,6 +22,15 @@
 // (or no audio device) keeps the same cadence with no output. The driver
 // handle and wrapped argument follow Xenia.
 //
+// Android: the game's 5.1 is folded into stereo here, as the 360 does for a
+// stereo TV. Handed 6 channels, SDL asks AAudio for a 6-channel stream by
+// count only, which AAudio takes as an index mask (channels 0-5, no
+// positions): Android then plays channels 0 and 1 and drops the rest
+// (dumpsys media.audio_flinger: the track's mask 8000003F into a 0x3
+// output). The centre (speech, the cars ahead) and the surrounds (the cars
+// behind) were never heard. NFSMW_AUDIO_DOWNMIX=0 sends the 6 channels as
+// before; =1 folds them on other systems too.
+//
 // While the game is suspended (iOS: the app isn't the active one) the
 // cadence stands still with guest time and the main thread pauses the
 // device (apu::SuspendOutput), which keeps what is queued: on the resume
@@ -53,13 +62,23 @@ namespace
     std::atomic<bool> s_running{ false };
     std::atomic<uint64_t> s_framesSubmitted{ 0 };
     std::atomic<uint64_t> s_rendered{ 0 };  // render callbacks (apu::RenderedFrames)
-    constexpr uint32_t CHANNELS = 6;               // FL FR FC LFE SL SR
+    constexpr uint32_t CHANNELS = 6;               // FL FR FC LFE SL SR (the game's mix)
+    // What goes to the device: the 6 channels, or stereo folded down from them.
+    const bool s_downmix = [] {
+        const char* v = std::getenv("NFSMW_AUDIO_DOWNMIX");
+#ifdef __ANDROID__
+        return !(v && v[0] == '0');
+#else
+        return v && v[0] == '1';
+#endif
+    }();
+    const uint32_t OUT_CHANNELS = s_downmix ? 2 : CHANNELS;
     // Set once, under s_streamMutex, which also orders starting the device
     // (OpenDevice, a guest thread) against pausing it (the main thread), so
     // a suspension can't slip between the check and the start.
     std::mutex s_streamMutex;
     SDL_AudioStream* s_stream = nullptr;
-    constexpr int FRAME_BYTES = SAMPLES_PER_FRAME * CHANNELS * sizeof(float);
+    const int FRAME_BYTES = int(SAMPLES_PER_FRAME * OUT_CHANNELS * sizeof(float));  // a frame as queued
     std::atomic<int> s_targetFrames{ 4 };  // SDL queue level to hold (frames of 256 samples)
     int s_deviceFrames = 0;                // the device's buffer at the stream's rate (FollowDevice)
     // What the hang report says about the audio (apu::DescribeState): when
@@ -93,8 +112,9 @@ namespace
             return;
         s_deviceFrames = deviceFrames;
         s_targetFrames = std::max(4, (2 * deviceFrames + int(SAMPLES_PER_FRAME) - 1) / int(SAMPLES_PER_FRAME));
-        fprintf(stderr, "[audio] %s: %s, 5.1 float at %u Hz (device %d ch, %s at %d Hz; device buffer %d samples, queue target %.1f ms)\n",
-            opening ? "output" : "output now", SDL_GetAudioDeviceName(device), SAMPLE_RATE, deviceSpec.channels,
+        fprintf(stderr, "[audio] %s: %s, %s float at %u Hz (device %d ch, %s at %d Hz; device buffer %d samples, queue target %.1f ms)\n",
+            opening ? "output" : "output now", SDL_GetAudioDeviceName(device), s_downmix ? "stereo (5.1 folded down)" : "5.1",
+            SAMPLE_RATE, deviceSpec.channels,
             SDL_GetAudioFormatName(deviceSpec.format), deviceSpec.freq, deviceFrames,
             1000.0 * s_targetFrames * SAMPLES_PER_FRAME / SAMPLE_RATE);
     }
@@ -110,7 +130,7 @@ namespace
             fprintf(stderr, "[audio] SDL audio init failed: %s (silent)\n", SDL_GetError());
             return;
         }
-        SDL_AudioSpec spec{ SDL_AUDIO_F32, int(CHANNELS), int(SAMPLE_RATE) };
+        SDL_AudioSpec spec{ SDL_AUDIO_F32, int(OUT_CHANNELS), int(SAMPLE_RATE) };
         SDL_AudioStream* stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
         if (!stream)
         {
@@ -286,6 +306,59 @@ namespace
     }
 }
 
+namespace
+{
+    // 5.1 (interleaved FL FR FC LFE SL SR) into stereo with the usual fold:
+    // each side keeps its front channel at full level and takes the centre
+    // and its surround at -3 dB (the LFE is left out, as a stereo TV's
+    // downmix does). A peak limiter keeps the sum out of clipping: the gain
+    // drops at once to what the frame's peak allows and comes back over
+    // ~0.3 s, moving smoothly across each frame.
+    struct Downmix
+    {
+        float gain = 1.0f;
+        uint64_t limited = 0;  // frames the limiter turned down
+        void Run(const float* in, float* out)
+        {
+            constexpr float k = 0.70710678f;
+            float peak = 0.0f;
+            for (uint32_t i = 0; i < SAMPLES_PER_FRAME; i++)
+            {
+                const float* f = in + i * CHANNELS;
+                const float c = k * f[2];
+                const float l = f[0] + c + k * f[4];
+                const float r = f[1] + c + k * f[5];
+                out[i * 2] = l;
+                out[i * 2 + 1] = r;
+                peak = std::max(peak, std::max(std::fabs(l), std::fabs(r)));
+            }
+            constexpr float ceiling = 0.98f;
+            float target = gain + (1.0f - gain) * 0.017f;  // release, ~0.3 s
+            if (target > 0.9999f)
+                target = 1.0f;
+            if (peak * target > ceiling)
+            {
+                target = ceiling / peak;
+                limited++;
+            }
+            if (target == 1.0f && gain == 1.0f)
+                return;
+            // From the last frame's gain to this one's across the frame; an
+            // attack (a lower gain) applies at once for the whole frame, so
+            // its peak, wherever it is, stays under the ceiling.
+            const float from = std::min(gain, target);
+            const float step = (target - from) / float(SAMPLES_PER_FRAME);
+            for (uint32_t i = 0; i < SAMPLES_PER_FRAME; i++)
+            {
+                const float g = from + step * float(i);
+                out[i * 2] *= g;
+                out[i * 2 + 1] *= g;
+            }
+            gain = target;
+        }
+    } s_downmixer;
+}
+
 namespace apu
 {
     void SuspendOutput()
@@ -329,7 +402,7 @@ namespace apu
         if (!s_stream)
             return 0.0;
         int queued = std::max(0, SDL_GetAudioStreamQueued(s_stream));
-        return 1000.0 * queued / (CHANNELS * sizeof(float) * SAMPLE_RATE);
+        return 1000.0 * queued / (OUT_CHANNELS * sizeof(float) * SAMPLE_RATE);
     }
 }
 
@@ -471,7 +544,14 @@ uint32_t XAudioSubmitRenderDriverFrame(uint32_t driver, void* samples)
         s_dropped.fetch_add(1, std::memory_order_relaxed);
         return 0;
     }
-    SDL_PutAudioStreamData(s_stream, out, sizeof(out));
+    if (s_downmix)
+    {
+        float stereo[SAMPLES_PER_FRAME * 2];
+        s_downmixer.Run(out, stereo);
+        SDL_PutAudioStreamData(s_stream, stereo, sizeof(stereo));
+    }
+    else
+        SDL_PutAudioStreamData(s_stream, out, sizeof(out));
 
     // NFSMW_AUDIO_DUMP=<file>: the final mix as raw interleaved 6-channel
     // float (48 kHz), from NFSMW_AUDIO_DUMP_FROM seconds for
@@ -515,8 +595,10 @@ uint32_t XAudioSubmitRenderDriverFrame(uint32_t driver, void* samples)
         }
         if (++frames == 375)
         {
-            fprintf(stderr, "[audio] level: peak %.3f, rms %.4f\n", peak,
-                std::sqrt(sumSquares / (375.0 * SAMPLES_PER_FRAME * CHANNELS)));
+            fprintf(stderr, "[audio] level: peak %.3f, rms %.4f%s\n", peak,
+                std::sqrt(sumSquares / (375.0 * SAMPLES_PER_FRAME * CHANNELS)),
+                s_downmix ? std::format(" (stereo fold: gain {:.2f}, {} frames limited so far)", s_downmixer.gain,
+                    s_downmixer.limited).c_str() : "");
             sumSquares = 0;
             peak = 0;
             frames = 0;
