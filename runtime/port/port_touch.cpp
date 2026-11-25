@@ -240,7 +240,7 @@ namespace port::touch
 
         // Gestures on the free part of the screen. Menus (racing style): a tap is A, a slide steps the D-pad
         // (again every so far the finger goes on), two fingers sideways are LB / RB. Racing: a drag turns the
-        // camera (the right stick across), let go and it comes back.
+        // camera round the car (across) and raises or lowers it (up and down), let go and it comes back.
         struct Gesture
         {
             SDL_FingerID finger = 0, second = 0;
@@ -249,7 +249,7 @@ namespace port::touch
             float sx0 = 0;            // the second finger's start (x)
             uint64_t t0 = 0, lastStep = 0;
             bool moved = false, two = false, camera = false;
-            float camX = 0;           // the camera: -1..1
+            float camX = 0, camY = 0;  // the camera: -1..1 (across; up and down, + the finger going down)
         } s_g;
         // Pulses: a button pressed for a moment (the game reads the pad once a frame: at 10 fps a press must last
         // 100+ ms), queued so the same button twice is two presses.
@@ -264,7 +264,12 @@ namespace port::touch
         bool s_hintAgain = false;     // show it again from now (the session's first tap in the menus)
         int s_lastLayer = -1;
         float s_camOut = 0;           // the camera's turn, -1..1, eased
-        std::atomic<float> s_camYaw{ 0.0f };  // radians, for the game's camera hook (CameraYaw)
+        float s_camOutY = 0;          // its height, -1..1, eased
+        constexpr float kCameraRise = 0.7f, kCameraLower = 0.2f;  // radians at a full drag up / down
+        std::atomic<float> s_camYaw{ 0.0f };    // radians, for the game's camera hook (CameraYaw)
+        std::atomic<float> s_camPitch{ 0.0f };  // radians (CameraPitch)
+        // A controller's right stick (PadCamera), its deadzone applied: the camera as the drag moves it.
+        std::atomic<float> s_padCamX{ 0.0f }, s_padCamY{ 0.0f };
 
         bool Racing()
         {
@@ -507,9 +512,11 @@ namespace port::touch
                 return;
             if (s_g.camera)
             {
-                // Across: the camera turns with the finger (a quarter of the screen: all the way).
+                // Across: the camera turns with the finger (a quarter of the screen: all the way); up and down
+                // (a third of the screen's height: all the way) it rises or comes down.
                 s_g.camX = std::clamp((px - s_g.x0) / (0.25f * W()) * P().cameraSpeed, -1.0f, 1.0f);
-                s_g.moved = s_g.moved || std::fabs(px - s_g.x0) > 0.02f * W();
+                s_g.camY = std::clamp((py - s_g.y0) / (0.33f * H()) * P().cameraSpeed, -1.0f, 1.0f);
+                s_g.moved = s_g.moved || std::hypot(px - s_g.x0, py - s_g.y0) > 0.02f * W();
                 return;
             }
             if (s_g.two)
@@ -1650,16 +1657,7 @@ namespace port::touch
                     NeonPolyline(d, p, 3, false, pal::NEON, 3.0f * s, a, true);
                 }
             }
-            if (s_g.camera && s_g.moved)
-            {
-                // The camera's drag: a short bar from where it landed, its amount lit.
-                const ImVec2 o(s_g.x0, s_g.y0);
-                const float len = 0.12f * W();
-                d->AddLine(ImVec2(o.x - len, o.y), ImVec2(o.x + len, o.y), pal::Alpha(pal::HALO, 0.5f * P().opacity), 5.0f * s);
-                NeonLine(d, o, ImVec2(o.x + s_camOut * len, o.y), pal::NEON, 3.0f * s, P().opacity, true);
-                NeonCircle(d, ImVec2(o.x + s_camOut * len, o.y), 7.0f * s, pal::NEON, 2.0f * s, P().opacity, true);
-                Icon(d, Control{ "camera", Kind::Button, "", "", 0, 0, 1, 0 }, ImVec2(o.x, o.y - 34.0f * s), 22.0f * s, pal::NEON, 0.8f * P().opacity);
-            }
+            // (The camera's drag draws nothing: the owner's call, 2026-11-25.)
             const int layer = ActiveLayer();
             if (layer != s_lastLayer)
             {
@@ -2328,14 +2326,27 @@ namespace port::touch
         s_steerOut += (s_steerTarget - s_steerOut) * (1.0f - std::exp(-float(dt) * k));
         if (std::fabs(s_steerOut) < 0.002f && s_steerTarget == 0.0f)
             s_steerOut = 0.0f;
-        // The camera follows the finger quickly and comes back when it lets go.
-        const float camGoal = s_g.camera ? s_g.camX : 0.0f;
-        s_camOut += (camGoal - s_camOut) * (1.0f - std::exp(-float(dt) * (s_g.camera ? 25.0f : 10.0f)));
+        // The camera follows the finger (or a controller's right stick) quickly and comes back when it lets go.
+        const bool racing = ActiveLayer() == kRace;
+        const float padX = racing ? s_padCamX.load(std::memory_order_relaxed) : 0.0f;
+        const float padY = racing ? s_padCamY.load(std::memory_order_relaxed) : 0.0f;
+        const bool padHeld = padX != 0.0f || padY != 0.0f;
+        const float camGoal = s_g.camera ? s_g.camX : padX, camGoalY = s_g.camera ? s_g.camY : padY;
+        const float ease = 1.0f - std::exp(-float(dt) * (s_g.camera || padHeld ? 25.0f : 10.0f));
+        s_camOut += (camGoal - s_camOut) * ease;
+        s_camOutY += (camGoalY - s_camOutY) * ease;
         if (std::fabs(s_camOut) < 0.002f && camGoal == 0.0f)
             s_camOut = 0.0f;
-        // Full drag: nearly round to the car's front.
-        // (The owner's call, 2026-11-25: the other way from before by default; Touch > Invert the camera: as before.)
-        s_camYaw.store(ActiveLayer() == kRace ? (P().cameraInvert ? -1.0f : 1.0f) * s_camOut * 2.8f : 0.0f, std::memory_order_relaxed);
+        if (std::fabs(s_camOutY) < 0.002f && camGoalY == 0.0f)
+            s_camOutY = 0.0f;
+        // Full drag: nearly round to the car's front; up, the camera rises over the car (to ~40 degrees), down it
+        // comes down a little (not into the road).
+        // (The owner's call, 2026-11-25: the other way from before by default; Touch > Invert the camera: as before,
+        // both ways.)
+        const float sign = P().cameraInvert ? -1.0f : 1.0f;
+        const float y = sign * s_camOutY;
+        s_camYaw.store(racing ? sign * s_camOut * 2.8f : 0.0f, std::memory_order_relaxed);
+        s_camPitch.store(racing ? (y > 0.0f ? y * kCameraRise : y * kCameraLower) : 0.0f, std::memory_order_relaxed);
         StepPulses();
         Recompute();
     }
@@ -2372,6 +2383,13 @@ namespace port::touch
     }
 
     float CameraYaw() { return s_camYaw.load(std::memory_order_relaxed); }
+    float CameraPitch() { return s_camPitch.load(std::memory_order_relaxed); }
+    void PadCamera(float rx, float ry)
+    {
+        // (XInput's up is positive: up the camera rises, as a finger going down... see Update.)
+        s_padCamX.store(std::clamp(rx, -1.0f, 1.0f), std::memory_order_relaxed);
+        s_padCamY.store(std::clamp(-ry, -1.0f, 1.0f), std::memory_order_relaxed);
+    }
 
     bool HudPreviewRuns()
     {

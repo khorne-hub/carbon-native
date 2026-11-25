@@ -395,7 +395,8 @@ namespace
     // NFSMW_INPUT_FILE=<path>: live input from a program outside (a test
     // driver that watches the game through NFSMW_FRAME_TAP). The file holds
     // one line, e.g. "LX=-0.3 RT=1 LT=0 BTN=A,B" (left stick LX/LY -1..1, up
-    // positive; triggers RT/LT 0..1; buttons by their script names), read
+    // positive, the right one RX/RY; triggers RT/LT 0..1; buttons by their
+    // script names), read
     // again whenever it changes (main thread, once a frame) and applied as
     // NFSMW_INPUT_SCRIPT's taps are, after the deadzones, until it changes.
     // A missing value is "not touched". Counts as a connected controller.
@@ -404,8 +405,8 @@ namespace
     {
         uint16_t buttons = 0;
         uint8_t lt = 0, rt = 0;
-        int16_t lx = 0, ly = 0;
-        bool hasLx = false, hasLy = false;
+        int16_t lx = 0, ly = 0, rx = 0, ry = 0;
+        bool hasLx = false, hasLy = false, hasRx = false, hasRy = false;
     };
     LiveInput s_live;  // under s_mutex
 
@@ -451,6 +452,8 @@ namespace
             float v = float(std::atof(value.c_str()));
             if (key == "LX") { in.lx = ToShort(std::clamp(v, -1.0f, 1.0f)); in.hasLx = true; }
             else if (key == "LY") { in.ly = ToShort(std::clamp(v, -1.0f, 1.0f)); in.hasLy = true; }
+            else if (key == "RX") { in.rx = ToShort(std::clamp(v, -1.0f, 1.0f)); in.hasRx = true; }
+            else if (key == "RY") { in.ry = ToShort(std::clamp(v, -1.0f, 1.0f)); in.hasRy = true; }
             else if (key == "RT") in.rt = uint8_t(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
             else if (key == "LT") in.lt = uint8_t(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
             else if (key == "BTN")
@@ -482,6 +485,8 @@ namespace
         p.rightTrigger = std::max(p.rightTrigger, s_live.rt);
         if (s_live.hasLx) p.lx = s_live.lx;
         if (s_live.hasLy) p.ly = s_live.ly;
+        if (s_live.hasRx) p.rx = s_live.rx;
+        if (s_live.hasRy) p.ry = s_live.ry;
     }
 
     // NFSMW_VIRTUAL_PAD="2:LX=0.05,4:LX=0.2,6:RT=0.01": an SDL virtual
@@ -1403,6 +1408,20 @@ namespace hid
                 lxFromWheel = false;
         }
 #ifdef __ANDROID__
+        // The controller's right stick moves the touch camera while racing (port::touch::PadCamera; not a wheel's:
+        // its paddles are the right stick's up and down, the gears). NFSMW_INPUT_FILE's RX / RY as a controller's.
+        {
+            float crx = onWheel ? 0.0f : rx, cry = onWheel ? 0.0f : ry;
+            if (s_liveFile)
+            {
+                std::lock_guard lock(s_mutex);
+                if (s_live.hasRx)
+                    crx = float(s_live.rx) / 32767.0f;
+                if (s_live.hasRy)
+                    cry = float(s_live.ry) / 32767.0f;
+            }
+            port::touch::PadCamera(crx, cry);
+        }
         // The touch controls (port/port_touch.h), merged as the keyboard is.
         {
             uint16_t touchButtons = 0;
