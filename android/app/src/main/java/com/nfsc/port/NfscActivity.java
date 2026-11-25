@@ -321,6 +321,12 @@ public class NfscActivity extends SDLActivity {
         if (missingPage == null)
             return;
         BuilderService.Job j = BuilderService.job;
+        // (the screen stays on while a build runs with the page in front, as the MH ports' builder: a phone that turns
+        // it off a few minutes in, unplugged, came back to a black page at the end, the Galaxy S25)
+        if (j.active())
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         missingPage.builder(j, BuilderService.interrupted(this));
         if (j.status.equals("done") && codeReady() && gameFilesInstalled())
             missingPage.ready();
