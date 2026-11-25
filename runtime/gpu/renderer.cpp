@@ -8438,8 +8438,9 @@ void main()
         // only if something reads that memory (a texture load, an overlapping
         // resolve) before the same resolve again supersedes it. 32-bit colour
         // (k_8_8_8_8) only. The scaled texture's texels are the old path's
-        // exactly. NFSMW_SCALED_LEAN=0: as before; =alt: in odd 120-frame
-        // windows only. Not covered: the CPU reading that memory (never seen).
+        // exactly. On by default (Android); NFSMW_SCALED_LEAN=0: as before;
+        // =alt: in odd 120-frame windows only. Not covered: the CPU reading
+        // that memory (never seen).
         struct ScaledLend
         {
             Texture* texture = nullptr;  // the scaled texture holding the samples
@@ -8641,7 +8642,7 @@ void main()
         const int s_scaledLeanMode = [] {
             const char* v = std::getenv("NFSMW_SCALED_LEAN");
 #ifdef __ANDROID__
-            return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
+            return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
 #else
             return 0;
 #endif
