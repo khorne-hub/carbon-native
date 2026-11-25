@@ -240,6 +240,8 @@ namespace port
             else if (k == "game_particles") p.gameParticles = i;
             else if (k == "game_world_detail") p.gameWorldDetail = i;
             else if (k == "game_car_reflections") p.gameCarReflections = i;
+            else if (k == "game_car_reflections_console") p.gameCarReflectionsConsole = i != 0;
+            else if (k == "car_reflections_console_applied") p.carReflectionsConsoleApplied = i != 0;
             else if (k == "game_road_reflection") p.gameRoadReflection = i != 0;
             else if (k == "game_mirror") p.gameMirror = i != 0;
             else if (k == "low_end_detail_applied") p.lowEndDetailApplied = i != 0;
@@ -268,6 +270,14 @@ namespace port
             SavePrefs();
             fprintf(stderr, "[port] the gas and the brake are buttons now (once)\n");
         }
+        if (!p.carReflectionsConsoleApplied)
+        {
+            // Once, on installs from before: Original car reflections as on the console (three faces a picture).
+            p.gameCarReflectionsConsole = true;
+            p.carReflectionsConsoleApplied = true;
+            SavePrefs();
+            fprintf(stderr, "[port] the cars' reflections as on the console: on (once)\n");
+        }
     }
 
     bool SavePrefs()
@@ -290,6 +300,7 @@ namespace port
           << "\nps1_affine=" << p.ps1Affine << "\ngame_shadows=" << p.gameShadows << "\ngame_reflections=" << p.gameReflections
           << "\ngame_motion_blur=" << p.gameMotionBlur << "\ngame_bloom=" << p.gameBloom << "\ngame_particles=" << p.gameParticles
           << "\ngame_world_detail=" << p.gameWorldDetail << "\ngame_car_reflections=" << p.gameCarReflections
+          << "\ngame_car_reflections_console=" << p.gameCarReflectionsConsole << "\ncar_reflections_console_applied=" << p.carReflectionsConsoleApplied
           << "\ngame_road_reflection=" << p.gameRoadReflection << "\ngame_mirror=" << p.gameMirror
           << "\nlow_end_detail_applied=" << p.lowEndDetailApplied << "\nlow_end_small_mali_applied=" << p.lowEndSmallMaliApplied << "\n";
         for (int t = 0; t < kPadButtons; t++)

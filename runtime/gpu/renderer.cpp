@@ -876,11 +876,14 @@ namespace gpu::renderer
         const int s_profileEvery = [] { const char* v = std::getenv("NFSMW_PASS_PROFILE_EVERY"); return v ? std::atoi(v) : 0; }();
         VkQueryPool s_passQueries = VK_NULL_HANDLE;
         uint64_t s_frame = 0;
-        // NFSMW_SKIP_AFTERGRADE (Resolve): the after-grade resolve last left out (its destination, its frame), and
-        // whether a draw read that texture since (it then runs again for good: LookupTexture).
+        // The after-grade resolve (Resolve, NFSMW_SKIP_AFTERGRADE): the last one's destination and frame, whether
+        // it was left out, and the last frame a draw read that texture right after one (LookupTexture).
         uint32_t s_afterGradeBase = 0;
-        uint64_t s_afterGradeSkippedFrame = 0;
-        bool s_afterGradeRead = false;
+        uint64_t s_afterGradeFrame = 0;
+        bool s_afterGradeSkipped = false;
+        bool s_afterGradePending = false;  // its texels the texture's (until a copy into its range: the next scene bands)
+        uint64_t s_afterGradeReadFrame = 0;
+        uint64_t s_afterGradeReads = 0, s_afterGradeStale = 0, s_afterGradeSkips = 0;
         // Per profiled pass, also what was recorded in the gap before it:
         // resolves, texture uploads, submissions, guest memory synced to the
         // GPU copy (KB).
@@ -6088,13 +6091,20 @@ void main()
             t.usedSubmission = s_submissionCounter;
             t.usedFrame = s_frame;
 #if defined(__ANDROID__) && defined(SB_GAME_CARBON)
-            if (s_afterGradeSkippedFrame && !s_afterGradeRead && base == s_afterGradeBase && width == 1280 && height == 720 &&
-                s_frame <= s_afterGradeSkippedFrame + 1)
+            if (s_afterGradePending && base == s_afterGradeBase && width == 1280 && height == 720 && s_afterGradeReadFrame != s_frame)
             {
-                s_afterGradeRead = true;
-                fprintf(stderr, "[renderer] frame %llu: a draw (vs_%016llx ps_%016llx) reads the texture the after-grade resolve left out "
-                    "(%08X 1280x720): it runs from now on (NFSMW_SKIP_AFTERGRADE)\n", (unsigned long long)s_frame,
-                    (unsigned long long)(s_vs ? s_vs->hash : 0), (unsigned long long)(s_ps ? s_ps->hash : 0), base);
+                // A reader (the garage's, vs_6db0be7aa1ff6019/ps_bc61212e42e88e35): the resolve runs while there is
+                // one, and until 600 frames after its last read.
+                s_afterGradeReadFrame = s_frame;
+                s_afterGradeReads++;
+                if (s_afterGradeSkipped)
+                    s_afterGradeStale++;
+                if (s_afterGradeSkipped || s_afterGradeReads <= 3)
+                    fprintf(stderr, "[renderer] frame %llu: a draw (vs_%016llx ps_%016llx) reads the after-grade texture (%08X 1280x720)%s; "
+                        "%llu frames read it, %llu found it left out\n", (unsigned long long)s_frame,
+                        (unsigned long long)(s_vs ? s_vs->hash : 0), (unsigned long long)(s_ps ? s_ps->hash : 0), base,
+                        s_afterGradeSkipped ? " left out this time: it runs until 600 frames without a read" : "",
+                        (unsigned long long)s_afterGradeReads, (unsigned long long)s_afterGradeStale);
             }
 #endif
             {
@@ -9168,6 +9178,47 @@ void main()
             return nullptr;
         }
 
+        // The present straight from a FrontHost image (nfsc-gpu4). The present's pass above turned its words into
+        // the presenter's RGBA8 image: each word's swap undone, its bytes as unorm, the front buffer's swizzle,
+        // alpha one (0.47-0.51 ms a picture on the Galaxy at 389 MHz, every picture, in-between ones too). Those are
+        // a byte order and a choice of channels: the presenter views the FrontHost image itself (made mutable) as
+        // RGBA8 with that order and swizzle as the view's components, and samples the same bytes as unorm: the same
+        // picture, one pass fewer. 8-bit colour words only (k_8_8_8_8), not with HDR's float copy, and not when the
+        // picture before went out from the same image (the next resolve there could overwrite it before the
+        // presenter reads it; the raw pass's two images are kept for that). NFSMW_FRONT_VIEW=0: as before; =alt:
+        // in odd 120-frame windows.
+        const int s_frontViewMode = [] {
+            const char* v = std::getenv("NFSMW_FRONT_VIEW");
+#ifdef __ANDROID__
+            return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
+#else
+            return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+#endif
+        }();
+        bool FrontViewOn() { return s_frontViewMode == 1 || (s_frontViewMode == 2 && s_frame / 120 % 2 == 1); }
+        VkImage s_frontViewLast = VK_NULL_HANDLE;  // the image the last picture went out from (raw: the raw pass's)
+        uint64_t s_frontViewCount = 0;
+
+        // The view's components (video::SubmitFrontImage) for words swapped with `endian` (GLSL_FRONT_SWAP) and a
+        // front buffer swizzle (kFrontRawGlsl's frontPick of each of r, g, b; alpha one).
+        uint32_t FrontViewComponents(uint32_t endian, uint32_t swizzle)
+        {
+            // Where each unpacked channel (c.x .. c.w, the word's bytes once its swap is undone) is in the word's
+            // bytes as they are, read as R, G, B, A.
+            static constexpr VkComponentSwizzle kAt[4][4] = {
+                { VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A },  // none
+                { VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_B },  // 8in16
+                { VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_R },  // 8in32
+                { VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G },  // 16in32
+            };
+            auto pick = [&](uint32_t s) -> uint32_t {
+                s = std::min(s, 5u);
+                return s < 4 ? uint32_t(kAt[endian & 3][s]) : s == 4 ? uint32_t(VK_COMPONENT_SWIZZLE_ZERO) : uint32_t(VK_COMPONENT_SWIZZLE_ONE);
+            };
+            return pick(swizzle & 7u) | (pick((swizzle >> 3) & 7u) << 8) | (pick((swizzle >> 6) & 7u) << 16) |
+                (uint32_t(VK_COMPONENT_SWIZZLE_ONE) << 24);
+        }
+
         const char* kFrontRawGlsl = R"(#version 460
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0, r32ui) readonly uniform uimage2D rawImage;
@@ -9775,6 +9826,7 @@ void main()
                         ScaledGuestRun(L);
                 ScaledCollect();
                 Flush();
+                video::ReleaseFrontImage(f->image.image);  // (NFSMW_FRONT_VIEW: the presenter may hold it)
                 DrainRecorder();
                 video::WaitGpuIdle();
                 DestroyImage(f->image);
@@ -9797,6 +9849,7 @@ void main()
                             ScaledGuestRun(L);
                     ScaledCollect();
                     Flush();
+                    video::ReleaseFrontImage(f->image.image);  // (NFSMW_FRONT_VIEW: the presenter may hold it)
                     DrainRecorder();
                     video::WaitGpuIdle();
                     DestroyImage(f->image);
@@ -9805,8 +9858,10 @@ void main()
             }
             if (!f->image.image)
             {
-                f->image = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, { w, h, 1 }, 1, VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_VIEW_TYPE_2D,
-                    VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, nullptr, nullptr, true);
+                // (Sampled as RGBA8 by the presenter with NFSMW_FRONT_VIEW: see FrontViewComponents.)
+                f->image = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, { w, h, 1 }, 1,
+                    VK_IMAGE_USAGE_STORAGE_BIT | (s_frontViewMode ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u), VK_IMAGE_VIEW_TYPE_2D,
+                    VK_IMAGE_ASPECT_COLOR_BIT, s_frontViewMode ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u, 1, nullptr, nullptr, true);
                 if (!f->image.image)
                 {
                     *f = FrontHost{};
@@ -9998,16 +10053,27 @@ void main()
             // copy, only its clears.
             bool mirrorSkipped = MirrorSkipped(pitch);
 #if defined(__ANDROID__) && defined(SB_GAME_CARBON)
-            // NFSMW_SKIP_AFTERGRADE=1|alt (measurement only, nfsc-gpu3: a reader would get stale texels): the
-            // 1280x720 colour resolve after the grade that isn't the front buffer's (into the scene's first band's
-            // texture; no reader seen in the garage or the city, RESOLVES.md) left out as the mirror's is, so the
-            // grade's pass and the HUD's stay one. alt: in odd 120-frame windows.
+            // A copy into the after-grade texture's range (the next frame's scene bands, the first at its very base):
+            // what a draw reads there from then on isn't the after-grade's (the grade and the bloom read the bands).
+            if (s_afterGradePending && Reg<reg::RB_COPY_CONTROL>().copy_command != xenos::CopyCommand::kNull)
+            {
+                const uint32_t dest = s_regs[XE_GPU_REG_RB_COPY_DEST_BASE] & 0x1FFFFFFF;
+                if (dest >= s_afterGradeBase && dest - s_afterGradeBase < 1280u * 720u * 4u)
+                    s_afterGradePending = false;
+            }
+            // The 1280x720 colour resolve after the grade that isn't the front buffer's (into the scene's first
+            // band's texture; RESOLVES.md: nobody reads it in the city or a race, the next frame's first band
+            // writes it again) left out as the mirror's is, so the grade's pass and the HUD's stay one (nfsc-gpu3
+            // measured; nfsc-gpu4: on by default, 0.9-1.0 ms of each picture at 389 MHz with Smooth Motion's
+            // in-between ones too). Every one is watched (LookupTexture): a draw reading that texture right after
+            // it (the garage's) makes it run from then on until 600 frames without a read, so a reader finds it
+            // left out once at most per menu. Not with the game's motion blur. NFSMW_SKIP_AFTERGRADE=0: it always
+            // runs; =alt: left out in odd 120-frame windows.
             static const int skipAfterGrade = [] {
                 const char* v = std::getenv("NFSMW_SKIP_AFTERGRADE");
-                return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+                return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
             }();
-            if (skipAfterGrade && !s_afterGradeRead && !port::P().gameMotionBlur && !depthSource && pitch == 1280 && r.x0 == 0 && r.y0 == 0 &&
-                r.x1 == 1280 && r.y1 == 720 && (skipAfterGrade == 1 || s_frame / 120 % 2 == 1) &&
+            if (!depthSource && pitch == 1280 && r.x0 == 0 && r.y0 == 0 && r.x1 == 1280 && r.y1 == 720 &&
                 Reg<reg::RB_COPY_CONTROL>().copy_command != xenos::CopyCommand::kNull &&
                 !FrontHostAt(s_regs[XE_GPU_REG_RB_COPY_DEST_BASE] & 0x1FFFFFFF) && !FrontDirectAt(s_regs[XE_GPU_REG_RB_COPY_DEST_BASE] & 0x1FFFFFFF))
             {
@@ -10015,9 +10081,18 @@ void main()
                 if (lastFrame != s_frame)  // (only the frame's first: the front buffer's comes after it)
                 {
                     lastFrame = s_frame;
-                    mirrorSkipped = true;
                     s_afterGradeBase = s_regs[XE_GPU_REG_RB_COPY_DEST_BASE] & 0x1FFFFFFF;
-                    s_afterGradeSkippedFrame = s_frame;
+                    s_afterGradeFrame = s_frame;
+                    s_afterGradePending = true;
+                    s_afterGradeSkipped = skipAfterGrade && !port::P().gameMotionBlur && (skipAfterGrade == 1 || s_frame / 120 % 2 == 1) &&
+                        (!s_afterGradeReadFrame || s_frame > s_afterGradeReadFrame + 600);
+                    if (s_afterGradeSkipped)
+                    {
+                        mirrorSkipped = true;
+                        if (s_afterGradeSkips++ % 36000 == 0)
+                            fprintf(stderr, "[renderer] the after-grade resolve left out: %llu times (%llu frames read it, %llu found it left out)\n",
+                                (unsigned long long)s_afterGradeSkips, (unsigned long long)s_afterGradeReads, (unsigned long long)s_afterGradeStale);
+                    }
                 }
             }
 #endif
@@ -16341,7 +16416,28 @@ void main()
                     sc.x.num, sc.x.den, sc.y.num, sc.y.den).c_str());
             s_frontFixedScale = sc;
         }
-        if (frontHostCur && frontHostCur->width == outW && frontHostCur->height == outH)
+        // Straight from the FrontHost image (see FrontViewComponents): no pass here.
+        VkImage viewImage = VK_NULL_HANDLE;
+        uint32_t viewComponents = 0;
+        if (frontHostCur && frontHostCur->width == outW && frontHostCur->height == outH && FrontViewOn() &&
+            pc.format == uint32_t(xenos::TextureFormat::k_8_8_8_8) && frontHostCur->image.image != s_frontViewLast &&
+            video::PostProcessingReady()
+#ifdef SB_GAME_CARBON
+            && !s_hdrScene
+#endif
+            )
+        {
+            viewImage = frontHostCur->image.image;
+            viewComponents = FrontViewComponents(pc.endian, pc.swizzle);
+            if (s_frontViewCount++ % 3600 == 0)
+                fprintf(stderr, "[renderer] front buffers presented straight from their host-resolution images: %llu (components %08X)\n",
+                    (unsigned long long)s_frontViewCount, viewComponents);
+            if (++s_frontHostCounts.presented % 3600 == 1)
+                fprintf(stderr, "[renderer] front buffers at host resolution: %llu resolves, %llu presents from their images, %llu untiled\n",
+                    (unsigned long long)s_frontHostCounts.resolves, (unsigned long long)s_frontHostCounts.presented,
+                    (unsigned long long)s_frontHostCounts.untiled);
+        }
+        else if (frontHostCur && frontHostCur->width == outW && frontHostCur->height == outH)
         {
             if (!s_frontRawPipeline)
             {
@@ -16465,7 +16561,9 @@ void main()
             std::lock_guard lock(s_recMutex);
             s_recFront = frontSubmission;
         }
-        video::SubmitFrontImage(front.image, outW, outH, width, height, between, shift, target, floatImage, floatView);
+        s_frontViewLast = viewImage ? viewImage : front.image;
+        video::SubmitFrontImage(viewImage ? viewImage : front.image, outW, outH, width, height, between, shift, target, floatImage, floatView,
+            viewComponents);
 #ifdef SB_GAME_CARBON
         if (floatView && !b)
             CheckFloatFront(front, outW, outH);
