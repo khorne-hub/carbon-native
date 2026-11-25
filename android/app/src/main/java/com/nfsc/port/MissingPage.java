@@ -130,7 +130,7 @@ final class MissingPage extends FrameLayout {
         }
     }
 
-    final TextView xex, code, line;
+    final TextView title, xex, code, line;
     final Light xexLight, codeLight;
     final Button folder, importLib, importIso, play;
     final Bar bar;
@@ -149,7 +149,8 @@ final class MissingPage extends FrameLayout {
         head.addView(new Chevrons(a), new LinearLayout.LayoutParams(Look.pti(a, 46), Look.pti(a, 34)));
         LinearLayout titles = new LinearLayout(a);
         titles.setOrientation(LinearLayout.VERTICAL);
-        titles.addView(Look.hud(a, Look.L("Importá tu juego", "Import your game"), 32, Look.TEXT, true));
+        title = Look.hud(a, Look.L("Importá tu juego", "Import your game"), 32, Look.TEXT, true);
+        titles.addView(title);
         titles.addView(Look.hud(a, Look.L("NFS Carbon para Android · se juega con tu propio disco", "NFS Carbon for Android · played from your own disc"),
                 13, Look.TEXT_DIM, false));
         head.addView(titles, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
@@ -279,6 +280,7 @@ final class MissingPage extends FrameLayout {
 
     /** Both there: PLAY (the game also starts by itself after an import). */
     void ready() {
+        title.setText(Look.L("Todo listo", "All set").toUpperCase(java.util.Locale.ROOT));
         play.setVisibility(View.VISIBLE);
         play.requestFocus();
     }

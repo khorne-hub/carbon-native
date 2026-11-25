@@ -145,7 +145,7 @@ namespace port
         {
             static const std::map<std::string, const char*> es = {
                 { "Internal Resolution", "Resolución interna" }, { "Upscaling", "Escalado" }, { "Scaling", "Escalado" },
-                { "Sharpening", "Nitidez (FSR)" }, { "Anti-Aliasing", "Antialiasing" }, { "Anisotropic Filtering", "Filtrado anisotrópico" },
+                { "Sharpening", "Nitidez" }, { "Anti-Aliasing", "Antialiasing" }, { "Anisotropic Filtering", "Filtrado anisotrópico" },
                 { "Anisotropy", "Filtrado anisotrópico" }, { "Mipmaps", "Mipmaps" }, { "Shadow Resolution", "Resolución de sombras" },
                 { "Aspect Ratio", "Relación de aspecto" }, { "Brightness", "Brillo" }, { "Display Gamma", "Gamma de la 360" },
                 { "Cooler Colors", "Colores más fríos" }, { "Xbox 360 Display Gamma", "Gamma de la Xbox 360" }, { "Bilinear", "Lineal" }, { "Upscaling", "Escalado" }, { "V-Sync", "Sincronía vertical (V-Sync)" }, { "VSync", "Sincronía vertical (V-Sync)" },

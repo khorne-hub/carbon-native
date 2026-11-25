@@ -1069,8 +1069,11 @@ namespace port::touch
             const int layer = ActiveLayer();
             if (layer != s_lastLayer)
             {
+                // The hint the first few times the menus come up in a session (the movies, the first pauses), not
+                // at every pause.
+                static int hints = 0;
                 s_lastLayer = layer;
-                s_layerSince = now;
+                s_layerSince = layer == kMenu && hints++ < 3 ? now : 0;
                 s_moreOpen = false;
             }
             if (s_hintAgain)

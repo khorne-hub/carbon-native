@@ -1012,7 +1012,8 @@ public class NfscActivity extends SDLActivity {
     @Override
     protected String getMainSharedObject() {
         File lib = gameLib();
-        if (lib.isFile() && lib.length() >= MIN_GAME_LIB && gameFilesInstalled()) {
+        // (Not while our import page shows: then the launcher waits behind it, the game doesn't start under it.)
+        if (lib.isFile() && lib.length() >= MIN_GAME_LIB && gameFilesInstalled() && missingPage == null) {
             jlog("game: " + lib);
             return lib.getAbsolutePath();
         }
