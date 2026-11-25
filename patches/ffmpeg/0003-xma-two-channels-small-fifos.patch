@@ -1,0 +1,29 @@
+--- a/libavcodec/wmaprodec.c
++++ b/libavcodec/wmaprodec.c
+@@ -110,7 +110,11 @@
+ #include "wma_common.h"
+ 
+ /** current decoder limitations */
+-#define WMAPRO_MAX_CHANNELS    8                             ///< max number of handled channels
++/* nfsmw-recomp: 2 (from 8). The runtime opens only the XMA decoders, whose
++ * streams are 1 or 2 channels (XMA_MAX_CHANNELS_STREAM); with 8 each context
++ * carried six unused 48 KB channel output buffers: with Carbon's ~100-250
++ * decoders in the city, tens of MB of a 4 GB phone's memory. */
++#define WMAPRO_MAX_CHANNELS    2                             ///< max number of handled channels
+ #define MAX_SUBFRAMES  32                                    ///< max number of subframes per channel
+ #define MAX_BANDS      29                                    ///< max number of scale factor bands
+ #define MAX_FRAMESIZE  32768                                 ///< maximum compressed frame size
+@@ -2026,8 +2030,11 @@
+         return AVERROR_INVALIDDATA;
+ 
+     for (int i = 0; i < XMA_MAX_STREAMS; i++) {
+-        s->samples[0][i] = av_audio_fifo_alloc(avctx->sample_fmt, 1, 64 * 512);
+-        s->samples[1][i] = av_audio_fifo_alloc(avctx->sample_fmt, 1, 64 * 512);
++        /* nfsmw-recomp: room for 4 frames, not 64 (128 KB each): a write that
++         * needs more grows the FIFO (av_audio_fifo_write), and one stream a
++         * context leaves at most a frame or two in it. */
++        s->samples[0][i] = av_audio_fifo_alloc(avctx->sample_fmt, 1, 4 * 512);
++        s->samples[1][i] = av_audio_fifo_alloc(avctx->sample_fmt, 1, 4 * 512);
+         if (!s->samples[0][i] || !s->samples[1][i])
+             return AVERROR(ENOMEM);
+     }

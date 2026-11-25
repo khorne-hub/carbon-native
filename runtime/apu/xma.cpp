@@ -42,6 +42,18 @@
 // kicking it (NFSMW_XMA_STATS on a phone: 96% of the kicks looked at within
 // 20 us), so a decoder thread of its own only made the game's sound thread
 // wait for it (tried: 300-400 ms a second of waiting on a Moto g06).
+//
+// Decoders are lent to contexts, not kept by them: FFmpeg's XMA decoder was
+// ~460 KB plus two 128 KB sample queues (~190 KB in all since
+// patches/ffmpeg/0003), and Carbon allocates 256 contexts and plays each a
+// while, so one decoder per context held ~150 MB of the phone's memory in
+// the city (Moto g06, 4 GB: smaps, 256 x 460 KB + 539 x 132 KB). A decoder
+// that decoded nothing for kIdleNs, with nothing of its frame left to
+// output, is flushed into a pool (a flushed decoder is a new one: Init does
+// the same), and a context that needs one takes it from there. In the city
+// ~100-150 are lent at once, and contexts come and go a few times a second:
+// the pool keeps kPoolKeep so most don't make a new one. NFSMW_XMA_POOL=0:
+// one per context, as before.
 #include <stdafx.h>
 #include <kernel/function.h>
 #include <kernel/vmem.h>
@@ -174,6 +186,7 @@ namespace
         bool starvedFake = false;
         uint32_t starvedRealWrite = 0, starvedRead = 0;
         uint64_t frames = 0;
+        int64_t decodedNs = 0;  // the decoder's last frame (steady clock)
     };
 
     // Xenia's XMA_CONTEXT_DATA / packet helpers.
@@ -280,13 +293,48 @@ namespace
         st.starvedFake = false;
     }
 
+    // Flushed decoders waiting for a context (s_mutex), and how many decoders exist.
+    struct Pooled
+    {
+        AVCodecContext* decoder;
+        int rate, channels;
+    };
+    std::vector<Pooled> s_pool;
+    const bool s_poolOn = [] { const char* v = std::getenv("NFSMW_XMA_POOL"); return !(v && v[0] == '0'); }();
+    constexpr size_t kPoolKeep = 24;
+    constexpr int64_t kIdleNs = 3'000'000'000;
+    uint32_t s_decoders = 0, s_decodersPeak = 0;
+    uint64_t s_decodersMade = 0, s_decodersLent = 0, s_decodersPooled = 0;
+
+    // The context's decoder into the pool (flushed), or freed past kPoolKeep (or with the pool off).
+    void PoolDecoder(HostState& st)
+    {
+        if (!st.decoder)
+            return;
+        if (s_poolOn && s_pool.size() < kPoolKeep)
+        {
+            avcodec_flush_buffers(st.decoder);
+            s_pool.push_back({ st.decoder, st.decoderRate, st.decoderChannels });
+            st.decoder = nullptr;
+            s_decodersPooled++;
+        }
+        else
+        {
+            avcodec_free_context(&st.decoder);
+            s_decoders--;
+        }
+        st.decoderRate = st.decoderChannels = 0;
+    }
+
     void FreeDecoder(HostState& st)
     {
-        if (st.decoder)
-            avcodec_free_context(&st.decoder);
-        st.decoderRate = st.decoderChannels = 0;
+        PoolDecoder(st);
         ResetFrame(st);
     }
+
+    // Decoders idle for kIdleNs with no frame half output go back to the pool (twice a second at most); a log line
+    // when their count changed (every 30 s at most).
+    void SweepDecoders();
 
     // A decoder for one XMA stream of `channels` (1 or 2) at `rate`. A new
     // (or flushed) decoder drops its first frame: that frame comes out as silence.
@@ -294,9 +342,17 @@ namespace
     {
         if (st.decoder && st.decoderRate == rate && st.decoderChannels == channels)
             return true;
-        if (st.decoder)
-            avcodec_free_context(&st.decoder);
-        st.decoderRate = st.decoderChannels = 0;
+        PoolDecoder(st);  // (another rate or channel count: a fresh one, as before)
+        for (size_t k = s_pool.size(); k-- > 0;)
+            if (s_pool[k].rate == rate && s_pool[k].channels == channels)
+            {
+                st.decoder = s_pool[k].decoder;
+                s_pool.erase(s_pool.begin() + std::ptrdiff_t(k));
+                st.decoderRate = rate;
+                st.decoderChannels = channels;
+                s_decodersLent++;
+                return true;
+            }
         if (!s_codec)
         {
             // XMA1 (packet header: 4-bit sequence number) or XMA2 (6-bit
@@ -343,6 +399,9 @@ namespace
         }
         st.decoderRate = rate;
         st.decoderChannels = channels;
+        s_decoders++;
+        s_decodersMade++;
+        s_decodersPeak = std::max(s_decodersPeak, s_decoders);
         return true;
     }
 
@@ -466,6 +525,7 @@ namespace
     {
         st.frame.assign(size_t(SAMPLES_PER_FRAME) * channels * 2, 0);
         st.frames++;
+        st.decodedNs = NowNs();
         s_stats.frames++;
         bool got = false;
         if (!s_silent && st.decoder)
@@ -751,6 +811,33 @@ namespace
             s_stats.ringFull++;
         }
         StoreMerged(guest, c, initial);
+        SweepDecoders();
+    }
+
+    void SweepDecoders()
+    {
+        if (!s_poolOn)
+            return;
+        static int64_t next = 0, nextLog = 0;
+        static uint32_t logged = 0;
+        const int64_t now = NowNs();
+        if (now < next)
+            return;
+        next = now + 500'000'000;
+        for (HostState& st : s_state)
+            if (st.decoder && st.frameBlocksLeft == 0 && now - st.decodedNs > kIdleNs)
+                PoolDecoder(st);
+        if (s_decoders != logged && now >= nextLog)
+        {
+            uint32_t lent = 0;
+            for (const HostState& st : s_state)
+                lent += st.decoder != nullptr;
+            fprintf(stderr, "[xma] decoders: %u (%u lent to contexts, %zu pooled; peak %u) | made %llu, lent from the pool %llu, "
+                "pooled %llu\n", s_decoders, lent, s_pool.size(), s_decodersPeak, (unsigned long long)s_decodersMade,
+                (unsigned long long)s_decodersLent, (unsigned long long)s_decodersPooled);
+            logged = s_decoders;
+            nextLog = now + 30'000'000'000;
+        }
     }
 
     // NFSMW_XMA_LOG=1: every 2 s, the state of each allocated context.

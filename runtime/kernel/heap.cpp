@@ -28,6 +28,7 @@ void Heap::Init()
         fprintf(stderr, "[heap] could not reserve runtime heaps\n");
         std::abort();
     }
+    physicalBase = physical;
     heap = o1heapInit(g_memory.Translate(user), USER_HEAP_SIZE);
     physicalHeap = o1heapInit(g_memory.Translate(physical), PHYSICAL_HEAP_SIZE);
     fprintf(stderr, "[heap] user %08X-%08X, physical %08X-%08X\n",

@@ -12,6 +12,7 @@ struct Heap
 
     Mutex physicalMutex;
     O1HeapInstance* physicalHeap;
+    uint32_t physicalBase = 0;  // guest address of the physical heap (kernel objects only: nothing the GPU reads)
 
     void Init();
 

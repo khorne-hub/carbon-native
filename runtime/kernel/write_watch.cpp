@@ -76,6 +76,7 @@ namespace writewatch
         // (0 = never), and whether the GPU wrote it last (resolves), which
         // makes the guest's copy stale until a CPU access reads it back.
         uint8_t* s_shadow = nullptr;
+        uint64_t s_shadowBytes = 0;  // what of physical memory the copy holds (from 0)
         std::unique_ptr<std::atomic<uint64_t>[]> s_shadowSeq;
         std::unique_ptr<std::atomic<uint8_t>[]> s_gpuOwned;
         // Highest write sequence per 256 KB block: clean ranges are skipped
@@ -1227,9 +1228,10 @@ namespace writewatch
         GpuThreadWrite(host, size, [&] { memcpy(host, data, size); });
     }
 
-    void EnableShadow(uint8_t* shadow)
+    void EnableShadow(uint8_t* shadow, uint64_t bytes)
     {
         s_shadow = shadow;
+        s_shadowBytes = std::min<uint64_t>(bytes, kPhysicalSize);
     }
 
     bool RangeWrittenSince(uint32_t physical, uint32_t size, uint64_t sequence)
@@ -1342,7 +1344,9 @@ namespace writewatch
         if (!s_shadow || !s_pageCount || size == 0)
             return 0;
         uint64_t start = physical & (kPhysicalSize - 1);
-        uint64_t end = std::min<uint64_t>(kPhysicalSize, start + size);
+        uint64_t end = std::min<uint64_t>(s_shadowBytes, start + size);
+        if (start >= end)
+            return 0;  // beyond the copy
         std::lock_guard lock(s_protectMutex);
         // Protect before copying: a store after this faults and makes the
         // page dirty again; one before it is in the copy. Up to 256 pages
@@ -1405,7 +1409,9 @@ namespace writewatch
         if (!s_shadow || !s_pageCount || size == 0)
             return;
         uint64_t start = physical & (kPhysicalSize - 1);
-        uint64_t end = std::min<uint64_t>(kPhysicalSize, start + size);
+        uint64_t end = std::min<uint64_t>(s_shadowBytes, start + size);
+        if (start >= end)
+            return;  // beyond the copy
         std::lock_guard lock(s_protectMutex);
         ProtectRun run;
         for (uint64_t page = start >> s_pageShift; page <= (end - 1) >> s_pageShift; page++)
