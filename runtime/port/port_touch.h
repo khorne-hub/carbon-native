@@ -62,4 +62,7 @@ namespace port::touch
     // menu is drawn again each frame and blurred: at 1x it cost a Mali-G57 ~130 ms of GPU a frame, 7-9 fps).
     // NFSC_PAUSE_FULL=1: the pause at 1x, as before.
     bool RacingScene();
+    // The editor moved a part of the game's HUD just now: the game, frozen under the editor, runs 50 ms of every
+    // 100 for a moment so it draws its HUD where it now goes (as our Monster Hunter ports' editor does).
+    bool HudPreviewRuns();
 }

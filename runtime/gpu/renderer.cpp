@@ -36,6 +36,9 @@
 #include <game/cover_callers.h>
 #include <game/split_screen.h>
 #include <game/ultrawide.h>
+#if defined(__ANDROID__) && SB_GAME_CARBON
+#include <game/hud_layout.h>  // nfsc-android: the HUD's parts the player moved (not parked, not clipped)
+#endif
 #ifdef __ANDROID__
 #include <port/port_settings.h>  // the PS1 look's wobble, the 3D resolution
 #include <port/port_touch.h>     // racing (the 3D resolution)
@@ -13213,7 +13216,12 @@ void main()
                             minPrimArea = std::min(minPrimArea, primArea);
                             // Parked off the frame (gpu/edge_bars.h Parked: wholly
                             // past the band, and in Carbon centred past it).
-                            outside = outside || (measureY && gpu::bars::Parked(loY, hiY, bandLo, bandHi, parkByCentre));
+                            outside = outside || (measureY && gpu::bars::Parked(loY, hiY, bandLo, bandHi, parkByCentre)
+#if defined(__ANDROID__) && SB_GAME_CARBON
+                                // (nfsc-android: a part of the HUD the player moved into the strips: shown)
+                                && !game::hud::InMovedPart(lo, hi, loY, hiY)
+#endif
+                                );
                             if (logFrontEnd && prims < 8)
                                 primList += std::format(" [{:.3f}..{:.3f} {:.3f}..{:.3f}]", lo, hi, loY, hiY);
                             // (The front-end shader's draws only: one that

@@ -744,7 +744,12 @@ namespace port
                 L("En carrera, arrastrá en la parte libre de la pantalla para mirar alrededor; soltá y vuelve.",
                   "Racing, drag on the free part of the screen to look around; let go and it comes back."));
             if (P().dragCamera)
+            {
                 Slider(L("Sensibilidad de la cámara", "Camera sensitivity"), &P().cameraSpeed, 0.4f, 2.5f, 0.1f, "%.1f", nullptr);
+                Toggle(L("Invertir la cámara", "Invert the camera"), &P().cameraInvert,
+                    L("Apagado: la cámara gira hacia el lado contrario al dedo. Prendido: hacia el mismo lado que el dedo.",
+                      "Off: the camera turns against the finger's way. On: the same way as the finger."));
+            }
             static const char* steerEs[] = { "Volante", "Flechas", "Deslizador", "Inclinación" };
             static const char* steerEn[] = { "Wheel", "Arrows", "Slider", "Tilt" };
             int steer = int(P().steer);
