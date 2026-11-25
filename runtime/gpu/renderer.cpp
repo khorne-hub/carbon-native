@@ -7883,11 +7883,9 @@ void main()
         // storing 1280x720 texels through an R32_UINT view took ~2.5 ms; a full-screen triangle into the image as a
         // colour attachment writes the same values (the resolve's 1x pixel: the target's texel, times the exponent
         // scale, red and blue swapped as the image holds them; the attachment's conversion to 8 bits is
-        // packUnorm4x8's). 32-bit colour from a 1x target. NFSMW_FRONT_FRAG=0/1/alt.
-        const int s_frontFragMode = [] {
-            const char* v = std::getenv("NFSMW_FRONT_FRAG");
-            return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
-        }();
+        // packUnorm4x8's). 32-bit colour from a 1x target. By default with ARM's driver (Mali, where it was
+        // measured); NFSMW_FRONT_FRAG=0/1/alt. (Set at Initialize, from the driver.)
+        int s_frontFragMode = 0;
         bool FrontFragOn() { return s_frontFragMode == 1 || (s_frontFragMode == 2 && s_frame / 120 % 2 == 1); }
         VkPipeline s_frontFragPipeline = VK_NULL_HANDLE;
         VkPipelineLayout s_frontFragLayout = VK_NULL_HANDLE;
@@ -11930,6 +11928,9 @@ void main()
                 const char* defer = std::getenv("NFSMW_DEFER_CMD");
                 s_deferAlt = defer && std::strcmp(defer, "alt") == 0;
                 s_deferCmd = defer ? defer[0] == '1' || s_deferAlt : DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY;
+                const char* frontFrag = std::getenv("NFSMW_FRONT_FRAG");
+                s_frontFragMode = frontFrag ? (std::strcmp(frontFrag, "alt") == 0 ? 2 : frontFrag[0] == '0' ? 0 : 1)
+                                            : DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY ? 1 : 0;
                 if (s_deferCmd)
                 {
                     // (Started before anything is recorded: Initialize itself submits and waits.)
