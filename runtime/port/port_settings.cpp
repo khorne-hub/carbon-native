@@ -190,6 +190,8 @@ namespace port
             else if (k == "pad_style") p.padStyle = i != 0;
             else if (k == "drag_camera") p.dragCamera = i != 0;
             else if (k == "camera_speed") p.cameraSpeed = f;
+            else if (k == "camera_invert") p.cameraInvert = i != 0;
+            else if (k == "crew_shown_applied") p.crewShownApplied = i != 0;
             else if (k == "profile") p.profile = v.empty() ? "default" : v;
             else if (k == "log_cap_mb") p.logCapMb = i;
             else if (k == "logs_kept") p.logsKept = i;
@@ -249,7 +251,7 @@ namespace port
           << "\ntilt_deadzone=" << p.tiltDeadzone << "\ntilt_center=" << p.tiltCenter << "\nsteer_smooth=" << p.steerSmooth
           << "\nsteer_speed=" << p.steerSpeed << "\nopacity=" << p.opacity << "\nhaptics=" << p.haptics
           << "\nhide_with_pad=" << p.hideWithPad << "\nanalog_pedals=" << p.analogPedals << "\npedal_buttons_applied=" << p.pedalButtonsApplied << "\npad_style=" << p.padStyle
-          << "\ndrag_camera=" << p.dragCamera << "\ncamera_speed=" << p.cameraSpeed << "\nprofile=" << p.profile
+          << "\ndrag_camera=" << p.dragCamera << "\ncamera_speed=" << p.cameraSpeed << "\ncamera_invert=" << p.cameraInvert << "\ncrew_shown_applied=" << p.crewShownApplied << "\nprofile=" << p.profile
           << "\nlog_cap_mb=" << p.logCapMb << "\nlogs_kept=" << p.logsKept << "\nui_scale=" << p.uiScale
           << "\nlook_preset=" << p.lookPreset << "\ncontrast=" << p.contrast << "\nsaturation=" << p.saturation << "\ngamma=" << p.gamma
           << "\ntemperature=" << p.temperature << "\nsharp_pixels=" << p.sharpPixels << "\nps1=" << p.ps1 << "\nps1_lines=" << p.ps1Lines
