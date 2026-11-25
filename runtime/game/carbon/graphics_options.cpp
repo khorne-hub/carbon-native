@@ -17,8 +17,21 @@
 //     ... ENVMAP0F..ENVMAP0D = 22..27). +0x04 the name, +0x08 the id, +0x0C
 //     Active (a byte), +0x2C PixelMinSize. The frame's render list is built
 //     by sub_824F00E0 (main thread): what we change, we change at its start.
+//
+//   - The cars keep the game's own PixelMinSize. A car's draw, sub_825A4278
+//     (CarRenderInfo::Render: r3 the car's render info, r4 the view; Most
+//     Wanted's CarRender.cpp), skips a car that covers fewer pixels than the
+//     view's PixelMinSize (eView::GetPixelSize, sub_822C99A0: radius x H /
+//     distance; the compare at 0x825A43E0-0x825A4438), and so does its
+//     lights' draw (RenderFlares, sub_825AA5E0, r3 the view, through
+//     sub_825A3718). The world detail raises PixelMinSize for the scenery;
+//     at Low (40 px) or Very low (64) that also hid every car until it was
+//     some 40 or 25 m away: traffic, rivals and cops appeared in front of
+//     the player out of nothing (the game's 12 px draws a car from ~130 m).
+//     Both draws now run with the game's value (put back right after).
 #include <stdafx.h>
 #include <kernel/function.h>
+#include <game/hfr.h>
 
 #ifdef __ANDROID__
 #include <port/port_settings.h>
@@ -34,6 +47,8 @@
 
 extern "C" PPC_FUNC(__imp__sub_82506AA0);
 extern "C" PPC_FUNC(__imp__sub_824F00E0);
+extern "C" PPC_FUNC(__imp__sub_825A4278);
+extern "C" PPC_FUNC(__imp__sub_825AA5E0);
 
 PPC_FUNC(sub_82506AA0)
 {
@@ -64,6 +79,8 @@ namespace
     std::filesystem::file_time_type s_pokeTime{};
     bool s_pokeFile = false;
     uint64_t s_frame = 0;
+    // Real pictures only (Smooth Motion's in-between ones leave the cube alone): the cube's faces in turn.
+    uint64_t s_realFrame = 0;
     // NFSC_POKE=1 (env.txt): read poke.txt.
     const bool s_pokeDev = [] { const char* v = std::getenv("NFSC_POKE"); return v && v[0] == '1'; }();
 
@@ -177,9 +194,9 @@ namespace
     {
         switch (level)
         {
-        case 0: return s_frame % 12 == face * 2;      // a face every 2 frames: the cube in 12
-        case 1: return s_frame % 6 == face;           // a face a frame: in 6
-        case 2: return s_frame % 3 == face / 2;       // two a frame: in 3
+        case 0: return s_realFrame % 12 == face * 2;      // a face every 2 frames: the cube in 12
+        case 1: return s_realFrame % 6 == face;           // a face a frame: in 6
+        case 2: return s_realFrame % 3 == face / 2;       // two a frame: in 3
         default: return true;                         // the game's: all six
         }
     }
@@ -210,8 +227,27 @@ namespace
             envWhole = 3;
         envWas = envOn;
         const int env = std::clamp(p.gameCarReflections, 0, 3);
+        // Smooth Motion's in-between pictures (game/carbon/hfr.cpp) draw the scene, its shadows and the HUD again
+        // from the blended poses; what only feeds them keeps the real picture's, as the cube's faces left out
+        // below do: the cars' reflection cube and the road's reflection (NFSC_HFR_LITE_VIEWS: a mask of view ids).
+        // Half a step (8 ms) old, they can't be told apart; an in-between picture draws ~25 % fewer draws and
+        // takes the GPU ~1 ms less (Galaxy S25 Ultra, Main Street).
+        static const uint32_t lite = [] {
+            const char* v = std::getenv("NFSC_HFR_LITE_VIEWS");
+            return v ? uint32_t(std::strtoul(v, nullptr, 0)) : uint32_t((0x3Fu << kEnvFirst) | (1u << kReflection));
+        }();
+        const bool between = hfr::InBetween();
+        if (between && lite)
+        {
+            for (uint32_t v = 0; v < kViewCount; v++)
+                if (lite & (1u << v))
+                    leaveOut(v);
+        }
         if (envWhole > 0)
-            envWhole--;
+        {
+            if (!between)
+                envWhole--;
+        }
         else if (env < 3)
             for (uint32_t f = 0; f < 6; f++)
                 if (!EnvFaceThisFrame(f, env))
@@ -220,6 +256,8 @@ namespace
             leaveOut(kReflection);
         if (!p.gameMirror)
             leaveOut(kRvm);
+        if (!between)
+            s_realFrame++;
         return mask;
     }
 
@@ -228,6 +266,58 @@ namespace
         for (uint32_t v = 0; mask; v++, mask >>= 1)
             if (mask & 1)
                 PPC_STORE_U8(View(v) + 0x0C, s_activeGame[v]);
+    }
+
+    // The cars' draws (sub_825A4278, sub_825AA5E0) with the game's own PixelMinSize on a player's view whose
+    // value the world detail raised: returns the view to put ours back on (0: nothing changed).
+    // NFSC_CAR_PIXELMIN=0 (env.txt): the cars culled with the world detail's value too, as before (an A/B switch);
+    // NFSC_CAR_STATS=1: every 5 s, the cars' draws on PLAYER1 and how many were drawn (not culled).
+    const bool s_carsGamePixelMin = [] { const char* v = std::getenv("NFSC_CAR_PIXELMIN"); return !(v && v[0] == '0'); }();
+    const bool s_carStats = [] { const char* v = std::getenv("NFSC_CAR_STATS"); return v && v[0] == '1'; }();
+
+    void NoteCarDraw(uint8_t* base, uint32_t view, bool drawn)
+    {
+        if (!s_carStats || view != View(kPlayer1))
+            return;
+        static uint64_t calls = 0, shown = 0;
+        static auto last = std::chrono::steady_clock::now();
+        calls++;
+        shown += drawn;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last >= std::chrono::seconds(5))
+        {
+            fprintf(stderr, "[detail] cars on PLAYER1: %llu draws, %llu drawn (%llu not: too small or out of view) in 5 s; PixelMinSize the game's %u, "
+                "world detail's %u, the cars' %s\n", (unsigned long long)calls, (unsigned long long)shown,
+                (unsigned long long)(calls - shown), s_pmsGame[kPlayer1], s_pmsWritten[kPlayer1],
+                s_carsGamePixelMin ? "the game's" : "the world detail's (NFSC_CAR_PIXELMIN=0)");
+            calls = shown = 0;
+            last = now;
+        }
+    }
+
+    uint32_t CarsWithGamePixelMin(uint8_t* base, uint32_t view)
+    {
+        if (!s_carsGamePixelMin)
+            return 0;
+        for (uint32_t v : { kPlayer1, kPlayer2 })
+        {
+            if (view != View(v))
+                continue;
+            const uint32_t a = view + 0x2C;
+            if (s_pmsWritten[v] && PPC_LOAD_U32(a) == s_pmsWritten[v] && s_pmsGame[v] < s_pmsWritten[v])
+            {
+                PPC_STORE_U32(a, s_pmsGame[v]);
+                return view;
+            }
+        }
+        return 0;
+    }
+
+    void CarsDone(uint8_t* base, uint32_t view)
+    {
+        for (uint32_t v : { kPlayer1, kPlayer2 })
+            if (view == View(v))
+                PPC_STORE_U32(view + 0x2C, s_pmsWritten[v]);
     }
 
     void LogViews(uint8_t* base)
@@ -264,4 +354,35 @@ PPC_FUNC(sub_824F00E0)
 #else
     __imp__sub_824F00E0(ctx, base);
 #endif
+}
+
+// A car's draw and its lights' (the header): the game's PixelMinSize, not the world detail's.
+PPC_FUNC(sub_825A4278)
+{
+#ifdef __ANDROID__
+    const uint32_t drawView = ctx.r4.u32;
+    if (const uint32_t view = CarsWithGamePixelMin(base, drawView))
+    {
+        __imp__sub_825A4278(ctx, base);
+        CarsDone(base, view);
+    }
+    else
+        __imp__sub_825A4278(ctx, base);
+    NoteCarDraw(base, drawView, ctx.r3.u32 != 0);  // 0: culled (0x825A7270)
+#else
+    __imp__sub_825A4278(ctx, base);
+#endif
+}
+
+PPC_FUNC(sub_825AA5E0)
+{
+#ifdef __ANDROID__
+    if (const uint32_t view = CarsWithGamePixelMin(base, ctx.r3.u32))
+    {
+        __imp__sub_825AA5E0(ctx, base);
+        CarsDone(base, view);
+        return;
+    }
+#endif
+    __imp__sub_825AA5E0(ctx, base);
 }
