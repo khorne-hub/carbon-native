@@ -32,6 +32,7 @@
 #include <stdafx.h>
 #include <kernel/function.h>
 #include <game/hfr.h>
+#include <game/hud_layout.h>
 
 #ifdef __ANDROID__
 #include <port/port_settings.h>
@@ -463,6 +464,8 @@ PPC_FUNC(sub_8236AAE8)
 // string at 0x8207E6BC, hashed, looked up in the camera's attributes at +24 by sub_825B2248: "this camera shows the
 // rear-view mirror"; the camera menu's MIRROR_HELP_ON/OFF line asks it too, sub_82661940). With only the hook above
 // the race HUD still drew the empty frame (Moto, Beachfront, 2026-11-25). No here as well: no camera has a mirror.
+// (Neither took the frame away: it is the HUD's top-level group MIRROR_FADER, 7FAC287B, drawn whatever these say;
+// game/carbon/hud_layout.cpp leaves it out with MirrorFromGame below.)
 PPC_FUNC(sub_8231DEC8)
 {
 #ifdef __ANDROID__
@@ -473,6 +476,18 @@ PPC_FUNC(sub_8231DEC8)
     }
 #endif
     __imp__sub_8231DEC8(ctx, base);
+}
+
+namespace game::hud
+{
+    bool MirrorFromGame()
+    {
+#ifdef __ANDROID__
+        return s_mirrorGame;
+#else
+        return true;
+#endif
+    }
 }
 
 PPC_FUNC(sub_825AA5E0)

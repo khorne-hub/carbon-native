@@ -268,6 +268,7 @@ namespace
         // The minimap's icons (RACE_ICONS_GROUP_FADER's children and theirs): the group's data, and the data of the
         // icon it belongs to (the group's child it is or is under), where the game puts it (IconParked).
         uint32_t iconGroup = 0, iconRoot = 0;
+        bool mirror = false;  // MIRROR_FADER or under it: the rear-view mirror's frame (RenderObject)
     };
     struct Top
     {
@@ -357,8 +358,9 @@ namespace
     // The minimap's icons and its roads: not its box (the icons come and go at its edge, the roads reach past its disc).
     bool NotBox(uint32_t hash) { return hash == 0x00A1A862u || hash == 0x0F365871u; }
     constexpr uint32_t kMinimapIcons = 0x00A1A862u;  // RACE_ICONS_GROUP_FADER: the minimap's icons
+    constexpr uint32_t kMirrorFader = 0x7FAC287Bu;   // MIRROR_FADER: the rear-view mirror's frame, top centre
     void MapTree(uint32_t list, int part, const int (&chain)[4], int depth, bool box = true, uint32_t iconGroup = 0,
-        uint32_t iconRoot = 0)
+        uint32_t iconRoot = 0, bool mirror = false)
     {
         uint32_t n = U32(list + 4), o = U32(list + 8);
         for (uint32_t i = 0; i < n && i < 512 && Ptr(o) && s_byObject.size() < kMaxObjects; i++)
@@ -381,13 +383,14 @@ namespace
                 s_tops.push_back({ o, hash, root, depth });
             }
             const bool b = box && !(root >= 0 && NotBox(hash));
-            s_byObject[o] = { p, { c[0], c[1], c[2], c[3] }, b, Ptr(icon) ? iconGroup : 0u, Ptr(icon) ? icon : 0u };
+            const bool m = mirror || hash == kMirrorFader;
+            s_byObject[o] = { p, { c[0], c[1], c[2], c[3] }, b, Ptr(icon) ? iconGroup : 0u, Ptr(icon) ? icon : 0u, m };
             if (U32(o + 0x18) == 5 && depth < 8)
             {
                 if (hash == kMinimapIcons && Ptr(U32(o + 0x2C)))
-                    MapTree(o + 0x5C, p, c, depth + 1, b, U32(o + 0x2C), 0);
+                    MapTree(o + 0x5C, p, c, depth + 1, b, U32(o + 0x2C), 0, m);
                 else
-                    MapTree(o + 0x5C, p, c, depth + 1, b, iconGroup, icon);
+                    MapTree(o + 0x5C, p, c, depth + 1, b, iconGroup, icon, m);
             }
             o = U32(o + 4);
         }
@@ -738,6 +741,12 @@ PPC_FUNC(sub_82307378)
         __imp__sub_82307378(ctx, base);
         return;
     }
+    // The rear-view mirror's frame: MIRROR_FADER (7FAC287B), a group at the top of the HUD with the frame's sprite,
+    // top centre, over where the mirror's picture goes. The mirror is off in this port (graphics_options.cpp), and
+    // the frame doesn't follow that (nor the cameras' MIRROR attribute, nor MIRROR_FADER's fade-out script): it was
+    // left empty in races and in the city after a BUSTED. Not drawn, in every camera and mode.
+    if (info->mirror && !game::hud::MirrorFromGame())
+        return;
     // The minimap's roads (0x572181E6, in the centre group): the minimap's.
     const uint32_t hash = U32(object + 0x10);
     const int part = hash == 0x572181E6u ? int(game::hud::kMinimap) : info->part;

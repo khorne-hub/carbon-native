@@ -72,4 +72,8 @@ namespace game::hud
     // player moved, in the frame's clip space (x0 < x1, y0 < y1): it is the
     // HUD where the player put it, not one the game parked off the frame.
     bool InMovedPart(float x0, float x1, float y0, float y1);
+
+    // The rear-view mirror as the game has it (game/carbon/graphics_options.cpp): on Android it is off in this
+    // port, so false (the HUD leaves its frame out too) unless "set mirror 1" (poke.txt, measuring) gives it back.
+    bool MirrorFromGame();
 }
