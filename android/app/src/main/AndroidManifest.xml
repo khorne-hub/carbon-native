@@ -9,6 +9,8 @@
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Check for updates (Settings > System): at most once a day, one GET of GitHub's latest release (Notices.java). -->
+    <uses-permission android:name="android.permission.INTERNET" />
 
     <!-- allowNativeHeapPointerTagging=false: the runtime turns host pointers into 32-bit guest addresses and does not
          expect the tag Android puts in the top byte of malloc's pointers on arm64.
