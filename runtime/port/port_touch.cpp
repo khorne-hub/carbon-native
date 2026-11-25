@@ -150,8 +150,10 @@ namespace port::touch
         bool s_any = false;          // anything held (Merge takes the axes)
         // Touch > Gas as a lever (Prefs::analogPedals): the gas stays where the finger left it (0..1); racing only.
         float s_gasLever = 0;
-        // Speedbreaker as a switch (the owner's call, 2026-11-25): a tap turns it on (X held) until the next tap.
-        bool s_speedLatch = false;
+        // Speedbreaker as a switch (the owner's call, 2026-11-25): a tap turns it on and it stays on, another turns it
+        // off. The game toggles it itself on each press of X (see GameSpeedbreaker), so a tap is one short press and
+        // the button is lit while the game's speedbreaker is on (it goes off by itself: meter empty, race over).
+        bool s_speedWas = false;     // the game's, last frame (its changes logged)
         // A controller's stick past the threshold (the touch controls hide while one is used): since when, per axis
         // (a single reading out there is the Anbernic's own stick twitching, not a player: the prologue's lost controls).
         uint64_t s_axisSince[8] = {};
@@ -300,6 +302,22 @@ namespace port::touch
             memcpy(&v, g_memory.base + kPausedFlag, 4);
             return int32_t(__builtin_bswap32(v)) > 0;
         }
+        // The game's speedbreaker on. NFS: Carbon toggles it on a PRESS of X (GAMEACTION_GAMEBREAKER, action 11: as
+        // Most Wanted's PInput, each press calls IPlayer::ToggleGameBreaker; holding X does nothing more and letting
+        // go does nothing): LocalPlayer::ToggleGameBreaker (sub_8252C9D0: off if on; on only at 30 mph or more with
+        // some meter) -> SetGameBreaker (sub_8252C7A8, LocalPlayer+0x78) -> the EPursuitBreaker event (constructor
+        // sub_82434038), which keeps the state it set in this byte (its only reader and writer). Off again by itself:
+        // the meter empty (DoGameBreaker), ResetGameBreaker (sub_8252CB10: a race starting), the player leaving the
+        // car or the race (OnDetached sub_8252C558, the destructor sub_8252C650).
+        constexpr uint32_t kSpeedbreakerOn = 0x82FF2DC0;
+        bool GameSpeedbreaker()
+        {
+#if SB_GAME_CARBON
+            return g_memory.base && Racing() && g_memory.base[kSpeedbreakerOn] != 0;
+#else
+            return false;
+#endif
+        }
         int ActiveLayer() { return s_editing ? s_editLayer : (Racing() && !s_pauseMenu && !GamePaused()) ? kRace : kMenu; }
         bool PadStyle() { return P().padStyle; }
         bool OnLayer(const Control& c)
@@ -423,8 +441,6 @@ namespace port::touch
                         brake = 1.0f;
                 }
             }
-            if (s_speedLatch && ActiveLayer() == kRace)
-                buttons |= kX;
             s_buttons = buttons | s_pulseBits;
             s_gas = std::max(gas, s_pulseGas);
             s_brake = std::max(brake, s_pulseBrake);
@@ -441,7 +457,7 @@ namespace port::touch
         }
 
         // A press for a moment, after the same button's last one and a gap (two presses, not one long one).
-        void QueuePulse(uint16_t bits, float gas = 0, float brake = 0)  // s_mutex held
+        void QueuePulse(uint16_t bits, float gas = 0, float brake = 0, bool buzz = true)  // s_mutex held
         {
             uint64_t from = NowMs();
             const uint64_t press = PressMs(130), gap = std::clamp<uint64_t>(uint64_t(ui::RecentFrameMs() * 1.5f), 90, 400);
@@ -450,7 +466,7 @@ namespace port::touch
                     from = std::max(from, p.to + gap);
             if (s_pulses.size() < 16)
                 s_pulses.push_back({ bits, gas, brake, from, from + press });
-            if (P().haptics)
+            if (buzz && P().haptics)
                 jni::Vibrate(8);
         }
 
@@ -553,6 +569,32 @@ namespace port::touch
             s_g.moved = true;
         }
 
+        // A clean tap on one of the menus' buttons (VOLVER, MÁS and its buttons, PAUSA in the game's pause): what it does.
+        void MenuTapAction(Control& c)  // s_mutex held
+        {
+            if (!std::strcmp(c.id, "more"))
+            {
+                s_moreOpen = !s_moreOpen;
+                if (P().haptics)
+                    jni::Vibrate(12);
+            }
+            else if (const uint16_t bits = Bits(c))
+                QueuePulse(bits);
+            else if (!std::strcmp(c.id, "mrt") || !std::strcmp(c.id, "mlt"))
+                QueuePulse(0, c.id[1] == 'r' ? 1.0f : 0.0f, c.id[1] == 'l' ? 1.0f : 0.0f);
+            if (c.extra)
+                s_moreOpen = false;  // one of MORE's buttons pressed: they fold away again
+        }
+
+        // Our button under a point (the visible ones of the layer on screen; slack 0.15: as a finger landing finds them).
+        Control* ButtonAt(float px, float py, float slack = 0.15f)  // s_mutex held
+        {
+            for (Control& c : s_controls)
+                if (c.kind == Kind::Button && c.visible && OnLayer(c) && Hit(c, px, py, slack))
+                    return &c;
+            return nullptr;
+        }
+
         void GestureUp(SDL_FingerID f, float px, float py)  // s_mutex held
         {
             if (f == s_g.second)
@@ -567,6 +609,27 @@ namespace port::touch
             s_g.far = std::max(s_g.far, std::hypot(px - s_g.x0, py - s_g.y0));
             const uint64_t held = NowMs() - s_g.t0;
             const bool tap = !s_g.moved && !s_g.two && held < 600 && s_g.far <= theme::TouchSlop();
+            // Never A on one of our buttons: a tap that landed on one (and still reached the gestures) is that
+            // button's, VOLVER always B (nfsc-gpu5, 2026-11-25: taps on VOLVER in the game's menus were taken as A and
+            // accepted RESUME CAREER / WORLD MAP).
+            Control* on = tap && ActiveLayer() == kMenu && !PadStyle() ? ButtonAt(s_g.x0, s_g.y0) : nullptr;
+            if (on)
+            {
+                fprintf(stderr, "[touch] menu: let go on %s (moved %.1f dp, %llu ms): its press, not A\n", on->id, s_g.far / theme::Dp(),
+                    (unsigned long long)held);
+                MenuTapAction(*on);
+                s_g = {};
+                return;
+            }
+            // Just off one (within 60 % more of its radius): nothing, not A (a thumb that meant VOLVER and landed a
+            // little wide mustn't accept what the game has highlighted).
+            if (Control* near = tap && ActiveLayer() == kMenu && !PadStyle() ? ButtonAt(s_g.x0, s_g.y0, 0.6f) : nullptr)
+            {
+                fprintf(stderr, "[touch] menu: let go just off %s (moved %.1f dp, %llu ms): nothing, not A\n", near->id,
+                    s_g.far / theme::Dp(), (unsigned long long)held);
+                s_g = {};
+                return;
+            }
             if (ActiveLayer() == kMenu && !PadStyle())
                 fprintf(stderr, "[touch] menu: let go %s (moved %.1f dp, %llu ms%s%s)\n", tap ? "-> A" : "(no A)", s_g.far / theme::Dp(),
                     (unsigned long long)held, s_g.moved ? ", it stepped" : "", s_g.two ? ", two fingers" : "");
@@ -613,9 +676,14 @@ namespace port::touch
             c.pressBits = Bits(c);
             if (IsSpeedbreaker(c))
             {
-                s_speedLatch = !s_speedLatch;  // (X is the switch's, Recompute: the finger presses nothing itself)
+                // One short press of X whatever the finger does (the game switches it on a press: GameSpeedbreaker);
+                // a finger kept on it holds nothing. Before (e7cd4d0), X held from one tap to the next: the second
+                // tap only let X go, which the game ignores, so it never went off by a tap (the owner's bug,
+                // 2026-11-25), and the button stayed lit after the game had switched it off.
+                const bool was = GameSpeedbreaker();
+                QueuePulse(c.pressBits, 0, 0, false);
                 c.pressBits = 0;
-                fprintf(stderr, "[touch] speedbreaker %s\n", s_speedLatch ? "on" : "off");
+                fprintf(stderr, "[touch] speedbreaker: a tap (the game's is %s: it switches it)\n", was ? "on" : "off");
             }
             if (c.kind == Kind::Gas || c.kind == Kind::Brake)
                 c.value = PedalDepth(c, py);
@@ -709,18 +777,7 @@ namespace port::touch
                 c.held = false;
                 c.finger = 0;
                 fprintf(stderr, "[touch] menu: %s (a clean tap, %llu ms)\n", c.id, (unsigned long long)(now - c.downAt));
-                if (!std::strcmp(c.id, "more"))
-                {
-                    s_moreOpen = !s_moreOpen;
-                    if (P().haptics)
-                        jni::Vibrate(12);
-                }
-                else if (const uint16_t bits = Bits(c))
-                    QueuePulse(bits);
-                else if (!std::strcmp(c.id, "mrt") || !std::strcmp(c.id, "mlt"))
-                    QueuePulse(0, c.id[1] == 'r' ? 1.0f : 0.0f, c.id[1] == 'l' ? 1.0f : 0.0f);
-                if (c.extra)
-                    s_moreOpen = false;  // one of MORE's buttons pressed: they fold away again
+                MenuTapAction(c);
                 return;
             }
             if (c.kind == Kind::Button && (c.bits || c.gasToo) && now - c.downAt < kMinHoldMs && s_pulses.size() < 16)
@@ -793,6 +850,30 @@ namespace port::touch
             }
             else if (!to && slid && !Hit(*slid, px, py, 0.1f))
                 LetGo(*slid, f);
+        }
+
+        // A finger landing can't be one that is still down: a gesture or a control still kept under its id is from a
+        // lift we never saw (our menu or the system had the touch then), dropped quietly before it lands. Left there,
+        // the stale gesture took the new finger's lift first, and a control kept "held" was passed over by the new
+        // finger's hit test: a tap on VOLVER went to the gestures and was A.
+        void DropStale(SDL_FingerID f)  // s_mutex held
+        {
+            if (f == s_g.finger)
+            {
+                fprintf(stderr, "[touch] a gesture left from a lift not seen (finger %llu): dropped\n", (unsigned long long)f);
+                s_g = {};
+            }
+            else if (f == s_g.second)
+                s_g.second = 0;
+            for (Control& c : s_controls)
+                if (c.held && c.finger == f)
+                {
+                    fprintf(stderr, "[touch] %s still held from a lift not seen (finger %llu): let go, pressing nothing\n", c.id, (unsigned long long)f);
+                    c.tapOnly = false;
+                    c.pressBits = 0;
+                    c.downAt = 0;
+                    LetGo(c, f);
+                }
         }
 
         // --- The game's HUD: the editor's third layer ----------------------
@@ -1220,10 +1301,13 @@ namespace port::touch
             const float dt = std::min(ImGui::GetIO().DeltaTime, 0.1f);
             if (s_fx.size() != s_controls.size())
                 s_fx.resize(s_controls.size());
+            const bool speedOn = GameSpeedbreaker() && ActiveLayer() == kRace;
             for (size_t i = 0; i < s_controls.size(); i++)
             {
                 Fx& f = s_fx[i];
-                const bool held = s_controls[i].held || (s_speedLatch && !std::strcmp(s_controls[i].id, "speedbreaker") && ActiveLayer() == kRace);
+                // The speedbreaker's lit while the game's is on (a tap the game refused, under 30 mph or with the
+                // meter empty, leaves it dark).
+                const bool held = s_controls[i].held || (speedOn && !std::strcmp(s_controls[i].id, "speedbreaker") && (Bits(s_controls[i]) & kX));
                 if (held && !f.was)
                     f.ripple = 0.0f;
                 f.was = held;
@@ -2285,12 +2369,14 @@ namespace port::touch
         if (e.type == SDL_EVENT_FINGER_DOWN)
         {
             s_lastTouch = SDL_GetTicks() + 2;
-            // Buttons first (they sit on top), then pedals, then steering.
+            DropStale(f);
+            // Buttons first (they sit on top), then pedals, then steering. A menu button still waiting for another
+            // finger's lift goes to this one (left to the gestures, a tap on it was A).
             for (int pass = 0; pass < 3; pass++)
                 for (Control& c : s_controls)
                 {
                     const bool wanted = pass == 0 ? c.kind == Kind::Button : pass == 1 ? (c.kind == Kind::Gas || c.kind == Kind::Brake) : c.kind == Kind::Steer;
-                    if (!wanted || !c.visible || !OnLayer(c) || c.held || !Hit(c, px, py, 0.15f))
+                    if (!wanted || !c.visible || !OnLayer(c) || (c.held && !c.tapOnly) || !Hit(c, px, py, 0.15f))
                         continue;
                     if (c.kind == Kind::Steer && P().steer == Steer::Tilt)
                         continue;
@@ -2440,6 +2526,12 @@ namespace port::touch
         s_camPitch.store(racing ? (y > 0.0f ? y * kCameraRise : y * kCameraLower) : 0.0f, std::memory_order_relaxed);
         StepPulses();
         Recompute();
+        // The game's speedbreaker switching (a tap, a controller's X, the meter running out, the race ending): logged.
+        if (const bool on = GameSpeedbreaker(); on != s_speedWas)
+        {
+            s_speedWas = on;
+            fprintf(stderr, "[touch] speedbreaker: the game's %s\n", on ? "on" : "off");
+        }
     }
 
     void Draw()
@@ -2461,7 +2553,6 @@ namespace port::touch
             s_wasRacing = racing;
             s_pauseMenu = false;
             s_gasLever = 0;
-            s_speedLatch = false;
             Recompute();
         }
         StepFx();
