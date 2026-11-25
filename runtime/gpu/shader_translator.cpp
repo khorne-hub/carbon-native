@@ -259,8 +259,11 @@ float xmul(float a, float b)
                 return uint8_t(a | b | (((a & b) & kNfInf) ? kNfNan : 0));  // inf - inf
             }
             // a * b: the SM3 rule where it can matter (see above). na/nb: the operands' states (the components used).
+            // (A value times itself is the same under both rules: 0 * 0, inf * inf, NaN.)
             std::string Mul(const std::string& a, const std::string& b, uint8_t na, uint8_t nb)
             {
+                if (smart && a == b)
+                    return "(" + a + " * " + b + ")";
                 if (!smart || (na && nb))
                     return "xmul(" + a + ", " + b + ")";
                 if (!na && !nb)
@@ -278,6 +281,8 @@ float xmul(float a, float b)
                 }
                 res = uint8_t(na | nb | (((na | nb) & kNfInf) ? kNfNan : 0));
                 const char* f = n == 4 ? "dp4" : n == 3 ? "dp3" : "dp2";
+                if (smart && a == b)
+                    na = nb = 0;  // a vector's dot with itself: its squares, the same under both rules
                 if (!smart || (na && nb))
                     return n == 2 ? "" : std::format("{}({}, {})", f, a, b);
                 if (!na && !nb)
