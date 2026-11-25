@@ -59,6 +59,53 @@ if(IOS)
     target_compile_options(NfsmwRecompLib PRIVATE -mcpu=apple-a15)
 endif()
 
+# Fast registers (scripts/fast_regs.py): the hot functions listed in
+# config/carbon/fast_functions.txt, rewritten from the generated code at build
+# time with the guest registers as C++ locals (synced with the PPCContext only
+# at calls and returns) and plain guest loads/stores where that is safe. Each
+# is a weak sub_X linked into SpeedBreaker as an object, ahead of this
+# library, so it takes over the recompiler's own weak alias (the runtime's
+# hooks, strong, still win). NFSMW_FAST_REGS=0 runs the recompiled ones.
+# Measured on Android (arm64): off elsewhere unless asked for.
+set(_sb_fast_default OFF)
+if(ANDROID AND SB_GAME STREQUAL "carbon")
+    set(_sb_fast_default ON)
+endif()
+option(SB_FAST_REGS "Rewrite the hot recompiled functions with the guest registers as locals" ${_sb_fast_default})
+set(SB_FAST_REGS_LIST ${ROOT}/config/carbon/fast_functions.txt)
+if(SB_FAST_REGS AND SB_GAME STREQUAL "carbon" AND EXISTS ${SB_FAST_REGS_LIST})
+    find_package(Python3 COMPONENTS Interpreter)
+    if(NOT Python3_Interpreter_FOUND)
+        message(WARNING "SB_FAST_REGS: no Python 3, the hot functions stay as recompiled")
+    else()
+        set(SB_FAST_DIR ${CMAKE_CURRENT_BINARY_DIR}/fast_regs)
+        set(SB_FAST_FILES 8)
+        set(SB_FAST_SOURCES "")
+        math(EXPR _sb_fast_last "${SB_FAST_FILES} - 1")
+        foreach(i RANGE ${_sb_fast_last})
+            list(APPEND SB_FAST_SOURCES ${SB_FAST_DIR}/ppc_fast.${i}.cpp)
+        endforeach()
+        add_custom_command(OUTPUT ${SB_FAST_SOURCES}
+            COMMAND Python3::Interpreter -I ${ROOT}/scripts/fast_regs.py --ppc ${PPC_DIR} --list ${SB_FAST_REGS_LIST}
+                --config ${ROOT}/${PPC_CONFIG} --out ${SB_FAST_DIR} --files ${SB_FAST_FILES} --report ${SB_FAST_DIR}/report.txt
+            DEPENDS ${ROOT}/scripts/fast_regs.py ${SB_FAST_REGS_LIST} ${ROOT}/${PPC_CONFIG} ${PPC_DIR}/ppc_func_mapping.cpp
+            COMMENT "Fast registers: rewriting the hot recompiled functions"
+            VERBATIM)
+        add_library(NfsmwRecompFast OBJECT ${SB_FAST_SOURCES})
+        target_compile_features(NfsmwRecompFast PUBLIC cxx_std_20)
+        target_include_directories(NfsmwRecompFast PRIVATE
+            ${PPC_DIR}
+            ${ROOT}/tools/XenonRecomp/XenonUtils
+            ${ROOT}/tools/XenonRecomp/thirdparty/simde)
+        # The recompiled code's options, and no stack protector: the vector
+        # registers as locals are arrays, which would give every function
+        # with one a canary check.
+        get_target_property(_sb_ppc_options NfsmwRecompLib COMPILE_OPTIONS)
+        target_compile_options(NfsmwRecompFast PRIVATE ${_sb_ppc_options} -fno-stack-protector)
+        message(STATUS "Fast registers: on (${SB_FAST_REGS_LIST})")
+    endif()
+endif()
+
 # The European (PAL, Spanish) release's code (../ppc-pal-es: XenonRecomp with
 # config/pal-es/nfsmw.toml on that disc's default.xex, then
 # scripts/region_ppc.py ppc-pal-es pal_es), linked beside the USA's under
