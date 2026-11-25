@@ -43,14 +43,17 @@
 // 20 us), so a decoder thread of its own only made the game's sound thread
 // wait for it (tried: 300-400 ms a second of waiting on a Moto g06).
 //
-// Decoders are lent to contexts, not kept by them: FFmpeg's XMA decoder is
-// ~460 KB plus two 128 KB sample queues, and Carbon allocates 256 contexts
-// and plays each a while, so one decoder per context held ~150 MB of the
-// phone's memory in the city (Moto g06, 4 GB: smaps, 256 x 460 KB + 539 x
-// 132 KB). A decoder that decoded nothing for kIdleNs, with nothing of its
-// frame left to output, is flushed into a small pool (a flushed decoder is
-// a new one: Init does the same), and a context that needs one takes it
-// from there. NFSMW_XMA_POOL=0: one per context, as before.
+// Decoders are lent to contexts, not kept by them: FFmpeg's XMA decoder was
+// ~460 KB plus two 128 KB sample queues (~190 KB in all since
+// patches/ffmpeg/0003), and Carbon allocates 256 contexts and plays each a
+// while, so one decoder per context held ~150 MB of the phone's memory in
+// the city (Moto g06, 4 GB: smaps, 256 x 460 KB + 539 x 132 KB). A decoder
+// that decoded nothing for kIdleNs, with nothing of its frame left to
+// output, is flushed into a pool (a flushed decoder is a new one: Init does
+// the same), and a context that needs one takes it from there. In the city
+// ~100-150 are lent at once, and contexts come and go a few times a second:
+// the pool keeps kPoolKeep so most don't make a new one. NFSMW_XMA_POOL=0:
+// one per context, as before.
 #include <stdafx.h>
 #include <kernel/function.h>
 #include <kernel/vmem.h>
@@ -298,8 +301,8 @@ namespace
     };
     std::vector<Pooled> s_pool;
     const bool s_poolOn = [] { const char* v = std::getenv("NFSMW_XMA_POOL"); return !(v && v[0] == '0'); }();
-    constexpr size_t kPoolKeep = 8;
-    constexpr int64_t kIdleNs = 5'000'000'000;
+    constexpr size_t kPoolKeep = 24;
+    constexpr int64_t kIdleNs = 3'000'000'000;
     uint32_t s_decoders = 0, s_decodersPeak = 0;
     uint64_t s_decodersMade = 0, s_decodersLent = 0, s_decodersPooled = 0;
 
