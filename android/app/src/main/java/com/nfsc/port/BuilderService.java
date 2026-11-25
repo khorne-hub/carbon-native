@@ -1152,7 +1152,7 @@ public class BuilderService extends Service {
         Intent open = new Intent(this, NfscActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent pi = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
-        b.setSmallIcon(R.mipmap.ic_launcher).setContentIntent(pi).setOnlyAlertOnce(true);
+        b.setSmallIcon(R.drawable.ic_note).setContentIntent(pi).setOnlyAlertOnce(true);
         boolean importing = imp.status.equals("running");
         if (ended && (imp.status.equals("failed") || imp.status.equals("done") && job.status.equals("idle"))) {
             boolean ok = imp.status.equals("done");
