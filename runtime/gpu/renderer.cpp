@@ -4428,8 +4428,8 @@ namespace gpu::renderer
         // a fallback to the whole target doesn't hold.
         // Untiled surfaces by pitch: since when untiled draws go into one, and the last frame a later tile's draw was
         // left out there (a surface the game draws in several tiles). A handful of pitches: a small table.
-        // Also the tiles' union (the window scissors in screen pixels, each tile's shifted back by its window offset),
-        // this frame's and the last whole one's.
+        // Also the union of the viewports its untiled draws were cut to, from 0,0 (guest pixels), this frame's and the
+        // last frame's (ClipOffWindow).
         struct TileHistory
         {
             uint32_t pitch = 0;
@@ -4476,35 +4476,21 @@ namespace gpu::renderer
         }
         // NFSMW_UNTILED_CLIPOFF=0: with NFSMW_UNTILED_AREA, a draw with clipping off (the game's clear quad,
         // vs_f90d2313980763d1/ps_26cfb055053653b8, the first of each view's pass) keeps the whole target, as before.
-        // Else, on a surface drawn as a single tile (untiled draws there for 60 frames or more and no later tile's in
-        // the last 1800), it is cut to the window scissor, as the console cuts it: the tile, which there is all of the
-        // view. The cars' reflection cube's faces (256x256 of a 1280x896 target) and the mirror (320x240 of a 1280x960
-        // one, 1560x960 at the Galaxy's scale) passed whole through their clear: each face's pass loaded and stored 17
-        // times its pixels. A surface drawn in tiles (the scene's 256-row bands) keeps the whole target for it: tile 0
-        // draws all of the frame, the later tiles' clears are left out: there the clear is cut to the union of the
-        // last frame's tiles (the scene's three 256-row bands: 1280x768 of a 1280x1024 target), all the console clears.
-        // A resolve reading past it falls back as any cut.
+        // Else it is cut to what the surface's draws cut to their viewports covered in the last frame (their union
+        // from 0,0): the cars' reflection cube's faces 256x256 of a 1280x896 target, the mirror 320x240 of a 1280x960
+        // one (1560x960 at the Galaxy's scale), the scene 1280x720 of a 1280x1024 one. The clear comes before the
+        // view's tiling is set up (its window scissor is D3D's 8192x8192), so it kept every such pass whole: a cube
+        // face's pass loaded and stored 17 times its pixels. Only what those draws drew is read afterwards: a resolve
+        // reading past it falls back to the whole target, as any cut (Resolve).
         const bool s_untiledClipOff = [] { const char* v = std::getenv("NFSMW_UNTILED_CLIPOFF"); return !(v && v[0] == '0'); }();
         bool ClipOffWindow(Rect& ws)
         {
             if (!s_untiledClipOff)
                 return false;
             const TileHistory& t = TileHistoryOf(Reg<reg::RB_SURFACE_INFO>().surface_pitch);
-            if (!t.first || s_frame < t.first + 60)
+            if (!t.first || s_frame < t.first + 60 || t.lastFrame != s_frame || t.lastX1 <= 0 || t.lastY1 <= 0)
                 return false;
-            if (t.later && s_frame < t.later + 1800)
-            {
-                // In tiles: the last frame's union, if it had later tiles too.
-                if (t.lastFrame != s_frame || t.later < s_frame || t.lastX1 <= 0 || t.lastY1 <= 0)
-                    return false;
-                ws = { 0, 0, t.lastX1, t.lastY1 };
-                return true;
-            }
-            auto tl = Reg<reg::PA_SC_WINDOW_SCISSOR_TL>();
-            auto br = Reg<reg::PA_SC_WINDOW_SCISSOR_BR>();
-            if (br.br_x <= tl.tl_x || br.br_y <= tl.tl_y)
-                return false;
-            ws = { int32_t(tl.tl_x), int32_t(tl.tl_y), int32_t(br.br_x), int32_t(br.br_y) };
+            ws = { 0, 0, t.lastX1, t.lastY1 };
             return true;
         }
 
@@ -4517,8 +4503,7 @@ namespace gpu::renderer
                 TileHistory& t = TileHistoryOf(Reg<reg::RB_SURFACE_INFO>().surface_pitch);
                 if (!t.first)
                     t.first = s_frame + 1;
-                auto br = Reg<reg::PA_SC_WINDOW_SCISSOR_BR>();
-                t.NoteTile(s_frame, int32_t(br.br_x), int32_t(br.br_y));  // (tile 0: no shift)
+                t.NoteTile(s_frame, 0, 0);  // (the frame changes: the last one's union kept)
             }
             if (gpu::split_views::CutOn(UntiledAreaOn(), split))
             {
@@ -4551,6 +4536,7 @@ namespace gpu::renderer
                     const bool d3dCenter = Reg<reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero;
                     const gpu::split_views::GuestRect v = gpu::split_views::ViewportPixels(ax, ox, ay, oy, wx, wy, d3dCenter, w, h);
                     r = { v.x0, v.y0, v.x1, v.y1 };
+                    TileHistoryOf(Reg<reg::RB_SURFACE_INFO>().surface_pitch).NoteTile(s_frame, std::min(v.x1, w), std::min(v.y1, h));
                 }
             }
             if (why)
@@ -8994,8 +8980,10 @@ void main()
         uint32_t s_mirrorThrottle = 0;  // 0: not decided yet
         // Smooth Motion's in-between pictures (game/hfr.h) leave the mirror out the same way (gpu/picture_kind.h tells the
         // command processor which picture is one): the HUD shows the real picture's, half a step (8 ms at 120 Hz) older.
-        // Galaxy S25 Ultra, the city: the mirror's pass ~0.4-1 ms of an in-between picture's GPU time. NFSC_HFR_LITE_MIRROR=0/1/alt (alt: odd 120-frame windows).
-        const int s_betweenMirror = [] { const char* v = std::getenv("NFSC_HFR_LITE_MIRROR"); return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0; }();
+        // Galaxy S25 Ultra at 120 in the city (same-run windows): -0.25 ms of GPU a picture on average (~-0.5 ms an in-between one); every
+        // in-between picture known as it started (7858 of 7858, none taken wrongly). On by default; NFSC_HFR_LITE_MIRROR=0/1/alt (alt: odd
+        // 120-frame windows).
+        const int s_betweenMirror = [] { const char* v = std::getenv("NFSC_HFR_LITE_MIRROR"); return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0; }();
         uint64_t s_betweenMirrorSkips = 0;
         bool MirrorSkipped(uint32_t pitch)
         {
@@ -13756,11 +13744,8 @@ void main()
         {
             s_stats.tileSkips++;
             {
-                // (A surface drawn in tiles, and its tiles' union in screen pixels: ClipOffWindow.)
-                TileHistory& t = TileHistoryOf(pitch);
+                TileHistory& t = TileHistoryOf(pitch);  // (a surface drawn in tiles)
                 t.later = s_frame + 1;
-                auto br = Reg<reg::PA_SC_WINDOW_SCISSOR_BR>();
-                t.NoteTile(s_frame, int32_t(br.br_x) + tileShiftX, int32_t(br.br_y) + tileShiftY);
             }
             return;  // drawn with tile 0 (untiled rendering)
         }
