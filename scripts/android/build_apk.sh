@@ -31,6 +31,9 @@ mkdir -p "$LIBS"
 "$STRIP" --strip-unneeded -o "$(native_path "$LIBS/libSDL3.so")" "$(native_path "$O/sdl3/lib/libSDL3.so")"
 cp "$SYSROOT_LIB/libc++_shared.so" "$LIBS/"
 
+[ -f "$ROOT/android/app/src/main/assets/builder/kit.zip" ] && [ -f "$LIBS/libzigcc.so" ] ||
+    echo "Note: no builder kit (PGO=<profile> sh scripts/android/build_builder_kit.sh first): this APK can't build the game's code on the phone." >&2
+
 KIND=${KIND:-release}
 TASK=assembleRelease; [ "$KIND" = debug ] && TASK=assembleDebug
 VERSION=$(sed -n 's/^versionName=//p' "$ROOT/android/version.properties" | tr -d '\r')

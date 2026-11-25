@@ -103,6 +103,9 @@ def main() -> None:
     ap.add_argument("--checkout")
     ap.add_argument("--xenonrecomp")
     ap.add_argument("--deps", help="folder with the .d files of a compile of every recompiled source")
+    ap.add_argument("--headers", help="the headers' list instead of --deps (kit_headers.txt beside this script: the "
+                                      "headers the Collector's Edition's code includes, from such a compile)")
+    ap.add_argument("--write-headers", help="with --deps: write the headers' list here")
     ap.add_argument("--out")
     ap.add_argument("--zip")
     ap.add_argument("--stub-ppc", help="only write an empty ppc_recomp.0.cpp into this folder (to configure without the game)")
@@ -267,6 +270,13 @@ def main() -> None:
                     used.add(m.group(1))
         if not used:
             raise SystemExit(f"--deps {a.deps}: no header of a kit in its .d files")
+        if a.write_headers:
+            with open(a.write_headers, "w", encoding="utf-8", newline="\n") as f:
+                f.write("# The headers the recompiled code of the USA Collector's Edition includes (make_kit.py --deps of a\n"
+                        "# compile of all of it): the builder's kit carries only these (make_kit.py --headers).\n")
+                f.write("".join(h + "\n" for h in sorted(used)))
+    elif a.headers:
+        used = {line.strip() for line in open(a.headers, encoding="utf-8") if line.strip() and not line.startswith("#")}
     nh = add_tree(os.path.join(sysroot, "usr", "include"), os.path.join(out, "sysroot", "usr", "include"), used)
     ns = add_tree(os.path.join(xr, "thirdparty", "simde"), os.path.join(out, "inc", "simde"), used)
     nx = add_tree(os.path.join(xr, "XenonUtils"), os.path.join(out, "inc", "xenonutils"),
