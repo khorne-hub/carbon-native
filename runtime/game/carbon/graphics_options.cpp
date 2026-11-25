@@ -34,6 +34,7 @@
 #include <game/hfr.h>
 #include <game/hud_layout.h>
 #include <gpu/command_processor.h>
+#include "scenery_detail.h"
 
 #ifdef __ANDROID__
 #include <port/port_settings.h>
@@ -149,6 +150,7 @@ namespace
                 else if (!std::strcmp(key, "coplod")) s_copLodPoke = float(iv) / 10.0f;
                 else if (!std::strcmp(key, "flares")) s_flaresOff = iv == 0;
                 else if (!std::strcmp(key, "racerlod")) s_racerLodPoke = float(iv) / 10.0f;
+                else if (game::scenery::Poke(key, iv)) {}  // "scnlod N" / "scnmin N" (scenery_detail.cpp)
                 fprintf(stderr, "[detail] set %s %d\n", key, iv);
                 continue;
             }
