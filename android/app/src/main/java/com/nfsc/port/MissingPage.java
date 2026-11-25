@@ -17,10 +17,10 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 /**
- * The first page a player sees: the APK carries nothing of the game, and its code (libspeedbreaker.so, recompiled on a
- * PC from the player's own default.xex) isn't on the phone yet. What to do, step by step, what is there already, and
- * what this phone's GPU offers (the launcher, libnfsc_launcher.so, reports it). Drawn over SDL's surface, in Look's
- * neon; Back or SALIR closes the app.
+ * The first page a player sees: the APK carries nothing of the game. The player imports their own disc image (the
+ * game's files, checked against the Collector's Edition's), and the app builds the game's code (libspeedbreaker.so)
+ * from it on this phone (BuilderService). What to do, step by step, what is there already, and how the build goes.
+ * Drawn over SDL's surface, in Look's neon; Back or SALIR closes the app (a build goes on in the background).
  */
 final class MissingPage extends FrameLayout {
 
@@ -130,12 +130,13 @@ final class MissingPage extends FrameLayout {
         }
     }
 
-    final TextView title, xex, code, line;
+    final TextView title, xex, code, line, stages, eta;
     final Light xexLight, codeLight;
-    final Button folder, importLib, importIso, play;
+    final Button folder, importIso, play, build, cancel, again;
     final Bar bar;
 
-    MissingPage(Activity a, Runnable play, Runnable quit, Runnable pickFolder, Runnable pickLib, Runnable pickIso, Runnable shareLog) {
+    MissingPage(Activity a, Runnable play, Runnable quit, Runnable pickFolder, Runnable pickIso, Runnable shareLog,
+                Runnable startBuild, Runnable cancelBuild, Runnable startOver) {
         super(a);
         setClickable(true);  // the surface under it gets no touches
         addView(new Backdrop(a), new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
@@ -171,15 +172,21 @@ final class MissingPage extends FrameLayout {
         scroll.addView(steps);
         body.addView(scroll, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.35f));
         String[][] s = {
-            {"01", Look.L("Copiá dos archivos", "Copy two files"), Look.L("En una misma carpeta del teléfono: tu juego (el .iso de Need for Speed: "
-                + "Carbon Collector's Edition, USA) y el código del juego (libspeedbreaker.so). Hacen falta unos 6 GB libres.",
-                "Into one folder on the phone: your game (the .iso of Need for Speed: Carbon Collector's Edition, USA) and the game's "
-                + "code (libspeedbreaker.so). About 6 GB of free space is needed.")},
-            {"02", Look.L("Importá la carpeta", "Import the folder"), Look.L("Tocá IMPORTAR CARPETA y elegila. La app copia y revisa todo: tarda "
-                + "unos minutos, mirá la barra.",
-                "Tap IMPORT FOLDER and pick it. The app copies and checks everything: it takes a few minutes, watch the bar.")},
-            {"03", Look.L("A correr", "Race"), Look.L("Al terminar, el juego arranca solo. Después podés borrar esa carpeta.",
-                "When it's done, the game starts by itself. Then you can delete that folder.")},
+            {"01", Look.L("Copiá tu juego", "Copy your game"), Look.L("El .iso de tu disco de Need for Speed: Carbon Collector's Edition "
+                + "(USA), a la memoria del teléfono. Hacen falta unos 7 GB libres.",
+                "The .iso of your own Need for Speed: Carbon Collector's Edition (USA) disc, onto the phone's storage. About 7 GB of "
+                + "free space is needed.")},
+            {"02", Look.L("Importalo", "Import it"), Look.L("Tocá IMPORTAR JUEGO y elegí el .iso. La app copia y revisa cada archivo: "
+                + "tarda unos minutos.",
+                "Tap IMPORT GAME and pick the .iso. The app copies and checks every file: it takes a few minutes.")},
+            {"03", Look.L("Armá el código", "Build the code"), Look.L("La app traduce y compila el código del juego en este teléfono, "
+                + "desde tu disco. La primera vez baja el compilador (Zig, 78 MB). Tarda de 20 minutos a un par de horas según el "
+                + "teléfono; podés dejarlo en segundo plano.",
+                "The app translates and compiles the game's code on this phone, from your disc. The first time it downloads the "
+                + "compiler (Zig, 78 MB). It takes from 20 minutes to a couple of hours depending on the phone; it can run in the "
+                + "background.")},
+            {"04", Look.L("A correr", "Race"), Look.L("Al terminar, tocá JUGAR. Después podés borrar el .iso.",
+                "When it's done, tap PLAY. Then you can delete the .iso.")},
         };
         for (String[] st : s) {
             LinearLayout r = row(a);
@@ -214,27 +221,41 @@ final class MissingPage extends FrameLayout {
         steps.addView(line);
         bar = new Bar(a);
         steps.addView(bar, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 16)));
+        eta = Look.text(a, "", 13, Look.TEXT_DIM);
+        eta.setPadding(0, Look.pti(a, 6), 0, 0);
+        steps.addView(eta);
+        stages = Look.text(a, "", 14, Look.TEXT_DIM);
+        stages.setPadding(0, Look.pti(a, 4), 0, 0);
+        stages.setVisibility(View.GONE);
+        steps.addView(stages);
 
         // Right: the buttons.
         LinearLayout side = new LinearLayout(a);
         side.setOrientation(LinearLayout.VERTICAL);
         side.setPadding(Look.pti(a, 18), 0, 0, 0);
         body.addView(side, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
-        folder = Look.button(a, Look.L("Importar carpeta", "Import folder"), true, false);
-        folder.setOnClickListener(v -> pickFolder.run());
-        side.addView(folder, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 58)));
-        TextView hint = Look.text(a, Look.L("La carpeta con el juego (.iso) y libspeedbreaker.so. O de a uno:",
-                "The folder with the game (.iso) and libspeedbreaker.so. Or one at a time:"), 13, Look.TEXT_DIM);
+        importIso = Look.button(a, Look.L("Importar juego (.iso)", "Import game (.iso)"), true, false);
+        importIso.setOnClickListener(v -> pickIso.run());
+        side.addView(importIso, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 54)));
+        build = Look.button(a, Look.L("Armar el código", "Build the code"), true, false);
+        build.setOnClickListener(v -> startBuild.run());
+        build.setVisibility(View.GONE);
+        side.addView(build, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 54)));
+        cancel = Look.button(a, Look.L("Cancelar", "Cancel"), false, false);
+        cancel.setOnClickListener(v -> cancelBuild.run());
+        cancel.setVisibility(View.GONE);
+        side.addView(cancel, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 46)));
+        again = Look.button(a, Look.L("Empezar de cero", "Start over"), false, false);
+        again.setOnClickListener(v -> startOver.run());
+        again.setVisibility(View.GONE);
+        side.addView(again, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 46)));
+        TextView hint = Look.text(a, Look.L("O la carpeta con el disco ya extraído:", "Or the folder with the disc already extracted:"),
+                13, Look.TEXT_DIM);
         hint.setPadding(Look.pti(a, 6), Look.pti(a, 8), 0, Look.pti(a, 8));
         side.addView(hint);
-        importLib = Look.button(a, Look.L("Solo el código (.so)", "Just the code (.so)"), false, false);
-        importLib.setOnClickListener(v -> pickLib.run());
-        side.addView(importLib, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 44)));
-        View gap = new View(a);
-        side.addView(gap, new LinearLayout.LayoutParams(1, Look.pti(a, 8)));
-        importIso = Look.button(a, Look.L("Solo el juego (.iso)", "Just the game (.iso)"), false, false);
-        importIso.setOnClickListener(v -> pickIso.run());
-        side.addView(importIso, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 44)));
+        folder = Look.button(a, Look.L("Importar carpeta", "Import folder"), false, false);
+        folder.setOnClickListener(v -> pickFolder.run());
+        side.addView(folder, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 44)));
         View fill = new View(a);
         side.addView(fill, new LinearLayout.LayoutParams(1, 0, 1));
         this.play = Look.button(a, Look.L("Jugar", "Play"), true, false);
@@ -251,7 +272,7 @@ final class MissingPage extends FrameLayout {
         Button exit = Look.button(a, Look.L("Salir", "Quit"), false, false);
         exit.setOnClickListener(v -> quit.run());
         side.addView(exit, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, Look.pti(a, 46)));
-        folder.requestFocus();
+        importIso.requestFocus();
     }
 
     /** The code's light: copying (amber), ready (lit), or an error (warm). */
@@ -271,8 +292,8 @@ final class MissingPage extends FrameLayout {
     /** The import running (buttons off, the bar shown) or not; `text` the step (warm when `error`). */
     void progress(boolean running, float fraction, String text, boolean error) {
         folder.setEnabled(!running);
-        importLib.setEnabled(!running);
         importIso.setEnabled(!running);
+        build.setEnabled(!running);
         line.setText(text);
         line.setTextColor(error ? Look.WARM_SOFT : Look.NEON);
         bar.set(running ? Math.max(0f, fraction) : -1f);
@@ -281,8 +302,81 @@ final class MissingPage extends FrameLayout {
     /** Both there: PLAY (the game also starts by itself after an import). */
     void ready() {
         title.setText(Look.L("Todo listo", "All set").toUpperCase(java.util.Locale.ROOT));
+        build.setVisibility(View.GONE);
+        cancel.setVisibility(View.GONE);
+        again.setVisibility(View.GONE);
         play.setVisibility(View.VISIBLE);
         play.requestFocus();
+    }
+
+    /** The game's files are there and the code isn't (or is from another version of the app): ARMAR EL CÓDIGO first. */
+    void canBuild(boolean update) {
+        build.setText((update ? Look.L("Actualizar el código", "Update the code") : Look.L("Armar el código", "Build the code"))
+                .toUpperCase(java.util.Locale.ROOT));
+        build.setVisibility(View.VISIBLE);
+        build.requestFocus();
+    }
+
+    /** The builder's run (BuilderService.job) on the page: the stages, the bar, the time, and its buttons. */
+    void builder(BuilderService.Job j, boolean interrupted) {
+        boolean active = j.active(), failed = j.status.equals("failed"), done = j.status.equals("done");
+        boolean stopped = interrupted || j.status.equals("cancelled");
+        if (!active && !failed && !done && !stopped)
+            return;
+        title.setText((done ? Look.L("Todo listo", "All set") : Look.L("Armando el código", "Building the code"))
+                .toUpperCase(java.util.Locale.ROOT));
+        StringBuilder st = new StringBuilder();
+        int at = java.util.Arrays.asList(BuilderService.STAGES).indexOf(j.stage);
+        for (int i = 0; i < BuilderService.STAGES.length; i++) {
+            String mark = done || i < at ? "\u2714  " : i == at && active ? "\u25B6  " : i == at && failed ? "\u2716  " : "\u00B7  ";
+            st.append(mark).append(BuilderText.stage(BuilderService.STAGES[i])).append('\n');
+        }
+        stages.setText(st.toString().trim());
+        stages.setVisibility(View.VISIBLE);
+        importIso.setEnabled(!active);
+        folder.setEnabled(!active);
+        build.setEnabled(true);
+        build.setVisibility(active || done ? View.GONE : View.VISIBLE);
+        if (failed || stopped)
+            build.setText(Look.L("Seguir armando", "Go on building").toUpperCase(java.util.Locale.ROOT));
+        cancel.setVisibility(active ? View.VISIBLE : View.GONE);
+        again.setVisibility(failed || stopped ? View.VISIBLE : View.GONE);
+        long now = System.currentTimeMillis();
+        if (active) {
+            int pc = BuilderText.percent(j);
+            line.setText(BuilderText.status(j));
+            line.setTextColor(j.status.startsWith("paused") ? Look.AMBER : Look.NEON);
+            bar.set(pc < 0 ? 0 : pc / 100f);
+            String left = "";
+            if (j.stage.equals("compile") && j.bytesDone > j.bytesAtStart && j.bytesTotal > 0 && now - j.stageStarted > 60_000) {
+                double rate = (double) (j.bytesDone - j.bytesAtStart) / Math.max(1, now - j.stageStarted);
+                long rest = (long) ((j.bytesTotal - j.bytesDone) / Math.max(1e-9, rate));
+                left = Look.L(" · faltan unos ", " · about ") + BuilderText.minutes(rest) + Look.L("", " left");
+            }
+            eta.setText(Look.L("Lleva ", "Running for ") + BuilderText.minutes(now - j.started) + " · " + pc + " %" + left
+                    + Look.L(". Podés salir: sigue en segundo plano (mirá la notificación).",
+                             ". You can leave: it goes on in the background (see the notification)."));
+            cancel.requestFocus();
+        } else if (done) {
+            line.setText(Look.L("¡El código del juego está listo! Tocá JUGAR.", "The game's code is ready! Tap PLAY."));
+            line.setTextColor(Look.NEON);
+            bar.set(1f);
+            eta.setText(Look.L("Tardó ", "It took ") + BuilderText.minutes(j.ended - j.started) + ".");
+            codeStatus(1, Look.L("Código del juego: listo", "The game's code: ready"));
+        } else if (failed) {
+            line.setText(BuilderText.failure(j.errorStage, j.errorText));
+            line.setTextColor(Look.WARM_SOFT);
+            bar.set(-1f);
+            eta.setText(j.errorText.length() > 160 ? j.errorText.substring(0, 160) + "\u2026" : j.errorText);
+            build.requestFocus();
+        } else {
+            line.setText(Look.L("El armado quedó a medias: tocá SEGUIR ARMANDO, sigue desde donde quedó.",
+                    "The build stopped halfway: tap GO ON BUILDING, it goes on from where it stopped."));
+            line.setTextColor(Look.AMBER);
+            bar.set(-1f);
+            eta.setText("");
+            build.requestFocus();
+        }
     }
 
     /** The launcher's report (the GPU's line): for the log only. */
