@@ -84,6 +84,7 @@ namespace port
         bool gameMirror = true;
         bool lowEndDetailApplied = false; // the low-end mode's one-time choice of these (LowEndDetailDefaults)
         bool lowEndSmallMaliApplied = false;  // the same, once more on 1-2 core Malis (the cars' cube at a face a frame)
+        bool lowEndSmallMali2Applied = false;  // and again (the road's reflection off, the cube a face every 2 frames)
         // System.
         int logCapMb = 8;           // the log is cut at this size
         int logsKept = 10;          // older sessions' logs deleted
