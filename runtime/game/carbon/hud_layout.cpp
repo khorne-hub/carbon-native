@@ -265,6 +265,9 @@ namespace
         int part;     // -1: not one of ours (still drawn as the game does)
         int tops[4];  // NFSC_HUD_DUMP: it and its ancestors down to depth 3, as indices in s_tops (-1 none)
         bool box = true;  // its polygons make its part's box (not the minimap's icons: they come and go at its edge)
+        // The minimap's icons (RACE_ICONS_GROUP_FADER's children and theirs): the group's data, and the data of the
+        // icon it belongs to (the group's child it is or is under), where the game puts it (IconParked).
+        uint32_t iconGroup = 0, iconRoot = 0;
     };
     struct Top
     {
@@ -318,6 +321,11 @@ namespace
 
     // NFSC_HUD_DUMP=1 (env.txt, set after the library loads: read on first use): the packages, their objects and boxes.
     bool Dump() { static const bool on = [] { const char* v = std::getenv("NFSC_HUD_DUMP"); return v && v[0] == '1'; }(); return on; }
+    // NFSC_HUD_ICONDIAG=1: every few seconds, the minimap's objects drawn in one frame (where the game put each and
+    // where it was drawn) and its icons kept parked (IconParked).
+    bool IconDiag() { static const bool on = [] { const char* v = std::getenv("NFSC_HUD_ICONDIAG"); return v && v[0] == '1'; }(); return on; }
+    std::vector<std::string> s_iconDiag;  // the frame's lines
+    bool IconDiagFrame() { return IconDiag() && s_frame % 150 == 0; }
 
     uint64_t NowMs()
     {
@@ -348,12 +356,16 @@ namespace
     // whose name is in the table, and everything under it; the nearest such object up the tree decides.
     // The minimap's icons and its roads: not its box (the icons come and go at its edge, the roads reach past its disc).
     bool NotBox(uint32_t hash) { return hash == 0x00A1A862u || hash == 0x0F365871u; }
-    void MapTree(uint32_t list, int part, const int (&chain)[4], int depth, bool box = true)
+    constexpr uint32_t kMinimapIcons = 0x00A1A862u;  // RACE_ICONS_GROUP_FADER: the minimap's icons
+    void MapTree(uint32_t list, int part, const int (&chain)[4], int depth, bool box = true, uint32_t iconGroup = 0,
+        uint32_t iconRoot = 0)
     {
         uint32_t n = U32(list + 4), o = U32(list + 8);
         for (uint32_t i = 0; i < n && i < 512 && Ptr(o) && s_byObject.size() < kMaxObjects; i++)
         {
             const uint32_t hash = U32(o + 0x10);
+            // (The icon group's children are its icons; what is under one belongs to it.)
+            const uint32_t icon = iconGroup && !iconRoot ? U32(o + 0x2C) : iconRoot;
             int p = part, root = -1;
             if (p < 0 && (root = PartOfHash(hash)) >= 0)
             {
@@ -369,9 +381,14 @@ namespace
                 s_tops.push_back({ o, hash, root, depth });
             }
             const bool b = box && !(root >= 0 && NotBox(hash));
-            s_byObject[o] = { p, { c[0], c[1], c[2], c[3] }, b };
+            s_byObject[o] = { p, { c[0], c[1], c[2], c[3] }, b, Ptr(icon) ? iconGroup : 0u, Ptr(icon) ? icon : 0u };
             if (U32(o + 0x18) == 5 && depth < 8)
-                MapTree(o + 0x5C, p, c, depth + 1, b);
+            {
+                if (hash == kMinimapIcons && Ptr(U32(o + 0x2C)))
+                    MapTree(o + 0x5C, p, c, depth + 1, b, U32(o + 0x2C), 0);
+                else
+                    MapTree(o + 0x5C, p, c, depth + 1, b, iconGroup, icon);
+            }
             o = U32(o + 4);
         }
     }
@@ -418,6 +435,13 @@ namespace
             return;
         lastUs = us;
         s_rendersSince = 0;
+        if (IconDiagFrame() && !s_iconDiag.empty())
+        {
+            fprintf(stderr, "[hud] minimap objects, frame %llu (%zu):\n", (unsigned long long)s_frame, s_iconDiag.size());
+            for (const std::string& l : s_iconDiag)
+                fprintf(stderr, "[hud]   %s\n", l.c_str());
+        }
+        s_iconDiag.clear();
         s_frame++;
         if (Dump() && s_frame % 600 == 0)
             fprintf(stderr, "[hud] the package's callback: %u calls in %llu frames\n", calls, (unsigned long long)s_frame);
@@ -520,6 +544,60 @@ namespace
                 }
             }
         }
+    }
+
+    // A minimap icon the game parked: the game hides the icons it isn't using (the spare ones, the hiding spots'
+    // outside a cooldown...) by putting them below its 640 x 480 front end, out of the frame, some of them still
+    // pulsing; the minimap's own icons stay round its disc, well inside the frame. Moved or sized with the minimap they
+    // would come into the screen (a pulsing hiding-spot ring in the middle of it): while the player has the minimap
+    // elsewhere, they are left out, as the game's frame leaves them out. Where the game put it: its icon's position
+    // (the icon group's child it is or is under; set by the game's code), in FE px of the game's own place.
+    bool IconParked(const ObjInfo& info, float* gx = nullptr, float* gy = nullptr)
+    {
+        if (!info.iconRoot)
+            return false;
+        float x = 320.0f + F32(info.iconRoot + 0x1C), y = s_halfY + F32(info.iconRoot + 0x20);
+        if (info.iconGroup)
+            x += F32(info.iconGroup + 0x1C), y += F32(info.iconGroup + 0x20);
+        if (gx)
+            *gx = x, *gy = y;
+        if (!std::isfinite(x) || !std::isfinite(y))
+            return true;
+        // (Below or above the frame; past its sides by more than a screen as wide as 20:9 shows.)
+        return y > 2.0f * s_halfY || y < 0.0f || x < -320.0f || x > 960.0f;
+    }
+
+    // NFSC_HUD_ICONDIAG: an object of the minimap as drawn (or kept parked).
+    void IconDiagLine(uint32_t object, const ObjInfo& info, bool parked)
+    {
+        if (!IconDiagFrame() || s_iconDiag.size() >= 120)
+            return;
+        float gx = 0, gy = 0;
+        IconParked(info, &gx, &gy);
+        const uint32_t data = U32(object + 0x2C);
+        std::string line = std::format("{:08X} type {} flags {:08X}", U32(object + 0x10), U32(object + 0x18), U32(object + 0x1C));
+        if (Ptr(data))
+            line += std::format(" pos {:.1f} {:.1f} size {:.2f} {:.2f} alpha {}", F32(data + 0x1C), F32(data + 0x20), F32(data + 0x38),
+                F32(data + 0x3C), U32(data + 0xC));
+        if (info.iconRoot)
+            line += std::format(" icon at {:.1f} {:.1f}{}", gx, gy, parked ? " PARKED (not drawn)" : "");
+        const uint32_t cached = U32(object + 0x58);
+        if (!parked && Ptr(cached))
+        {
+            Box b;
+            const uint32_t head = cached + 0x18;
+            uint32_t n = U32(head);
+            for (int i = 0; i < 128 && Ptr(n) && n != head; i++, n = U32(n))
+                for (int v = 0; v < 4; v++)
+                {
+                    const float x = F32(n + 0x10 + v * 16), y = F32(n + 0x14 + v * 16);
+                    if (std::isfinite(x) && std::isfinite(y))
+                        b.Add(x, y);
+                }
+            if (!b.Empty())
+                line += std::format(" drawn [{:.0f} {:.0f} {:.0f} {:.0f}]", b.x0, b.y0, b.x1, b.y1);
+        }
+        s_iconDiag.push_back(std::move(line));
     }
 
     void DumpRender(uint32_t object, int part)
@@ -670,6 +748,12 @@ PPC_FUNC(sub_82307378)
     }
     if (part >= 0 && s_live[part].hidden)
         return;
+    // The minimap's icons the game parked off its frame: not brought into the screen with the minimap.
+    if (info->iconRoot && part >= 0 && !s_live[part].Identity() && IconParked(*info))
+    {
+        IconDiagLine(object, *info, true);
+        return;
+    }
     const uint32_t flags = U32(object + 0x1C);
     const bool dirty = s_dirtyFrames > 0 && !(flags & kDirty);
     if (dirty)
@@ -695,6 +779,8 @@ PPC_FUNC(sub_82307378)
     // (Hidden by the game: flags 8 or 4, nothing drawn; the code-drawn ones have no polygons of ours.)
     if (!(flags & 0xC) && !coded)
         AddPolygons(object, part, info->tops, info->box);
+    if (part == game::hud::kMinimap)
+        IconDiagLine(object, *info, false);
     DumpRender(object, part);
 }
 
