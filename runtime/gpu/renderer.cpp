@@ -1739,8 +1739,9 @@ namespace gpu::renderer
             TranslatedShader info;         // immutable once loaded
             bool hdrGrade = false;         // NFS: Carbon's grade pass with its HDR path (HdrGradePatch)
             std::mutex compileMutex;
-            bool vertexCompiled = false;
-            VkShaderModule module = VK_NULL_HANDLE;  // VS
+            bool vertexCompiled = false, rectCompiled = false;
+            VkShaderModule module = VK_NULL_HANDLE;      // VS
+            VkShaderModule moduleRect = VK_NULL_HANDLE;  // VS for rectangle lists (RECT_LIST: the 4th corner)
             // PS variants by (colour outputs, interpolator inputs, alpha test).
             std::unordered_map<uint32_t, VkShaderModule> variants;
         };
@@ -2098,27 +2099,59 @@ namespace gpu::renderer
             return out;
         }
 
-        VkShaderModule VertexModule(Shader& vs)
+        // Two variants: rectangle lists (RECT_LIST) run the body up to three times in a loop for their 4th
+        // corner, every other draw runs it once with no loop (shader_translator.cpp: Adreno hung the GPU on the
+        // loop form). NFSMW_VS_LOOP=1: the loop form for every draw, as before (A/B).
+        VkShaderModule VertexModule(Shader& vs, bool rect)
         {
+            static const bool loopAlways = [] { const char* v = std::getenv("NFSMW_VS_LOOP"); return v && v[0] == '1'; }();
+            rect = rect || loopAlways;
             std::lock_guard lock(vs.compileMutex);
-            if (!vs.vertexCompiled)
+            bool& compiled = rect ? vs.rectCompiled : vs.vertexCompiled;
+            VkShaderModule& module = rect ? vs.moduleRect : vs.module;
+            if (!compiled)
             {
-                vs.vertexCompiled = true;
-                // NFSMW_GLSL_DIR=<dir>: each vertex shader's GLSL there too, once.
-                if (const char* glslDir = std::getenv("NFSMW_GLSL_DIR"))
+                compiled = true;
+                std::string log;
+                // NFSMW_GLSL_DIR=<dir>: each vertex shader's GLSL there too (as the pixel shaders').
+                static const char* glslDir = std::getenv("NFSMW_GLSL_DIR");
+                if (glslDir && !vs.vertexCompiled != !vs.rectCompiled)
                     if (FILE* f = fopen(std::format("{}/vs_{:016x}.glsl", glslDir, vs.hash).c_str(), "w"))
                     {
                         fputs(vs.info.glsl.c_str(), f);
                         fclose(f);
                     }
-                std::string log;
-                auto spirv = CompileGlsl(StaticConstants(vs.info.glsl), GLSLANG_STAGE_VERTEX, log);
+                // NFSMW_DEBUG_VS_EXPR=<hex hash>=<GLSL statements>[;;<hash>=...]: run in that vertex shader just
+                // before gl_Position is written (`pos` is the position; a probe: {pos = vec4(0.0, 0.0, 0.0, 1.0);}
+                // draws nothing, the vertex shader still runs).
+                std::string glsl = vs.info.glsl;
+                if (const char* v = std::getenv("NFSMW_DEBUG_VS_EXPR"))
+                {
+                    const std::string all = v;
+                    for (size_t at = 0; at < all.size();)
+                    {
+                        const size_t end = all.find(";;", at);
+                        const std::string one = all.substr(at, end == std::string::npos ? std::string::npos : end - at);
+                        at = end == std::string::npos ? all.size() : end + 2;
+                        const size_t eq = one.find('=');
+                        if (eq == std::string::npos || std::strtoull(one.c_str(), nullptr, 16) != vs.hash)
+                            continue;
+                        if (size_t p = glsl.find("    gl_Position = pos;"); p != std::string::npos)
+                        {
+                            glsl.insert(p, "    " + one.substr(eq + 1) + "\n");
+                            fprintf(stderr, "[renderer] vs_%016llx: NFSMW_DEBUG_VS_EXPR %s\n", (unsigned long long)vs.hash,
+                                one.substr(eq + 1).c_str());
+                        }
+                    }
+                }
+                auto spirv = CompileGlsl(StaticConstants(glsl), GLSLANG_STAGE_VERTEX, log, rect ? "#define RECT_LIST\n" : "");
                 if (spirv.empty())
-                    fprintf(stderr, "[renderer] vs_%016llx: GLSL compile failed:\n%s\n", (unsigned long long)vs.hash, log.c_str());
+                    fprintf(stderr, "[renderer] vs_%016llx%s: GLSL compile failed:\n%s\n", (unsigned long long)vs.hash,
+                        rect ? " (rectangle lists)" : "", log.c_str());
                 else
-                    vs.module = CreateModule(spirv);
+                    module = CreateModule(spirv);
             }
-            return vs.module;
+            return module;
         }
 
         // Android port: the game's 16-tap blur (its bloom, and the picture behind the pause menu) with each tap
@@ -3415,7 +3448,7 @@ namespace gpu::renderer
             uint32_t colorMask;      // 4 bits per target
             uint32_t depthControl;   // RB_DEPTHCONTROL (0 without a depth target, or one attached for the pass only)
             uint32_t raster;         // cull | front CW << 2 | depth clamp << 3 | depth bias << 4
-            uint32_t pad;
+            uint32_t rectList;       // 1: the vertex shader's RECT_LIST variant
 
             bool operator==(const PipelineKey& o) const { return memcmp(this, &o, sizeof(*this)) == 0; }
         };
@@ -3475,7 +3508,7 @@ namespace gpu::renderer
         // locked modules and the (internally synchronized) pipeline cache.
         VkPipeline BuildPipeline(const PipelineKey& key, VkPipelineLayout layout, Shader& vs, Shader& ps)
         {
-            VkShaderModule vsModule = VertexModule(vs);
+            VkShaderModule vsModule = VertexModule(vs, key.rectList != 0);
             if (!vsModule)
                 return VK_NULL_HANDLE;
             VkPipelineShaderStageCreateInfo stages[2]{};
@@ -11435,6 +11468,7 @@ void main()
         key.ps = s_ps->hash;
         key.topology = topology;
         key.restart = restart;
+        key.rectList = initiator.prim_type == xenos::PrimitiveType::kRectangleList ? 1u : 0u;
         static const uint32_t blendRegs[4] = { XE_GPU_REG_RB_BLENDCONTROL0, XE_GPU_REG_RB_BLENDCONTROL1,
             XE_GPU_REG_RB_BLENDCONTROL2, XE_GPU_REG_RB_BLENDCONTROL3 };
         for (int i = 0; i < 4; i++)
