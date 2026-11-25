@@ -530,6 +530,9 @@ namespace port::touch
             static const uint16_t kDirBits[4] = { kUp, kDown, kLeft, kRight };
             QueuePulse(kDirBits[dir]);
             AddMark(px, py, dir);
+            static const char* const kDirName[4] = { "up", "down", "left", "right" };
+            fprintf(stderr, "[touch] menu: a slide steps %s (%.1f dp from where it landed, %llu ms)\n", kDirName[dir],
+                std::hypot(px - s_g.x0, py - s_g.y0) / theme::Dp(), (unsigned long long)(NowMs() - s_g.t0));
             s_g.ax = px;
             s_g.ay = py;
             s_g.moved = true;
@@ -546,6 +549,10 @@ namespace port::touch
                 return;
             const bool tap = !s_g.moved && !s_g.two && NowMs() - s_g.t0 < 450 &&
                 std::hypot(px - s_g.x0, py - s_g.y0) < StepDistance() * 0.6f;
+            if (ActiveLayer() == kMenu && !PadStyle())
+                fprintf(stderr, "[touch] menu: let go %s (%.1f dp from where it landed, %llu ms%s%s)\n", tap ? "-> A" : "(no A)",
+                    std::hypot(px - s_g.x0, py - s_g.y0) / theme::Dp(), (unsigned long long)(NowMs() - s_g.t0), s_g.moved ? ", it stepped" : "",
+                    s_g.two ? ", two fingers" : "");
             if (tap && ActiveLayer() == kMenu && !PadStyle())
             {
                 QueuePulse(kA);
@@ -589,6 +596,8 @@ namespace port::touch
                 s_gasLever = 0;  // braking lets the gas lever go, as a foot off the pedal
             if (c.kind == Kind::Button && P().haptics)
                 jni::Vibrate(12);
+            if (c.kind == Kind::Button && ActiveLayer() == kMenu && !s_editing)
+                fprintf(stderr, "[touch] menu: %s pressed as the finger landed\n", c.id);
             if (!std::strcmp(c.id, "torace"))
                 s_pauseMenu = false;
             else if (!std::strcmp(c.id, "pause") && Racing() && !GameKnowsPause())

@@ -1101,6 +1101,7 @@ namespace port
                 else
                     s_scrollVel = 0.0f;
             }
+            theme::NoteList(s_dragging, s_scrollVel);
         }
         if (s_resetScroll)
         {

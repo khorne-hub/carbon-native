@@ -88,6 +88,10 @@ namespace port::theme
     void ResetFocusHelp();
     // A controller drives the UI now (show its button hints).
     bool PadNav();
+    // Touch: points per dp (Android's density on this screen's UI), for distances a finger moves.
+    float Dp();
+    // The settings list this frame (port_menu): a finger dragging it, its glide's speed (points/s). For the touch log.
+    void NoteList(bool dragging, float velocity);
     // A controller hint: a button's glyph in a ring, then its action. Its width.
     float PadHint(ImDrawList* d, ImVec2 pos, const char* glyph, const char* action);
 

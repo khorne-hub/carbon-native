@@ -60,6 +60,7 @@ namespace port
         // Android's Back: the editor closes, our menu closes, else it opens.
         if (e.type == SDL_EVENT_KEY_DOWN && (e.key.key == SDLK_AC_BACK || e.key.scancode == SDL_SCANCODE_AC_BACK) && !e.key.repeat)
         {
+            fprintf(stderr, "[port] Back (%s)\n", touch::Editing() ? "the editor" : ui::SettingsOpen() || s_menuInModal ? "closes our menu" : "opens our menu");
             if (touch::Editing())
             {
                 touch::EditorBack();
