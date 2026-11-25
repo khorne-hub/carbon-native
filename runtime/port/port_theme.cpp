@@ -334,19 +334,42 @@ namespace port::theme
         }
     }
 
+    namespace
+    {
+        float s_neonBoost = 0.0f;  // SetNeonBoost
+
+        // A neon tube's layers: a dark halo (over the game), soft glows, the line, a white-hot core. Boosted (the
+        // touch controls): a finer line with a wider, brighter glow of two more layers.
+        template <typename Stroke>
+        void NeonLayers(Stroke&& stroke, ImU32 col, float thick, float alpha, bool halo)
+        {
+            if (alpha <= 0.003f)
+                return;
+            const float s = S(), b = s_neonBoost;
+            const bool core = thick >= 1.8f;
+            if (b > 0.0f)
+                thick *= 0.8f;
+            if (halo)
+                stroke(Alpha(HALO, 0.62f * alpha), thick + 4.0f * s);
+            if (b > 0.0f)
+            {
+                stroke(Alpha(col, 0.03f * b * alpha), thick + 24.0f * s);
+                stroke(Alpha(col, 0.055f * b * alpha), thick + 15.0f * s);
+            }
+            stroke(Alpha(col, (0.07f + 0.04f * b) * alpha), thick + 9.0f * s);
+            stroke(Alpha(col, (0.17f + 0.10f * b) * alpha), thick + 4.0f * s);
+            stroke(Alpha(col, alpha), thick);
+            if (core)
+                stroke(Alpha(Mix(col, IM_COL32(255, 255, 255, 255), 0.72f + 0.16f * b), (0.8f + 0.15f * b) * alpha), thick * (0.38f + 0.04f * b));
+        }
+    }
+
+    void SetNeonBoost(float boost) { s_neonBoost = boost; }
+
     void NeonPolyline(ImDrawList* d, const ImVec2* p, int n, bool closed, ImU32 col, float thick, float alpha, bool halo)
     {
-        if (alpha <= 0.003f)
-            return;
-        const float s = S();
         const ImDrawFlags f = closed ? ImDrawFlags_Closed : ImDrawFlags_None;
-        if (halo)
-            d->AddPolyline(p, n, Alpha(HALO, 0.62f * alpha), f, thick + 4.0f * s);
-        d->AddPolyline(p, n, Alpha(col, 0.07f * alpha), f, thick + 9.0f * s);
-        d->AddPolyline(p, n, Alpha(col, 0.17f * alpha), f, thick + 4.0f * s);
-        d->AddPolyline(p, n, Alpha(col, alpha), f, thick);
-        if (thick >= 1.8f)
-            d->AddPolyline(p, n, Alpha(Mix(col, IM_COL32(255, 255, 255, 255), 0.72f), 0.8f * alpha), f, thick * 0.38f);
+        NeonLayers([&](ImU32 k, float t) { d->AddPolyline(p, n, k, f, t); }, col, thick, alpha, halo);
     }
 
     void NeonLine(ImDrawList* d, ImVec2 a, ImVec2 b, ImU32 col, float thick, float alpha, bool halo)
@@ -357,35 +380,18 @@ namespace port::theme
 
     void NeonCircle(ImDrawList* d, ImVec2 c, float r, ImU32 col, float thick, float alpha, bool halo)
     {
-        if (alpha <= 0.003f)
-            return;
-        const float s = S();
-        if (halo)
-            d->AddCircle(c, r, Alpha(HALO, 0.62f * alpha), 0, thick + 4.0f * s);
-        d->AddCircle(c, r, Alpha(col, 0.07f * alpha), 0, thick + 9.0f * s);
-        d->AddCircle(c, r, Alpha(col, 0.17f * alpha), 0, thick + 4.0f * s);
-        d->AddCircle(c, r, Alpha(col, alpha), 0, thick);
-        if (thick >= 1.8f)
-            d->AddCircle(c, r, Alpha(Mix(col, IM_COL32(255, 255, 255, 255), 0.72f), 0.8f * alpha), 0, thick * 0.38f);
+        NeonLayers([&](ImU32 k, float t) { d->AddCircle(c, r, k, 0, t); }, col, thick, alpha, halo);
     }
 
     void NeonArc(ImDrawList* d, ImVec2 c, float r, float a0, float a1, ImU32 col, float thick, float alpha, bool halo)
     {
-        if (alpha <= 0.003f || a0 == a1)
+        if (a0 == a1)
             return;
-        const float s = S();
         const int seg = std::max(6, int(std::fabs(a1 - a0) * 12.0f));
-        auto stroke = [&](ImU32 k, float t) {
+        NeonLayers([&](ImU32 k, float t) {
             d->PathArcTo(c, r, a0, a1, seg);
             d->PathStroke(k, ImDrawFlags_None, t);
-        };
-        if (halo)
-            stroke(Alpha(HALO, 0.62f * alpha), thick + 4.0f * s);
-        stroke(Alpha(col, 0.07f * alpha), thick + 9.0f * s);
-        stroke(Alpha(col, 0.17f * alpha), thick + 4.0f * s);
-        stroke(Alpha(col, alpha), thick);
-        if (thick >= 1.8f)
-            stroke(Alpha(Mix(col, IM_COL32(255, 255, 255, 255), 0.72f), 0.8f * alpha), thick * 0.38f);
+        }, col, thick, alpha, halo);
     }
 
     void Brackets(ImDrawList* d, ImVec2 a, ImVec2 b, float len, ImU32 col, float thick)

@@ -45,6 +45,8 @@ namespace port::theme
     void Glow(ImDrawList* d, ImVec2 a, ImVec2 b, ImU32 col, float spread);
     // A neon tube along a path: a dark halo (when `halo`: over the game's
     // picture, so it reads on light scenes too), two glows, the line, a hot core.
+    // The touch controls' stronger neon (0: the menus' own): a finer line, a wider and brighter glow.
+    void SetNeonBoost(float boost);
     void NeonPolyline(ImDrawList* d, const ImVec2* p, int n, bool closed, ImU32 col, float thick, float alpha = 1.0f, bool halo = false);
     void NeonLine(ImDrawList* d, ImVec2 a, ImVec2 b, ImU32 col, float thick, float alpha = 1.0f, bool halo = false);
     void NeonCircle(ImDrawList* d, ImVec2 c, float r, ImU32 col, float thick, float alpha = 1.0f, bool halo = false);

@@ -879,7 +879,20 @@ namespace port::touch
                 const ImVec2 box[6] = { ImVec2(pa.x + cut, pa.y), ImVec2(pb.x, pa.y), ImVec2(pb.x, pb.y - cut), ImVec2(pb.x - cut, pb.y), ImVec2(pa.x, pb.y),
                     ImVec2(pa.x, pa.y + cut) };
                 d->AddConvexPolyFilled(box, 6, pal::Alpha(held ? pal::NEON : pal::HALO, (held ? 0.22f : 0.14f) * alpha));
+                {
+                    const float in = 4.0f * s;
+                    const ImVec2 inner[6] = { ImVec2(box[0].x, box[0].y + in), ImVec2(box[1].x - in, box[1].y + in), ImVec2(box[2].x - in, box[2].y),
+                        ImVec2(box[3].x, box[3].y - in), ImVec2(box[4].x + in, box[4].y - in), ImVec2(box[5].x + in, box[5].y) };
+                    d->AddPolyline(inner, 6, pal::Alpha(pal::HALO, 0.30f * alpha), ImDrawFlags_Closed, 6.0f * s);
+                }
                 NeonPolyline(d, box, 6, true, pal::NEON, (held ? 3.2f : 2.2f) * s, alpha, true);
+                // Segments along the bottom edge, from the centre outwards (lit while held).
+                for (int k = 0; k < 5; k++)
+                {
+                    const float t0 = 0.18f + 0.14f * float(k), x0 = side == 0 ? pb.x - (pb.x - pa.x) * t0 : pa.x + (pb.x - pa.x) * t0;
+                    const float x1 = x0 + (side == 0 ? -1.0f : 1.0f) * (pb.x - pa.x) * 0.09f, y = pb.y - 9.0f * s;
+                    d->AddLine(ImVec2(x0, y), ImVec2(x1, y), pal::Alpha(held ? pal::NEON_CORE : pal::NEON, (held ? 0.95f : 0.35f) * alpha), 3.0f * s);
+                }
                 const float cx = (pa.x + pb.x) * 0.5f, cy = (pa.y + pb.y) * 0.5f, h = (pb.y - pa.y) * 0.24f, dir = side == 0 ? -1.0f : 1.0f;
                 for (int k = 0; k < 2; k++)
                 {
@@ -945,6 +958,15 @@ namespace port::touch
                     pal::Alpha(lit, 0.40f * alpha));
                 d->PopClipRect();
                 NeonLine(d, ImVec2(a.x + 5 * s, top), ImVec2(b.x - 5 * s, top), lit, 2.4f * s, alpha, true);
+                if (lever)
+                {
+                    // The lever's mark: notches on both sides, so where it stands reads at a glance.
+                    const float n = 7.0f * s;
+                    const ImVec2 l[3] = { ImVec2(a.x - n, top - n), ImVec2(a.x + 2 * s, top), ImVec2(a.x - n, top + n) };
+                    const ImVec2 r[3] = { ImVec2(b.x + n, top - n), ImVec2(b.x - 2 * s, top), ImVec2(b.x + n, top + n) };
+                    d->AddTriangleFilled(l[0], l[1], l[2], pal::Alpha(pal::NEON_CORE, alpha));
+                    d->AddTriangleFilled(r[0], r[1], r[2], pal::Alpha(pal::NEON_CORE, alpha));
+                }
             }
             // Grip ridges.
             for (int k = 1; k < 7; k++)
@@ -977,12 +999,16 @@ namespace port::touch
             const float r = Radius(c), s = S();
             const Fx& f = FxOf(c);
             const float g = f.glow;
-            // A clear face, a lit ring with ticks, the icon; held: lit through.
+            // A clear face with a soft inner shadow, a lit ring with ticks, the icon; held: lit through, and a pulse of
+            // light round it while the finger stays.
             d->AddCircleFilled(o, r, pal::Alpha(pal::HALO, (0.15f - 0.05f * g) * alpha), 48);
+            d->AddCircle(o, r - 4.0f * s, pal::Alpha(pal::HALO, 0.30f * alpha), 48, 6.0f * s);
             if (g > 0.01f)
             {
+                const float beat = 0.75f + 0.25f * std::sin(float(ImGui::GetTime()) * 9.0f);
                 d->AddCircleFilled(o, r, pal::Alpha(pal::NEON, 0.24f * g * alpha), 48);
-                d->AddCircleFilled(o, r * 1.18f, pal::Alpha(pal::NEON, 0.06f * g * alpha), 48);
+                for (int k = 1; k <= 3; k++)
+                    d->AddCircleFilled(o, r * (1.0f + 0.14f * float(k)), pal::Alpha(pal::NEON, (0.09f / float(k)) * g * beat * alpha), 48);
             }
             NeonCircle(d, o, r, pal::NEON, (2.2f + 1.2f * g) * s, alpha, true);
             d->AddCircle(o, r * 0.84f, pal::Alpha(pal::NEON, (0.28f + 0.3f * g) * alpha), 48, 1.0f * s);
@@ -1579,7 +1605,9 @@ namespace port::touch
     {
         if (s_editing)
         {
+            SetNeonBoost(1.0f);
             DrawEditor();
+            SetNeonBoost(0.0f);
             return;
         }
         if (!Shown())
@@ -1600,6 +1628,7 @@ namespace port::touch
             if (c.visible && OnLayer(c))
                 DrawControl(d, c, P().opacity * c.alpha);
         DrawGestures(d);
+        SetNeonBoost(0.0f);
     }
 
     float CameraYaw() { return s_camYaw.load(std::memory_order_relaxed); }
