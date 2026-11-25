@@ -7,6 +7,8 @@
 #include "port_settings.h"
 #include "port_touch.h"
 
+#include <apu/audio.h>
+#include <cpu/guest_time.h>
 #include <ui/ui.h>
 #include <video/presenter.h>
 
@@ -26,6 +28,7 @@ namespace port
     namespace
     {
         bool s_menuInModal = false;  // our menu opened from the missing-game screen
+        bool s_frozen = false;       // the game frozen under one of our screens (FreezeUnderOurScreens)
         std::chrono::steady_clock::time_point s_last = std::chrono::steady_clock::now();
     }
 
@@ -86,7 +89,8 @@ namespace port
         return touch::ProcessEvent(e);
     }
 
-    bool WantsFrame() { return touch::Visible(); }
+    // (Frozen: frames until our screen closes and Update lets the game go, which then presents again.)
+    bool WantsFrame() { return touch::Visible() || s_frozen; }
 
     void DrawOverlay()
     {
@@ -95,8 +99,37 @@ namespace port
         touch::Draw();
     }
 
+    // Our screens over the game (the settings, the controls' editor) freeze it whole: every guest clock stops at
+    // once (its logic, timers, vblank: no world steps, a race's clock stands still), the audio output pauses, and
+    // the game reads no input; the presenter keeps drawing its last picture under our screen at the display's rate.
+    // Closing the screen lets it go on where it stood. As the app's background suspension does
+    // (video::SuspendGame), without holding the GPU. If the app goes to the background meanwhile, coming back resumes
+    // the clocks: they are stopped again here.
+    void FreezeUnderOurScreens()
+    {
+        const bool over = !s_menuInModal && (ui::SettingsOpen() || touch::Editing());
+        if (over && (!s_frozen || !guesttime::Suspended()))
+        {
+            if (guesttime::Suspend())
+            {
+                apu::SuspendOutput();
+                if (!s_frozen)
+                    fprintf(stderr, "[port] the game frozen under our %s\n", touch::Editing() ? "controls' editor" : "settings");
+                s_frozen = true;
+            }
+        }
+        else if (!over && s_frozen)
+        {
+            s_frozen = false;
+            if (guesttime::Resume())
+                apu::ResumeOutput();
+            fprintf(stderr, "[port] the game goes on\n");
+        }
+    }
+
     void Update()
     {
+        FreezeUnderOurScreens();
         const auto now = std::chrono::steady_clock::now();
         const double dt = std::min(std::chrono::duration<double>(now - s_last).count(), 0.1);
         s_last = now;
