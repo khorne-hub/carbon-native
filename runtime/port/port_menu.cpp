@@ -1057,14 +1057,36 @@ namespace port
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8 * s, 6 * s));
         ImGui::BeginChild("##rows", ImVec2(lb.x - la.x - 16 * s, lb.y - la.y), ImGuiChildFlags_None,
             ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
-        // Drag to scroll (a finger's mouse): past a few points of travel.
-        if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 12 * s))
+        // Drag to scroll (a finger's mouse): a vertical drag past a few points (a horizontal one is a slider's). Let
+        // go moving: the list glides on and slows down. The rows take no tap once it moved (theme: Tapped).
+        ImGui::BeginDisabled(s_ask);
         {
-            ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
-            s_dragging = true;
+            const ImVec2 from = io.MouseClickedPos[0];
+            const bool vertical = std::fabs(io.MousePos.y - from.y) > std::fabs(io.MousePos.x - from.x);
+            if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && (s_dragging || (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+                    ImGui::IsMouseDragging(ImGuiMouseButton_Left, 10 * s) && vertical)))
+            {
+                ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
+                if (io.DeltaTime > 0.0f)
+                    s_scrollVel = 0.7f * s_scrollVel + 0.3f * (-io.MouseDelta.y / io.DeltaTime);
+                s_dragging = true;
+            }
+            else
+            {
+                if (s_dragging && ImGui::IsMouseReleased(ImGuiMouseButton_Left) && std::fabs(io.MouseDelta.y) < 0.5f && io.DeltaTime > 0.08f)
+                    s_scrollVel = 0.0f;  // (a finger that stopped before letting go doesn't fling)
+                s_dragging = false;
+                if (std::fabs(s_scrollVel) > 20.0f * s)
+                {
+                    ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() + s_scrollVel * io.DeltaTime, 0.0f, ImGui::GetScrollMaxY()));
+                    s_scrollVel *= std::exp(-4.0f * io.DeltaTime);
+                    if (ImGui::GetScrollY() <= 0.0f || ImGui::GetScrollY() >= ImGui::GetScrollMaxY())
+                        s_scrollVel = 0.0f;
+                }
+                else
+                    s_scrollVel = 0.0f;
+            }
         }
-        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left))
-            s_dragging = false;
         if (s_resetScroll)
         {
             ImGui::SetScrollY(0.0f);

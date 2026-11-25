@@ -754,7 +754,7 @@ namespace port::theme
         const float w = ImGui::GetContentRegionAvail().x, h = kRowH * s;
         ImGui::PushID(label);
         const ImVec2 a = ImGui::GetCursorScreenPos();
-        ImGui::InvisibleButton("##v", ImVec2(w, h));
+        const bool tapped = Tapped(ImGui::InvisibleButton("##v", ImVec2(w, h)));
         const ImGuiID id = ImGui::GetItemID();
         const bool activated = ImGui::IsItemActivated();
         const bool focused = ImGui::IsItemFocused(), active = ImGui::IsItemActive(), hot = focused || active || ImGui::IsItemHovered();
@@ -768,9 +768,22 @@ namespace port::theme
         ImGuiStorage* st = ImGui::GetStateStorage();
         if (activated)
             st->SetFloat(id + 7, *value);  // the value when the finger landed
-        if (active && Scrolling())
-            *value = st->GetFloat(id + 7, *value);  // scrolling the list, not sliding: as it was
-        else if (active && ImGui::GetIO().MousePos.x >= ba.x - 20 * s)
+        // The slider moves only for a finger that set off sideways over it (or a tap on its bar); one going up or
+        // down is scrolling the list, and the value stays as it was.
+        const ImGuiIO& io = ImGui::GetIO();
+        const float dx = std::fabs(io.MousePos.x - io.MouseClickedPos[0].x), dy = std::fabs(io.MousePos.y - io.MouseClickedPos[0].y);
+        if (activated)
+            st->SetInt(id + 8, 0);  // 0 undecided, 1 sliding, 2 scrolling
+        int mode = st->GetInt(id + 8, 0);
+        if (active && mode == 0 && (dx > 8 * s || dy > 8 * s))
+        {
+            mode = dx > dy ? 1 : 2;
+            st->SetInt(id + 8, mode);
+        }
+        const bool onBar = io.MouseClickedPos[0].x >= ba.x - 20 * s;
+        if (active && mode == 2)
+            *value = st->GetFloat(id + 7, *value);
+        else if (((active && mode == 1) || tapped) && onBar)
         {
             float t = std::clamp((ImGui::GetIO().MousePos.x - ba.x) / (bb.x - ba.x), 0.0f, 1.0f);
             float v = min + t * (max - min);
