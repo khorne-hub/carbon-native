@@ -12015,11 +12015,75 @@ void main()
         // were 9 KB an upload, ~2,500 uploads a frame into the BAR ring.
         const Shader* constLayoutVs = s_vs->info.constPacked ? s_vs : nullptr;
         const Shader* constLayoutPs = s_ps->info.constPacked ? s_ps : nullptr;
+        // Android port: the game rewrites constants before most draws, often with the values they already had: a
+        // block the same as the last one uploaded in this submission (the shaders' packed constants, fetch, bool and
+        // loop constants) reuses that one, no ring space, no new constant set bind (Mali: a new descriptor offset
+        // per draw). NFSMW_CONST_DEDUP=0: every dirty upload; =alt: in odd 120-frame [perf] windows only.
+        static const int constDedupMode = [] {
+            const char* v = std::getenv("NFSMW_CONST_DEDUP");
+#ifdef __ANDROID__
+            return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
+#else
+            return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
+#endif
+        }();
+        static uint8_t lastBlock[kConstantsSize];  // the last upload's used bytes (the rest is never read)
+        static uint32_t lastBlockSpan[2] = {};     // its VS and PS slots used
+        auto constSlots = [](const Shader* packed) {
+            if (!packed)
+                return 256u;
+            uint32_t n = 0;
+            for (uint32_t q = 0; q < 4; q++)
+                n += uint32_t(__builtin_popcountll(packed->info.constUsed[q]));
+            return n;
+        };
+        auto fillBlock = [&](uint8_t* c) {
+            auto copyStage = [&](const Shader* packed, uint32_t base) {
+                const uint32_t* src = &s_regs[XE_GPU_REG_SHADER_CONSTANT_000_X + base * 4];
+                if (!packed)
+                {
+                    memcpy(c + base * 16, src, 256 * 16);
+                    return;
+                }
+                uint32_t slot = 0;
+                for (uint32_t q = 0; q < 4; q++)
+                    for (uint64_t bits = packed->info.constUsed[q]; bits; bits &= bits - 1, slot++)
+                        memcpy(c + (base + slot) * 16, src + (q * 64 + uint32_t(__builtin_ctzll(bits))) * 4, 16);
+            };
+            copyStage(constLayoutVs, 0);    // pc.vsConstBase
+            copyStage(constLayoutPs, 256);  // pc.psConstBase
+            memcpy(c + 512 * 16, &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], 48 * 16);
+            memcpy(c + 560 * 16, &s_regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031], 2 * 16);
+            memcpy(c + 562 * 16, &s_regs[XE_GPU_REG_SHADER_CONSTANT_LOOP_00], 8 * 16);
+            memset(c + 570 * 16, 0, 4 * 16);
+        };
+        auto copyUsed = [](uint8_t* dst, const uint8_t* src, uint32_t vsSlots, uint32_t psSlots) {
+            memcpy(dst, src, size_t(vsSlots) * 16);
+            memcpy(dst + 256 * 16, src + 256 * 16, size_t(psSlots) * 16);
+            memcpy(dst + 512 * 16, src + 512 * 16, (574 - 512) * 16);
+        };
         while (true)
         {
             bool uploadConstants = g_constantsDirty.load(std::memory_order_relaxed) ||
                 s_lastConstantsSubmission != s_submissionCounter || !s_recording ||
                 constLayoutVs != s_lastConstLayoutVs || constLayoutPs != s_lastConstLayoutPs;
+            const uint32_t vsSlots = constSlots(constLayoutVs), psSlots = constSlots(constLayoutPs);
+            alignas(16) static uint8_t block[kConstantsSize];
+            if (uploadConstants && (constDedupMode == 1 || (constDedupMode == 2 && s_frame / 120 % 2 == 1)) &&
+                s_lastConstantsSubmission == s_submissionCounter && s_recording && constLayoutVs == s_lastConstLayoutVs &&
+                constLayoutPs == s_lastConstLayoutPs && vsSlots == lastBlockSpan[0] && psSlots == lastBlockSpan[1])
+            {
+                // Only the registers were written: the same values as uploaded last?
+                fillBlock(block);
+                if (memcmp(block, lastBlock, size_t(vsSlots) * 16) == 0 &&
+                    memcmp(block + 256 * 16, lastBlock + 256 * 16, size_t(psSlots) * 16) == 0 &&
+                    memcmp(block + 512 * 16, lastBlock + 512 * 16, (574 - 512) * 16) == 0)
+                {
+                    g_constantsDirty.store(false, std::memory_order_relaxed);
+                    uploadConstants = false;
+                    s_stats.constantDedups++;
+                }
+            }
             VkDeviceSize need = (uploadConstants ? kConstantsSize : 0) + (useIndices ? 256 + indexBytes : 0) +
                 (copyCount ? 256 + copyBytes : 0);
             if (need == 0)
@@ -12033,26 +12097,13 @@ void main()
                 g_constantsDirty.store(false, std::memory_order_relaxed);
                 constantsOffset = at;
                 uint8_t* c = s_ringHost + at;
-                auto copyStage = [&](const Shader* packed, uint32_t base) {
-                    const uint32_t* src = &s_regs[XE_GPU_REG_SHADER_CONSTANT_000_X + base * 4];
-                    if (!packed)
-                    {
-                        memcpy(c + base * 16, src, 256 * 16);
-                        return;
-                    }
-                    uint32_t slot = 0;
-                    for (uint32_t q = 0; q < 4; q++)
-                        for (uint64_t bits = packed->info.constUsed[q]; bits; bits &= bits - 1, slot++)
-                            memcpy(c + (base + slot) * 16, src + (q * 64 + uint32_t(__builtin_ctzll(bits))) * 4, 16);
-                };
-                copyStage(constLayoutVs, 0);    // pc.vsConstBase
-                copyStage(constLayoutPs, 256);  // pc.psConstBase
+                fillBlock(block);
+                copyUsed(c, block, vsSlots, psSlots);
+                copyUsed(lastBlock, block, vsSlots, psSlots);
+                lastBlockSpan[0] = vsSlots;
+                lastBlockSpan[1] = psSlots;
                 s_lastConstLayoutVs = constLayoutVs;
                 s_lastConstLayoutPs = constLayoutPs;
-                memcpy(c + 512 * 16, &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], 48 * 16);
-                memcpy(c + 560 * 16, &s_regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031], 2 * 16);
-                memcpy(c + 562 * 16, &s_regs[XE_GPU_REG_SHADER_CONSTANT_LOOP_00], 8 * 16);
-                memset(c + 570 * 16, 0, 4 * 16);
                 s_lastConstantsOffset = at;
                 s_lastConstantsSubmission = s_submissionCounter;
                 s_stats.constantUploads++;

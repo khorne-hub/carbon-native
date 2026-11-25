@@ -735,9 +735,10 @@ namespace gpu
                         static renderer::Stats lastBinds{};
                         const double draws = double(std::max<uint64_t>((st.draws - st.tileSkips) - (lastBinds.draws - lastBinds.tileSkips), 1));
                         fprintf(stderr, "[gpu] per real draw: %.2f pipeline binds, %.2f constant set binds, %.2f texture set binds, %.2f push constants; "
-                            "%llu rewritten vertex ranges copied\n", double(st.pipelineBinds - lastBinds.pipelineBinds) / draws,
+                            "%llu rewritten vertex ranges copied, %.2f constant uploads skipped (the same values)\n", double(st.pipelineBinds - lastBinds.pipelineBinds) / draws,
                             double(st.constantBinds - lastBinds.constantBinds) / draws, double(st.textureBinds - lastBinds.textureBinds) / draws,
-                            double(st.pushes - lastBinds.pushes) / draws, (unsigned long long)(st.dynamicCopies - lastBinds.dynamicCopies));
+                            double(st.pushes - lastBinds.pushes) / draws, (unsigned long long)(st.dynamicCopies - lastBinds.dynamicCopies),
+                            double(st.constantDedups - lastBinds.constantDedups) / draws);
                         lastBinds = st;
                     }
                     if (st.staticRanges)
