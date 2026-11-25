@@ -9109,6 +9109,17 @@ void main()
             }
         }
 
+        void ScaledSupersede(const gpu::shadow_lend::WriteSet& next)
+        {
+            for (ScaledLend& L : s_scaledLends)
+                if (L.guestOwed && L.writes == next)
+                {
+                    L.guestOwed = false;
+                    s_leanCounts.superseded++;
+                }
+            ScaledCollect();
+        }
+
         // A texture about to be loaded again (its image rewritten): owed parts it holds run first.
         void ScaledTextureWrite(Texture& t)
         {
@@ -9593,6 +9604,9 @@ void main()
                     if (frontHost)
                         scaledWrite = false;
 #endif
+                    // Owed parts this one rewrites exactly (the same resolve, the next frame's): superseded now, before
+                    // its slots may be filled from guest memory (which would run them for nothing).
+                    ScaledSupersede(writes);
                     bool freshSlots = false;  // a page here had no current scaled copy before this
                     // Pages whose samples only a scaled texture holds (see
                     // below): their slots are filled from the 1x data too
@@ -15229,7 +15243,7 @@ void main()
             ScaledRangeValid(pc.base, frontBytes);
         // Its words at host resolution, current (see FrontHost): presented from them.
         FrontHost* frontHostCur = nullptr;
-        if (pc.tiled && !showTexture[0] && s_scaled.enabled && s_scaled.scale.Exact(width, height) && ScaledLeanOn())
+        if (pc.tiled && !showTexture[0] && s_scaled.enabled && s_scaled.scale.Exact(width, height))
             for (FrontHost& f : s_frontHosts)
                 if (f.image.image && f.base == pc.base && f.written && f.pitch == pc.pitch && f.endian == pc.endian && f.guestWidth == width &&
                     f.guestHeight == height && f.scale == s_scaled.scale && !writewatch::WrittenSince(f.rangeBase, f.rangeBytes, f.written))
