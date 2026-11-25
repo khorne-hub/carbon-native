@@ -221,6 +221,8 @@ float xmul(float a, float b)
             static constexpr uint8_t kNfInf = 1, kNfNan = 2, kNfAll = 3;
             bool smart = false;
             bool blockFetch = false;  // VertexFetchBlock() for this shader
+            std::vector<uint32_t> vfRecords;  // (fetch constant << 8) | stride of each vrec<N> in vfPrologue
+            std::string vfPrologue;
             bool unionMode = false;
             int condDepth = 0;
             bool flatProgram = false;
@@ -869,7 +871,20 @@ float xmul(float a, float b)
                         loadMem += std::format(" vm{0} = memLoad(vw + {0}u);", i);
                         loadRing += std::format(" vm{0} = g_ring[vr + {0}u];", i);
                     }
-                    Line("uint vw = (vbase & 0x1FFFFFFFu) >> 2, vr = vredirect(vbase);");
+                    // The record's start and its snapshot, once per vertex for each fetch constant and stride (the
+                    // index is the vertex's own: r0.x as it came in), at the start of runVertex (vfPrologue).
+                    const uint32_t key = (slot << 8) | full.stride();
+                    size_t rec = 0;
+                    while (rec < vfRecords.size() && vfRecords[rec] != key)
+                        rec++;
+                    if (rec == vfRecords.size())
+                    {
+                        vfRecords.push_back(key);
+                        vfPrologue += std::format("    uint vrec{0} = (fetchDword({1}u, {2}u) & 0xFFFFFFFCu) + uint(int(floor(r[0].x)) * {3}) * 4u;\n"
+                                                  "    uint vrw{0} = (vrec{0} & 0x1FFFFFFFu) >> 2, vrr{0} = vredirect(vrec{0});\n",
+                            rec, fetchSlot, sub * 2, int(full.stride()));
+                    }
+                    Line(std::format("uint vw = vrw{0} + {1}u, vr = vrr{0} == 0xFFFFFFFFu ? 0xFFFFFFFFu : vrr{0} + {1}u;", rec, int(op.offset())));
                     Line(decl + ";");
                     Line("if (vr == 0xFFFFFFFFu) { " + loadMem + " }");
                     Line("else { " + loadRing + " }");
@@ -1911,6 +1926,7 @@ void runVertex(uint logicalIndex)
     o_position = vec4(0.0, 0.0, 0.0, 1.0);
     r[0].x = float(fetchIndex(logicalIndex) + pc.indexOffset);
 )";
+            g += t.vfPrologue;
             g += t.body;
             g += R"(}
 
