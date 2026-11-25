@@ -146,6 +146,9 @@ namespace gpu::renderer
         }
         std::atomic<bool> s_spirv13{ false };  // Android port: shaders for a Vulkan 1.1 device
         bool s_decodeBC = false;  // Android port: no BC textures (or NFSMW_DECODE_BC=1): DXT decoded to RGBA8
+        // Android port, decoding DXT: DXT1 (BC1) decoded to 16-bit A1R5G5B5 instead of RGBA8, half the memory (its
+        // endpoints are 5:6:5 and its alpha one bit: green loses its lowest bit). NFSMW_DXT1_16=1/0.
+        bool s_dxt1Small = false;
         // Android port: a phone with less than 6 GB (the 4 GB ones, where the system closed the game in a race):
         // a mipmapped texture of 256 texels or more loads from its first mip, half the size and a quarter of the
         // memory (a race's decoded textures: ~580 MB -> ~200 MB). NFSMW_TEXTURE_DROP=0/1.
@@ -4714,7 +4717,8 @@ namespace gpu::renderer
             if (s_decodeBC)
                 switch (f)
                 {
-                case 18: out = { VK_FORMAT_R8G8B8A8_UNORM, 3, 4, 5 }; return true;
+                case 18: out = s_dxt1Small ? TextureFormatInfo{ VK_FORMAT_A1R5G5B5_UNORM_PACK16, 3, 4, 12 }
+                                           : TextureFormatInfo{ VK_FORMAT_R8G8B8A8_UNORM, 3, 4, 5 }; return true;
                 case 19: out = { VK_FORMAT_R8G8B8A8_UNORM, 4, 4, 6 }; return true;
                 case 20: out = { VK_FORMAT_R8G8B8A8_UNORM, 4, 4, 7 }; return true;
                 case 49: out = { VK_FORMAT_R8G8B8A8_UNORM, 4, 4, 8 }; return true;
@@ -5126,6 +5130,24 @@ void decodeBlock(uint gx, uint gy)
     uint a = addr(gx, gy);
     uint w0 = word(a), w1 = word(a + 4u), w2 = 0u, w3 = 0u;
     if (p.bpbLog2 == 4u) { w2 = word(a + 8u); w3 = word(a + 12u); }
+    if (p.convert == 12u)
+    {
+        // BC1 to A1R5G5B5, two texels a word.
+        uint base16 = p.dstWord + gy * 4u * p.dstRowWords + gx * 2u;
+        for (uint i = 0u; i < 16u; i += 2u)
+        {
+            uint pair = 0u;
+            for (uint k = 0u; k < 2u; k++)
+            {
+                uvec4 c = bcUnpack(bcColor(w0, w1, i + k, false));
+                uint t = (c.w >= 128u ? 0x8000u : 0u) | (((c.x * 31u + 127u) / 255u) << 10) | (((c.y * 31u + 127u) / 255u) << 5) |
+                    ((c.z * 31u + 127u) / 255u);
+                pair |= t << (16u * k);
+            }
+            o_mem[base16 + (i >> 2) * p.dstRowWords + ((i & 3u) >> 1)] = pair;
+        }
+        return;
+    }
     uint base = p.dstWord + gy * 4u * p.dstRowWords + gx * 4u;
     for (uint i = 0u; i < 16u; i++)
     {
@@ -6050,7 +6072,7 @@ void main()
                     uint32_t rowWords, rowTexels;
                     if (decode)
                     {
-                        rowWords = bw * 4;
+                        rowWords = fi.convert == 12 ? bw * 2 : bw * 4;  // (12: 16-bit texels, two a word)
                         rowTexels = bw * 4;
                     }
                     else if (fi.convert != 0 || fi.bpbLog2 >= 2)
@@ -6190,7 +6212,7 @@ void main()
                         uint32_t levelRowWords, levelRowTexels;
                         if (decode)
                         {
-                            levelRowWords = lbw * 4;
+                            levelRowWords = fi.convert == 12 ? lbw * 2 : lbw * 4;
                             levelRowTexels = lbw * 4;
                         }
                         else if (fi.convert != 0 || fi.bpbLog2 >= 2)
@@ -12515,6 +12537,22 @@ void main()
 
         void EvictTextures(uint64_t frame)
         {
+            if (frame % 1800 == 0 && !s_textures.empty())
+            {
+                // Once a minute or so: the cache's images by how they load (DXT decoded to RGBA8 where the GPU has
+                // no BC: the most memory a texel), to see what a smaller form would save.
+                uint64_t bytes[4] = {};
+                uint32_t counts[4] = {};
+                for (const auto& [key, t] : s_textures)
+                {
+                    const uint32_t k = t->convert == 5 || t->convert == 12 ? 0 : t->convert >= 6 && t->convert <= 8 ? 1 : t->convert >= 1 && t->convert <= 3 ? 2 : 3;
+                    bytes[k] += t->image.bytes;
+                    counts[k]++;
+                }
+                fprintf(stderr, "[renderer] textures cached: DXT1 decoded %.1f MB in %u, DXT3/5/DXN decoded %.1f MB in %u, "
+                    "16-bit expanded %.1f MB in %u, as stored %.1f MB in %u\n", double(bytes[0]) / 1048576.0, counts[0],
+                    double(bytes[1]) / 1048576.0, counts[1], double(bytes[2]) / 1048576.0, counts[2], double(bytes[3]) / 1048576.0, counts[3]);
+            }
             if (!s_evictFrames)
                 return;
             if (!s_evicted.empty())
@@ -12917,6 +12955,15 @@ void main()
             const char* force = std::getenv("NFSMW_DECODE_BC");
             const bool hasBC = features.textureCompressionBC && (bc1.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
             s_decodeBC = !hasBC || (force && force[0] == '1');
+            if (const char* v = std::getenv("NFSMW_DXT1_16"); v && v[0] == '1' && s_decodeBC)
+            {
+                VkFormatProperties p16{};
+                vkGetPhysicalDeviceFormatProperties(s_vk->physical, VK_FORMAT_A1R5G5B5_UNORM_PACK16, &p16);
+                const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                    VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+                s_dxt1Small = (p16.optimalTilingFeatures & need) == need;
+                fprintf(stderr, "[renderer] DXT1 textures decoded to A1R5G5B5 (NFSMW_DXT1_16): %s\n", s_dxt1Small ? "yes" : "the GPU can't sample it");
+            }
 #ifdef __ANDROID__
             {
                 const double gb = double(sysconf(_SC_PHYS_PAGES)) * double(sysconf(_SC_PAGESIZE)) / double(1ull << 30);
