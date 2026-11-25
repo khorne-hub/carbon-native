@@ -145,8 +145,15 @@ namespace port
         return es ? Lang::Es : Lang::En;
     }
 
+    // NFSC_FPS=<target> (env.txt, measurements only): that Target FPS for this start, the saved choice untouched (written
+    // back as it was).
+    const int s_fpsEnv = [] { const char* v = std::getenv("NFSC_FPS"); return v ? std::atoi(v) : -2; }();
+    int s_fpsFile = 60;
+
     int PeekTargetFps()
     {
+        if (s_fpsEnv != -2)
+            return s_fpsEnv;
         if (s_loaded)
             return P().fps;
         std::ifstream in(File());
@@ -247,6 +254,12 @@ namespace port
                 n--;
         }
         fprintf(stderr, "[port] %s: %d values\n", File().string().c_str(), n);
+        s_fpsFile = p.fps;
+        if (s_fpsEnv != -2)
+        {
+            p.fps = s_fpsEnv;
+            fprintf(stderr, "[port] NFSC_FPS: target FPS %d for this start (the saved one, %d, kept)\n", s_fpsEnv, s_fpsFile);
+        }
         if (!p.pedalButtonsApplied)
         {
             // Once, on installs from before: the pedals were by depth (analog_pedals=1 by default); now buttons.
@@ -263,7 +276,7 @@ namespace port
         std::ostringstream o;
         static const char* steer[] = { "wheel", "buttons", "slider", "tilt" };
         o << "# nfsc-android: the port's options (the runtime's are in settings.toml)\n"
-          << "lang=" << (p.lang == Lang::En ? "en" : "es") << "\nfps=" << p.fps << "\nfps_counter=" << p.fpsCounter << "\nsustained=" << p.sustained << "\nkeep_on=" << p.keepOn
+          << "lang=" << (p.lang == Lang::En ? "en" : "es") << "\nfps=" << (s_fpsEnv != -2 && p.fps == s_fpsEnv ? s_fpsFile : p.fps) << "\nfps_counter=" << p.fpsCounter << "\nsustained=" << p.sustained << "\nkeep_on=" << p.keepOn
           << "\nlow_end=" << p.lowEnd << "\nlow_end_applied=" << p.lowEndApplied << "\nlow_end_linear_applied=" << p.lowEndLinearApplied << "\nscene_scale=" << p.sceneScale
           << "\ntouch=" << p.touch << "\nsteer=" << steer[int(p.steer)] << "\ntilt_range=" << p.tiltRange
           << "\ntilt_deadzone=" << p.tiltDeadzone << "\ntilt_center=" << p.tiltCenter << "\nsteer_smooth=" << p.steerSmooth

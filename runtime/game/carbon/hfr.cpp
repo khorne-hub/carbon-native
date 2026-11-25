@@ -27,7 +27,9 @@
 //     the game's frame clock, still releases one swap a step: the real one.
 // A frame that runs no world step (or several: a hitch) draws no in-between
 // picture; the load check (hfr_core.h LoadCheck) drops to an even 60 when
-// two pictures a step don't fit, and comes back.
+// two pictures a step don't fit, and comes back. On Android a rate the player
+// chose (Target FPS 90/120) is kept instead (s_fixedRate): no load check and
+// no thermal rule, only the cuts' short holds.
 //
 // NFSMW_HFR=1 (or Settings > Smooth Motion; on Android, a target above 60
 // in our frame-rate menu): on, where the hooks are connected. Diagnostics, as
@@ -49,6 +51,7 @@
 #include <cpu/guest_time.h>
 #include <video/presenter.h>
 #include <video/vblank_lock.h>
+#include <gpu/picture_kind.h>
 #ifdef __ANDROID__
 #include <kernel/heap.h>
 #include <port/port_adpf.h>
@@ -178,6 +181,12 @@ namespace
 
     core::LoadCheck s_load;
     constexpr int64_t kCutHoldNs = core::LoadCheck::kCutHoldNs;
+    // Android: the rate the player chose in our menu (90/120) is kept whatever the pictures cost or the phone's
+    // temperature (the owner: "si yo elijo 120 fps que corra siempre así"): no even 60 from the load check or the
+    // thermal rule; a GPU that can't keep up shows what it can, with in-between pictures always. The cuts (our settings
+    // open or just closed, a resume, a refresh grid measured anew) still hold them back for kCutHoldNs (2 s).
+    // NFSC_HFR_ADAPTIVE=1 (env.txt): the load check and the thermal rule as before (an A/B switch).
+    bool s_fixedRate = false;
 
     int64_t SteadyNs()
     {
@@ -226,6 +235,7 @@ namespace
     void BeginInBetween(uint8_t* base, float t)
     {
         WaitPlayed(base, true);
+        gpu::picture_kind::BetweenStarts();  // (the pictures before it have all been played, their swaps written)
         s_journal.Clear();
         s_savedCameras.clear();
         SavePerRender(base, s_journal);
@@ -281,10 +291,10 @@ namespace
             s_load.RequestSixty(kCutHoldNs, 2);
 #ifdef __ANDROID__
         // A hot phone (Android's thermal status severe or worse, or the 10 s forecast past the throttling point):
-        // an even 60 for 30 s at a time, so the in-between pictures don't keep it hot.
+        // an even 60 for 30 s at a time, so the in-between pictures don't keep it hot. Not at a chosen rate.
         const int thermal = port::adpf::ThermalStatus();
         const float headroom = port::adpf::ThermalHeadroom();
-        if (thermal >= 3 || headroom >= 1.0f)
+        if (!s_fixedRate && (thermal >= 3 || headroom >= 1.0f))
         {
             static int64_t logged = 0;
             const int64_t now = SteadyNs();
@@ -784,9 +794,20 @@ namespace hfr
         if (asked && !hc::kHooksReady)
             fprintf(stderr, "[hfr] Smooth Motion asked for, but NFS: Carbon's hooks aren't connected yet (game/carbon/hfr_carbon.h, "
                             "SB_CARBON_HFR_HOOKS): off, the game at 60 pictures a second\n");
+#ifdef __ANDROID__
         if (s_enabled)
         {
-            s_load.Configure({ s_loadCheck, !kApple, (s_liteSkip & ~s_forcedSkip) != 0 });
+            const char* adaptive = std::getenv("NFSC_HFR_ADAPTIVE");
+            s_fixedRate = !(adaptive && adaptive[0] == '1');
+            fprintf(stderr, "[hfr] %s\n", s_fixedRate ? "the chosen rate is kept: no going back to 60 for the load or the heat, only 2 s "
+                                                        "at a cut (NFSC_HFR_ADAPTIVE=1: adaptive as before)"
+                                                      : "adaptive (NFSC_HFR_ADAPTIVE=1): back to 60 while two pictures a step don't fit or "
+                                                        "the phone is hot");
+        }
+#endif
+        if (s_enabled)
+        {
+            s_load.Configure({ s_loadCheck, !kApple, (s_liteSkip & ~s_forcedSkip) != 0, s_fixedRate });
             fprintf(stderr, "[hfr] Smooth Motion (NFS: Carbon): each world step drawn as often as the display shows pictures between two "
                             "guest vblanks; in-between pictures leave out %s, and %s more while the load check finds them too heavy\n",
                 core::SkipNames(s_forcedSkip).c_str(), core::SkipNames(s_liteSkip & ~s_forcedSkip).c_str());
