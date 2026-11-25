@@ -216,6 +216,18 @@ if(TARGET NfsmwRecompFast)
     target_link_libraries(SpeedBreaker PRIVATE NfsmwRecompFast)
     target_compile_definitions(SpeedBreaker PRIVATE SB_FAST_REGS=1)
 endif()
+# Profile-guided optimization (SB_PGO, ../CMakeLists.txt): the runtime too; cpu/pgo.cpp writes an
+# instrumented build's profile.
+if(SB_PGO_COMPILE)
+    target_compile_options(SpeedBreaker PRIVATE ${SB_PGO_COMPILE})
+    target_link_options(SpeedBreaker PRIVATE ${SB_PGO_LINK})
+    if(SB_PGO STREQUAL "generate")
+        target_compile_definitions(SpeedBreaker PRIVATE SB_PGO_GENERATE=1)
+    endif()
+    if(SB_PGO_DEPENDS)
+        set_property(SOURCE ${RUNTIME_SOURCES} APPEND PROPERTY OBJECT_DEPENDS ${SB_PGO_DEPENDS})
+    endif()
+endif()
 # The hottest recompiled functions together (recomp/CMakeLists.txt).
 if(SB_HOT_ORDER_FILE)
     target_link_options(SpeedBreaker PRIVATE "LINKER:--symbol-ordering-file=${SB_HOT_ORDER_FILE}" "LINKER:--no-warn-symbol-ordering")

@@ -65,6 +65,13 @@ set(SB_RECOMP_OPT "" CACHE STRING "Optimization flag for the recompiled code onl
 if(SB_RECOMP_OPT)
     target_compile_options(NfsmwRecompLib PRIVATE ${SB_RECOMP_OPT})
 endif()
+# Profile-guided optimization (SB_PGO, ../CMakeLists.txt); a new profile rebuilds the code.
+if(SB_PGO_COMPILE)
+    target_compile_options(NfsmwRecompLib PRIVATE ${SB_PGO_COMPILE})
+    if(SB_PGO_DEPENDS)
+        set_property(SOURCE ${PPC_SOURCES} APPEND PROPERTY OBJECT_DEPENDS ${SB_PGO_DEPENDS})
+    endif()
+endif()
 
 # The hottest recompiled functions (config/carbon/hot_functions.txt, from
 # simpleperf on a Moto g06 and an Anbernic RG406V: the game's render, main and

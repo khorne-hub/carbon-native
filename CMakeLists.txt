@@ -155,6 +155,64 @@ if(APPLE AND NOT IOS)
     add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-Werror=unguarded-availability-new>")
 endif()
 
+# Profile-guided optimization of the recompiled code and the runtime
+# (scripts/pgo/pgo.sh). SB_PGO=generate: an instrumented build that writes
+# its profile while it runs (runtime/cpu/pgo.cpp). SB_PGO=<file>.profdata
+# (llvm-profdata merge of those runs): built with it, so each function's hot
+# blocks are laid out together, its never-run blocks split off into a section
+# of their own (SB_PGO_SPLIT) and the never-run functions in another, and the
+# hot functions ordered by their calls when linking (lld's call graph sort).
+# SB_PGO=<file>.afdo: the same from a sample profile. Empty (the
+# default): no profile, the build as before.
+set(SB_PGO "" CACHE STRING "Profile-guided optimization: empty (off), generate, or a .profdata / .afdo profile")
+option(SB_PGO_SPLIT "With a profile: each function's never-run blocks in a section of their own" ON)
+set(SB_PGO_COMPILE "")
+set(SB_PGO_LINK "")
+set(SB_PGO_DEPENDS "")
+if(SB_PGO AND SB_MSVC_FRONTEND)
+    message(FATAL_ERROR "SB_PGO: GCC-style clang only")
+elseif(SB_PGO STREQUAL "generate")
+    set(SB_PGO_COMPILE -fprofile-generate)
+    set(SB_PGO_LINK -fprofile-generate)
+    message(STATUS "PGO: instrumented build (writes a profile while it runs)")
+elseif(SB_PGO)
+    if(NOT EXISTS "${SB_PGO}")
+        message(FATAL_ERROR "SB_PGO: no profile at ${SB_PGO}")
+    endif()
+    if(SB_PGO MATCHES "\\.profdata$")
+        # The runtime's file-local functions are named after their source path in the profile: made in
+        # another checkout, it gets this one's (scripts/pgo/source_root.py).
+        set(_sb_pgo_file ${SB_PGO})
+        get_filename_component(_sb_cc_dir ${CMAKE_CXX_COMPILER} DIRECTORY)
+        find_program(SB_LLVM_PROFDATA NAMES llvm-profdata HINTS ${_sb_cc_dir} NO_DEFAULT_PATH)
+        find_package(Python3 COMPONENTS Interpreter)
+        if(SB_LLVM_PROFDATA AND Python3_Interpreter_FOUND)
+            execute_process(COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_SOURCE_DIR}/scripts/pgo/source_root.py
+                    ${SB_LLVM_PROFDATA} ${SB_PGO} ${CMAKE_BINARY_DIR}/pgo/profile.profdata ${CMAKE_SOURCE_DIR}
+                RESULT_VARIABLE _sb_pgo_r)
+            if(_sb_pgo_r EQUAL 0)
+                set(_sb_pgo_file ${CMAKE_BINARY_DIR}/pgo/profile.profdata)
+            endif()
+        endif()
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${SB_PGO})
+        set(SB_PGO_COMPILE "-fprofile-use=${_sb_pgo_file}")
+        set(SB_PGO_DEPENDS ${_sb_pgo_file})
+    else()
+        set(SB_PGO_COMPILE "-fprofile-sample-use=${SB_PGO}")
+        set(SB_PGO_DEPENDS ${SB_PGO})
+    endif()
+    # Functions the profile doesn't know (new or changed code) are built as without one.
+    list(APPEND SB_PGO_COMPILE -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-profile-instr-missing
+        -Wno-backend-plugin)
+    if(SB_PGO_SPLIT)
+        list(APPEND SB_PGO_COMPILE -fsplit-machine-functions)
+    endif()
+    # .text.split.* (the split-off blocks), .text.unlikely.* and .text.hot.* each in an output section of
+    # their own instead of beside the rest of their function.
+    set(SB_PGO_LINK "LINKER:-z,keep-text-section-prefix")
+    message(STATUS "PGO: built with the profile ${SB_PGO}")
+endif()
+
 add_subdirectory(recomp)
 add_subdirectory(runtime)
 
