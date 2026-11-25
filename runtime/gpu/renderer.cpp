@@ -876,6 +876,121 @@ namespace gpu::renderer
         const int s_profileEvery = [] { const char* v = std::getenv("NFSMW_PASS_PROFILE_EVERY"); return v ? std::atoi(v) : 0; }();
         VkQueryPool s_passQueries = VK_NULL_HANDLE;
         uint64_t s_frame = 0;
+        // NFSMW_COST_CYCLE=<mode>;<mode>;... (measurement, Android port): what draws cost, in the same run. The frames go
+        // in windows of NFSMW_COST_FRAMES (default 120, the [perf] line's) through these modes in turn (window w: mode
+        // w % n), each "-" (nothing changed) or <kind>:<hash>[,<hash>...] ("all" for every draw), a hash with a leading
+        // 'v' a vertex shader's, without it a pixel shader's; kinds: skip (the draws left out), flat (the empty pixel
+        // shader instead of theirs: the pixel shader's cost), trunc (triangle lists cut to their first triangle: the cost
+        // per draw), res (resolves of these guest sizes, "640x360" colour, "d1280x368" depth, left out as the mirror's: what
+        // their copies cost). E.g. "-;skip:9b7908b2f597f677;flat:9b7908b2f597f677;trunc:vb268c910a5aae6a2;res:640x360".
+        // [cost] at each switch.
+        namespace
+        {
+            struct CostMode
+            {
+                enum Kind { None, Skip, Flat, Trunc, Res } kind = None;
+                std::vector<uint64_t> vs, ps;
+                std::vector<uint32_t> res;  // Res: resolves of these guest sizes left out (w << 16 | h, bit 31: depth)
+                bool all = false;
+                std::string text;
+            };
+            uint32_t CostFrames()
+            {
+                static const uint32_t frames = [] { const char* v = std::getenv("NFSMW_COST_FRAMES"); return v ? std::max(1u, uint32_t(std::atoi(v))) : 120u; }();
+                return frames;
+            }
+            const std::vector<CostMode>& CostCycle()
+            {
+                static const std::vector<CostMode> modes = [] {
+                    std::vector<CostMode> out;
+                    const char* v = std::getenv("NFSMW_COST_CYCLE");
+                    if (!v)
+                        return out;
+                    std::string all = v;
+                    for (size_t at = 0; at <= all.size();)
+                    {
+                        size_t end = all.find(';', at);
+                        std::string m = all.substr(at, end == std::string::npos ? std::string::npos : end - at);
+                        at = end == std::string::npos ? all.size() + 1 : end + 1;
+                        CostMode mode;
+                        mode.text = m;
+                        const size_t colon = m.find(':');
+                        if (colon != std::string::npos)
+                        {
+                            const std::string kind = m.substr(0, colon);
+                            mode.kind = kind == "skip" ? CostMode::Skip : kind == "flat" ? CostMode::Flat : kind == "trunc" ? CostMode::Trunc
+                                : kind == "res" ? CostMode::Res : CostMode::None;
+                            for (size_t p = colon + 1; p < m.size();)
+                            {
+                                size_t e = m.find(',', p);
+                                std::string h = m.substr(p, e == std::string::npos ? std::string::npos : e - p);
+                                p = e == std::string::npos ? m.size() : e + 1;
+                                if (mode.kind == CostMode::Res)
+                                {
+                                    const bool depth = !h.empty() && h[0] == 'd';
+                                    unsigned w = 0, hh = 0;
+                                    if (std::sscanf(h.c_str() + (depth ? 1 : 0), "%ux%u", &w, &hh) == 2)
+                                        mode.res.push_back((depth ? 0x80000000u : 0u) | (w & 0x7FFF) << 16 | (hh & 0xFFFF));
+                                }
+                                else if (h == "all")
+                                    mode.all = true;
+                                else if (!h.empty() && h[0] == 'v')
+                                    mode.vs.push_back(std::strtoull(h.c_str() + 1, nullptr, 16));
+                                else if (!h.empty())
+                                    mode.ps.push_back(std::strtoull(h.c_str(), nullptr, 16));
+                            }
+                        }
+                        out.push_back(std::move(mode));
+                    }
+                    return out;
+                }();
+                return modes;
+            }
+            bool s_costScene = false;  // this frame is a racing scene's (Android: the menus are left alone, so scripts find their way)
+            const CostMode* CostModeNow()
+            {
+                const auto& cycle = CostCycle();
+                if (cycle.empty() || !s_costScene)
+                    return nullptr;
+                const CostMode& m = cycle[size_t(s_frame / CostFrames() % cycle.size())];
+                return m.kind == CostMode::None ? nullptr : &m;
+            }
+            void CostCycleSwap(uint64_t frame)
+            {
+                const auto& cycle = CostCycle();
+                if (cycle.empty())
+                    return;
+#ifdef __ANDROID__
+                s_costScene = port::touch::RacingScene();
+#else
+                s_costScene = true;
+#endif
+                if (frame % CostFrames() != 0)
+                    return;
+                const size_t k = size_t(frame / CostFrames() % cycle.size());
+                fprintf(stderr, "[cost] frames %llu-%llu: C%zu %s\n", (unsigned long long)frame, (unsigned long long)(frame + CostFrames() - 1), k,
+                    cycle[k].text.c_str());
+            }
+        }
+        // Android port (nfsc-gpu5): the lean copy (ScaledCopyDispatch: a scaled texture's texels, the front buffer's
+        // image at host resolution) as a draw into an R32_UINT view of the image as a colour attachment, not a compute
+        // dispatch storing through it: the same words (the same shader body), written by the colour output. On ARM's
+        // driver the front buffer's 1x resolve as a draw was ~3x faster than as a dispatch (FrontDirect, s_frontFragMode).
+        // NFSMW_LEAN_FRAG=1 on, =0 off, =alt in odd 120-frame windows (the images are made attachable while it isn't 0).
+        const int s_leanFragMode = [] {
+            const char* v = std::getenv("NFSMW_LEAN_FRAG");
+            return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+        }();
+        bool LeanFragOn() { return s_leanFragMode == 1 || (s_leanFragMode == 2 && s_frame / 120 % 2 == 1); }
+        // Android port (nfsc-gpu5): a lean copy whose words are the source's texels as they are (8_8_8_8 into an RGBA8
+        // texture, the same endianness both ways so the two swaps cancel, no exponent or red/blue swap) by the copy
+        // engine: vkCmdCopyImage from an RGBA8 target (the same bytes), vkCmdBlitImage from an RGBA16F one (its texels
+        // to 8 bits as the shader's packUnorm4x8 does). NFSMW_LEAN_BLIT=1 on, =0 off, =alt in odd 120-frame windows.
+        const int s_leanBlitMode = [] {
+            const char* v = std::getenv("NFSMW_LEAN_BLIT");
+            return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+        }();
+        bool LeanBlitOn() { return s_leanBlitMode == 1 || (s_leanBlitMode == 2 && s_frame / 120 % 2 == 1); }
         // The after-grade resolve (Resolve, NFSMW_SKIP_AFTERGRADE): the last one's destination and frame, whether
         // it was left out, and the last frame a draw read that texture right after one (LookupTexture).
         uint32_t s_afterGradeBase = 0;
@@ -2482,9 +2597,25 @@ namespace gpu::renderer
         // Mali's compiler can preload (its fast uniforms) instead of loading
         // through an index from the push constants at each read.
         // NFSMW_CONST_STATIC=0: as indexed from the push constants.
+        int s_constStaticOverride = -1;  // NFSMW_SHD_AB_CYCLE's :C<0/1> (-1: NFSMW_CONST_STATIC)
+        int s_psMediumpOverride = -1;    // NFSMW_SHD_AB_CYCLE's :M<0/1> (measurement)
+        bool UboSetNow();
+        std::string StaticConstantsBody(const std::string& g);
         std::string StaticConstants(const std::string& g)
         {
-            static const bool on = [] { const char* v = std::getenv("NFSMW_CONST_STATIC"); return !(v && v[0] == '0'); }();
+            std::string out = StaticConstantsBody(g);
+            if (UboSetNow())
+            {
+                static const char* const from = "layout(std140, set = 0, binding = 1) uniform XenosConstants";
+                if (const size_t at = out.find(from); at != std::string::npos)
+                    out.replace(at, std::strlen(from), "layout(std140, set = 2, binding = 0) uniform XenosConstants");
+            }
+            return out;
+        }
+        std::string StaticConstantsBody(const std::string& g)
+        {
+            static const bool env = [] { const char* v = std::getenv("NFSMW_CONST_STATIC"); return !(v && v[0] == '0'); }();
+            const bool on = s_constStaticOverride < 0 ? env : s_constStaticOverride != 0;
             if (!on)
                 return g;
             std::string out = g;
@@ -2498,9 +2629,11 @@ namespace gpu::renderer
         // Android port (measurement, NFSMW_HAND_VS=1): vertex shaders written by hand by hash, their runVertex()
         // in place of the translated one (same arithmetic in the same order: the image is the same).
         // vs_b268c910a5aae6a2 is the world while driving in Main Street (IDI_WORLD_FX).
+        int s_handVsOverride = -1;  // NFSMW_SHD_AB_CYCLE's :V<0/1> (-1: NFSMW_HAND_VS)
         std::string HandVertex(uint64_t hash, const std::string& g)
         {
-            static const bool on = [] { const char* v = std::getenv("NFSMW_HAND_VS"); return v && v[0] == '1'; }();
+            static const bool env = [] { const char* v = std::getenv("NFSMW_HAND_VS"); return v && v[0] == '1'; }();
+            const bool on = s_handVsOverride < 0 ? env : s_handVsOverride != 0;
             if (!on || hash != 0xb268c910a5aae6a2ull)
                 return g;
             static const char* const kB268 = R"(void runVertex(uint logicalIndex)
@@ -2776,7 +2909,13 @@ namespace gpu::renderer
                         : "the 16-tap blur with its taps fetched where used");
             }
 #endif
-            auto spirv = CompileGlsl(StaticConstants(glsl.empty() ? ps.info.glsl : glsl), GLSLANG_STAGE_FRAGMENT, log, preamble);
+            std::string psSource = StaticConstants(glsl.empty() ? ps.info.glsl : glsl);
+            // NFSMW_SHD_AB_CYCLE's :M1 (measurement: what half precision would save, NOT the same image): every float of
+            // the pixel shaders mediump (RelaxedPrecision).
+            if (s_psMediumpOverride > 0)
+                if (const size_t at = psSource.find("\nlayout("); at != std::string::npos)
+                    psSource.insert(at + 1, "precision mediump float;\n");
+            auto spirv = CompileGlsl(psSource, GLSLANG_STAGE_FRAGMENT, log, preamble);
             VkShaderModule module = VK_NULL_HANDLE;
             if (spirv.empty())
                 fprintf(stderr, "[renderer] ps_%016llx (variant %x): GLSL compile failed:\n%s\n",
@@ -2792,6 +2931,18 @@ namespace gpu::renderer
         // set 1 = the textures a shader pair uses (push descriptors).
 
         VkDescriptorSetLayout s_set0Layout = VK_NULL_HANDLE;
+        // Android port (nfsc-gpu5, measurement): the constants' uniform buffer also alone in a set 2, so a draw whose
+        // constants moved binds only that one (dynamic offset) and set 0 (guest memory and the ring) stays bound.
+        // NFSMW_UBO_SET=1 (or NFSMW_SHD_AB_CYCLE's :U1): the shaders read their constants from set 2.
+        VkDescriptorSetLayout s_set2Layout = VK_NULL_HANDLE;
+        VkDescriptorPool s_set2Pool = VK_NULL_HANDLE;
+        VkDescriptorSet s_set2 = VK_NULL_HANDLE;
+        int s_uboSetOverride = -1;
+        bool UboSetNow()
+        {
+            static const bool env = [] { const char* v = std::getenv("NFSMW_UBO_SET"); return v && v[0] == '1'; }();
+            return s_set2 != VK_NULL_HANDLE && (s_uboSetOverride < 0 ? env : s_uboSetOverride != 0);
+        }
         VkDescriptorPool s_descriptorPool = VK_NULL_HANDLE;
         VkDescriptorSet s_set0 = VK_NULL_HANDLE;
 #ifdef _WIN32
@@ -2875,10 +3026,10 @@ namespace gpu::renderer
             dslci.bindingCount = uint32_t(bindings.size());
             dslci.pBindings = bindings.data();
             Check(pushfb::CreateDescriptorSetLayout(s_dev, &dslci, nullptr, &slot->set), "vkCreateDescriptorSetLayout(textures)");
-            VkDescriptorSetLayout sets[] = { s_set0Layout, slot->set };
+            VkDescriptorSetLayout sets[] = { s_set0Layout, slot->set, s_set2Layout };
             VkPushConstantRange range{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(DrawConstants) };
             VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
-            plci.setLayoutCount = 2;
+            plci.setLayoutCount = s_set2Layout ? 3 : 2;
             plci.pSetLayouts = sets;
             plci.pushConstantRangeCount = 1;
             plci.pPushConstantRanges = &range;
@@ -5367,6 +5518,7 @@ void main()
             // The same, a 2D view of each layer: [0] is storeView, and a
             // direct cube (NFSMW_DIRECT_CUBE) has one per face.
             VkImageView storeViews[6] = {};
+            bool attachable = false;  // scaled: storeView is a colour attachment too (s_leanFragMode, the lean copy as a draw)
             std::unordered_map<uint32_t, VkImageView> views;  // by swizzle
             // Sampled from this depth image instead of its own (a deferred
             // shadow resolve's source; see ShadowLend), while set.
@@ -6011,8 +6163,11 @@ void main()
                     // A cube's image and views are untried on some drivers
                     // (MoltenVK: 2D R32_UINT views of a cube's layers): one
                     // turned down is staged instead, below.
+                    t.attachable = scaled && !cube && s_leanFragMode != 0;  // (the lean copy as a draw: s_leanFragMode)
                     t.image = CreateImage(VK_IMAGE_TYPE_2D, fi.vk, { t.width, t.height, 1 }, layers,
-                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | (direct1x ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0),
+                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                            (direct1x || (scaled && !cube && s_leanBlitMode != 0) ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0) |
+                            (t.attachable ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0),
                         cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT,
                         VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | (cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0),
                         1, &list, &sampled, cube);
@@ -9860,7 +10015,8 @@ void main()
             {
                 // (Sampled as RGBA8 by the presenter with NFSMW_FRONT_VIEW: see FrontViewComponents.)
                 f->image = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, { w, h, 1 }, 1,
-                    VK_IMAGE_USAGE_STORAGE_BIT | (s_frontViewMode ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u), VK_IMAGE_VIEW_TYPE_2D,
+                    VK_IMAGE_USAGE_STORAGE_BIT | (s_frontViewMode ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u) |
+                        (s_leanFragMode ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u), VK_IMAGE_VIEW_TYPE_2D,
                     VK_IMAGE_ASPECT_COLOR_BIT, s_frontViewMode ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u, 1, nullptr, nullptr, true);
                 if (!f->image.image)
                 {
@@ -9884,22 +10040,265 @@ void main()
             f->frame = s_frame;
         }
 
+        // The lean copy as a draw (s_leanFragMode): kScaledCopyGlsl's body in a fragment shader, its word the colour.
+        const char* kLeanFragFs = R"(#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+layout(set = 0, binding = 0) uniform texture2D src;
+layout(push_constant) uniform P
+{
+    ivec2 origin;
+    uvec2 size;
+    uvec2 srcSize, dstSize;
+    uint format, endian, flags;
+    float expScale;
+    uint hostEndian, hostConvert;
+} p;
+layout(location = 0) out uint o;
+)" GLSL_SWAP_WORD_RESOLVE R"(
+uint unorm(float v, float m) { return uint(clamp(v, 0.0, 1.0) * m + 0.5); }
+)" GLSL_DEPTH24_PACK R"(
+uint pack32(vec4 c)
+{
+    switch (p.format)
+    {
+    case 6u: case 14u: return packUnorm4x8(c);
+    case 7u: return unorm(c.r, 1023.0) | (unorm(c.g, 1023.0) << 10) | (unorm(c.b, 1023.0) << 20) | (unorm(c.a, 3.0) << 30);
+    case 22u: case 23u: return packDepth24(c.r) << 8;
+    case 25u: return packSnorm2x16(c.rg);
+    case 31u: return packHalf2x16(c.rg);
+    case 33u: case 36u: return floatBitsToUint(c.r);
+    default: return packUnorm4x8(c);
+    }
+}
+void main()
+{
+    ivec2 h = ivec2(gl_FragCoord.xy);
+    vec4 v = texelFetch(src, clamp(h, ivec2(0), ivec2(p.srcSize) - 1), 0);
+    if ((p.flags & 2u) == 0u)
+    {
+        v *= p.expScale;
+        if ((p.flags & 1u) != 0u) v = v.bgra;
+    }
+    uint w = swapWord(swapWord(pack32(v), p.endian), p.hostEndian);
+    if (p.hostConvert == 4u)
+        w = floatBitsToUint(float(w >> 8) / 16777215.0);
+    o = w;
+}
+)";
+        VkPipeline s_leanFragPipeline = VK_NULL_HANDLE;
+        VkPipelineLayout s_leanFragLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout s_leanFragSetLayout = VK_NULL_HANDLE;
+        bool s_leanFragFailed = false;
+        uint64_t s_leanFragDraws = 0;
+        bool EnsureLeanFragPipeline()
+        {
+            if (s_leanFragPipeline || s_leanFragFailed)
+                return s_leanFragPipeline != VK_NULL_HANDLE;
+            s_leanFragFailed = true;
+            std::string log;
+            auto vs = CompileGlsl(kFrontFragVs, GLSLANG_STAGE_VERTEX, log, "");
+            auto fs = CompileGlsl(kLeanFragFs, GLSLANG_STAGE_FRAGMENT, log, "");
+            if (vs.empty() || fs.empty())
+            {
+                fprintf(stderr, "[renderer] lean copies as a draw: shaders failed (off):\n%s\n", log.c_str());
+                return false;
+            }
+            VkDescriptorSetLayoutBinding b{ 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+            VkDescriptorSetLayoutCreateInfo dslci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+            dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+            dslci.bindingCount = 1;
+            dslci.pBindings = &b;
+            Check(pushfb::CreateDescriptorSetLayout(s_dev, &dslci, nullptr, &s_leanFragSetLayout), "lean frag set layout");
+            VkPushConstantRange range{ VK_SHADER_STAGE_FRAGMENT_BIT, 0, uint32_t(sizeof(ScaledCopyConstants)) };
+            VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+            plci.setLayoutCount = 1;
+            plci.pSetLayouts = &s_leanFragSetLayout;
+            plci.pushConstantRangeCount = 1;
+            plci.pPushConstantRanges = &range;
+            Check(pushfb::CreatePipelineLayout(s_dev, &plci, nullptr, &s_leanFragLayout), "lean frag pipeline layout");
+            VkShaderModule vm = CreateModule(vs), fm = CreateModule(fs);
+            VkPipelineShaderStageCreateInfo stages[2] = {
+                { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vm, "main", nullptr },
+                { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fm, "main", nullptr },
+            };
+            VkPipelineVertexInputStateCreateInfo vi{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+            VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+            ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            VkPipelineViewportStateCreateInfo vp{ VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+            vp.viewportCount = 1;
+            vp.scissorCount = 1;
+            VkPipelineRasterizationStateCreateInfo rs{ VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+            rs.polygonMode = VK_POLYGON_MODE_FILL;
+            rs.cullMode = VK_CULL_MODE_NONE;
+            rs.lineWidth = 1.0f;
+            VkPipelineMultisampleStateCreateInfo ms{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+            ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+            VkPipelineDepthStencilStateCreateInfo dss{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+            VkPipelineColorBlendAttachmentState att{};
+            att.colorWriteMask = 0xF;
+            VkPipelineColorBlendStateCreateInfo cb{ VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+            cb.attachmentCount = 1;
+            cb.pAttachments = &att;
+            VkDynamicState dyn[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+            VkPipelineDynamicStateCreateInfo ds{ VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+            ds.dynamicStateCount = 2;
+            ds.pDynamicStates = dyn;
+            const VkFormat format = VK_FORMAT_R32_UINT;
+            VkPipelineRenderingCreateInfoKHR rci{ VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
+            rci.colorAttachmentCount = 1;
+            rci.pColorAttachmentFormats = &format;
+            VkGraphicsPipelineCreateInfo gpci{ VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+            gpci.pNext = &rci;
+            gpci.stageCount = 2;
+            gpci.pStages = stages;
+            gpci.pVertexInputState = &vi;
+            gpci.pInputAssemblyState = &ia;
+            gpci.pViewportState = &vp;
+            gpci.pRasterizationState = &rs;
+            gpci.pMultisampleState = &ms;
+            gpci.pDepthStencilState = &dss;
+            gpci.pColorBlendState = &cb;
+            gpci.pDynamicState = &ds;
+            gpci.layout = s_leanFragLayout;
+            VkResult r;
+            {
+                DriverLock driver;
+                r = vkCreateGraphicsPipelines(s_dev, s_pipelineCache, 1, &gpci, nullptr, &s_leanFragPipeline);
+            }
+            vkDestroyShaderModule(s_dev, vm, nullptr);
+            vkDestroyShaderModule(s_dev, fm, nullptr);
+            if (r != VK_SUCCESS)
+            {
+                s_leanFragPipeline = VK_NULL_HANDLE;
+                fprintf(stderr, "[renderer] lean copies as a draw: no pipeline (%d, off)\n", int(r));
+                return false;
+            }
+            s_leanFragFailed = false;
+            fprintf(stderr, "[renderer] lean copies as a draw: on%s\n", s_leanFragMode == 2 ? " (NFSMW_LEAN_FRAG=alt)" : "");
+            return true;
+        }
+        // Records the lean copy `cc` into `storeView` (an attachable R32_UINT view, dstWidth x dstHeight) as a draw.
+        bool LeanFragDraw(RenderTarget& source, VkImageView storeView, uint32_t dstWidth, uint32_t dstHeight, const ScaledCopyConstants& cc)
+        {
+            if (!EnsureLeanFragPipeline())
+                return false;
+            EndPass();
+            Begin();
+            VkRenderingAttachmentInfoKHR ca{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
+            ca.imageView = storeView;
+            ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ca.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // (every pixel of the area drawn)
+            ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            const VkRect2D area{ { cc.originX, cc.originY }, { cc.width, cc.height } };
+            VkRenderingInfoKHR ri{ VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
+            ri.renderArea = area;
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &ca;
+            dcr::BeginRendering(s_vk->cmdBeginRendering, s_cmd, &ri);
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_leanFragPipeline);
+            const VkViewport viewport{ 0.0f, 0.0f, float(dstWidth), float(dstHeight), 0.0f, 1.0f };
+            vkCmdSetViewport(s_cmd, 0, 1, &viewport);
+            vkCmdSetScissor(s_cmd, 0, 1, &area);
+            VkDescriptorImageInfo ii{ VK_NULL_HANDLE, source.sampleView, VK_IMAGE_LAYOUT_GENERAL };
+            VkWriteDescriptorSet w{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii,
+                nullptr, nullptr };
+            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_leanFragLayout, 0, 1, &w);
+            vkCmdPushConstants(s_cmd, s_leanFragLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(cc), &cc);
+            vkCmdDraw(s_cmd, 3, 1, 0, 0);
+            dcr::EndRendering(s_vk->cmdEndRendering, s_cmd);
+            s_stateEpoch++;  // (the graphics state bound here isn't the draws')
+            // Its colour writes before what reads the texture (the caller's ResolveBarrier keeps the vertex stages' part).
+            NarrowBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+            if (s_leanFragDraws++ == 0)
+                fprintf(stderr, "[renderer] lean copies as a draw: the first %ux%u at %d,%d\n", cc.width, cc.height, cc.originX, cc.originY);
+            return true;
+        }
+
         // The lean copy: `source`'s host pixels of guest rectangle r (+ the tile shift) into `t` at the same host
         // coordinates (`verify`: compared with what `t` holds instead, see s_leanVerify).
         void ScaledLeanDispatch(RenderTarget& source, Texture& t, const ResolveConstants& rc, const Rect& r, int32_t shiftX, int32_t shiftY,
             bool verify = false);
         void ScaledCopyDispatch(RenderTarget& source, VkImageView storeView, uint32_t dstWidth, uint32_t dstHeight, uint32_t guestWidth,
             uint32_t guestHeight, uint32_t hostEndian, uint32_t hostConvert, const ResolveConstants& rc, const Rect& r, int32_t shiftX,
-            int32_t shiftY, bool verify);
+            int32_t shiftY, bool verify, bool attachable = false);
+        uint64_t s_leanBlits = 0, s_leanBlitMisses = 0;
+        // The lean copy by the copy engine when its words are the source's texels as they are (s_leanBlitMode); false: not.
+        bool LeanBlit(RenderTarget& source, Texture& t, const ResolveConstants& rc, const Rect& r, int32_t shiftX, int32_t shiftY)
+        {
+            const bool rgba8 = source.vkFormat == VK_FORMAT_R8G8B8A8_UNORM, half = source.vkFormat == VK_FORMAT_R16G16B16A16_SFLOAT;
+            const bool raw = (rc.flags & 2u) != 0u || (rc.expScale == 1.0f && (rc.flags & 1u) == 0u);
+            const bool eligible = t.scaled && !t.cube && t.format == VK_FORMAT_R8G8B8A8_UNORM && (rc.format == 6u || rc.format == 14u) &&
+                t.convert == 0u && rc.endian == t.endian && raw && (rgba8 || half) && t.image.image && source.image.image;
+            {
+                const uint64_t key = (0x5Bull << 56) | uint64_t(eligible) << 40 | uint64_t(source.vkFormat & 0xFF) << 32 |
+                    uint64_t(t.format & 0xFF) << 24 | uint64_t(rc.format & 0xFF) << 16 | uint64_t(rc.endian & 3) << 12 |
+                    uint64_t(t.endian & 3) << 8 | uint64_t(t.convert & 0xF) << 4 | uint64_t(rc.flags & 3) << 2 | uint64_t(rc.expScale == 1.0f);
+                LogOnce(key, "lean copies by the copy engine (NFSMW_LEAN_BLIT): %s: source format %d, texture format %d, guest format %u, "
+                    "endian %u/%u, convert %u, flags %u, exponent scale %g", eligible ? "yes" : "no", int(source.vkFormat), int(t.format),
+                    rc.format, rc.endian, t.endian, t.convert, rc.flags & 3u, rc.expScale);
+            }
+            if (!eligible)
+            {
+                s_leanBlitMisses++;
+                return false;
+            }
+            const int32_t x0 = source.scale.x.EdgeAt(r.x0 + shiftX), y0 = source.scale.y.EdgeAt(r.y0 + shiftY);
+            const int32_t x1 = std::min({ source.scale.x.EdgeAt(r.x1 + shiftX), source.scale.x.EdgeAt(int32_t(t.guestWidth)), int32_t(t.width) });
+            const int32_t y1 = std::min({ source.scale.y.EdgeAt(r.y1 + shiftY), source.scale.y.EdgeAt(int32_t(t.guestHeight)), int32_t(t.height) });
+            if (x1 <= x0 || y1 <= y0)
+                return true;
+            if (x0 < 0 || y0 < 0 || uint32_t(x1) > source.width || uint32_t(y1) > source.height)
+            {
+                s_leanBlitMisses++;
+                return false;  // (the dispatch clamps its reads to the source's edge)
+            }
+            EndPass();
+            Begin();
+            if (rgba8)
+            {
+                VkImageCopy c{};
+                c.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                c.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                c.srcOffset = { x0, y0, 0 };
+                c.dstOffset = { x0, y0, 0 };
+                c.extent = { uint32_t(x1 - x0), uint32_t(y1 - y0), 1 };
+                vkCmdCopyImage(s_cmd, source.image.image, VK_IMAGE_LAYOUT_GENERAL, t.image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+            }
+            else
+            {
+                VkImageBlit b{};
+                b.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                b.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                b.srcOffsets[0] = { x0, y0, 0 };
+                b.srcOffsets[1] = { x1, y1, 1 };
+                b.dstOffsets[0] = { x0, y0, 0 };
+                b.dstOffsets[1] = { x1, y1, 1 };
+                vkCmdBlitImage(s_cmd, source.image.image, VK_IMAGE_LAYOUT_GENERAL, t.image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);
+            }
+            NarrowBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            s_leanBlits++;
+            return true;
+        }
         void ScaledLeanDispatch(RenderTarget& source, Texture& t, const ResolveConstants& rc, const Rect& r, int32_t shiftX, int32_t shiftY,
             bool verify)
         {
+            if (!verify && s_leanBlitMode && LeanBlitOn() && LeanBlit(source, t, rc, r, shiftX, shiftY))
+            {
+                // NFSMW_LEAN_BLIT_VERIFY=1: the dispatch's words compared with what the copy engine stored (the [renderer] lean
+                // scaled resolves: verify line).
+                static const bool blitVerify = [] { const char* v = std::getenv("NFSMW_LEAN_BLIT_VERIFY"); return v && v[0] == '1'; }();
+                if (blitVerify)
+                    ScaledCopyDispatch(source, t.storeView, t.width, t.height, t.guestWidth, t.guestHeight, t.endian, t.convert, rc, r, shiftX,
+                        shiftY, true, false);
+                return;
+            }
             ScaledCopyDispatch(source, t.storeView, t.width, t.height, t.guestWidth, t.guestHeight, t.endian, t.convert, rc, r, shiftX, shiftY,
-                verify);
+                verify, t.attachable);
         }
         void ScaledCopyDispatch(RenderTarget& source, VkImageView storeView, uint32_t dstWidth, uint32_t dstHeight, uint32_t guestWidth,
             uint32_t guestHeight, uint32_t hostEndian, uint32_t hostConvert, const ResolveConstants& rc, const Rect& r, int32_t shiftX,
-            int32_t shiftY, bool verify)
+            int32_t shiftY, bool verify, bool attachable)
         {
             if (verify && !s_leanVerifyPipeline)
             {
@@ -9942,6 +10341,16 @@ void main()
                 return;
             const ScaledCopyConstants cc{ x0, y0, uint32_t(x1 - x0), uint32_t(y1 - y0), source.width, source.height, dstWidth, dstHeight,
                 rc.format, rc.endian, rc.flags & 3u, rc.expScale, hostEndian, hostConvert };
+            if (attachable && !verify && LeanFragOn() && LeanFragDraw(source, storeView, dstWidth, dstHeight, cc))
+            {
+                // NFSMW_LEAN_FRAG_VERIFY=1: the dispatch's words compared with what the draw stored (the [renderer] lean
+                // scaled resolves: verify line).
+                static const bool fragVerify = [] { const char* v = std::getenv("NFSMW_LEAN_FRAG_VERIFY"); return v && v[0] == '1'; }();
+                if (fragVerify)
+                    ScaledCopyDispatch(source, storeView, dstWidth, dstHeight, guestWidth, guestHeight, hostEndian, hostConvert, rc, r, shiftX,
+                        shiftY, true, false);
+                return;
+            }
             VkDescriptorImageInfo ii{ VK_NULL_HANDLE, source.sampleView, VK_IMAGE_LAYOUT_GENERAL };
             VkDescriptorImageInfo hi{ VK_NULL_HANDLE, storeView, VK_IMAGE_LAYOUT_GENERAL };
             VkDescriptorBufferInfo bi{ s_leanVerifyBuffer, 0, 16 };
@@ -10096,6 +10505,11 @@ void main()
                 }
             }
 #endif
+            // NFSMW_COST_CYCLE res:<w>x<h>: this window's resolves of that size left out the same way (measurement).
+            if (const CostMode* cost = CostModeNow(); cost && cost->kind == CostMode::Res &&
+                std::find(cost->res.begin(), cost->res.end(), (depthSource ? 0x80000000u : 0u) | uint32_t(r.x1 - r.x0) << 16 | uint32_t(r.y1 - r.y0)) !=
+                    cost->res.end())
+                mirrorSkipped = true;
             if (mirrorSkipped || (!depthSource && pitch == kEnvPitch && r.x1 - r.x0 == 256 && r.y1 - r.y0 == 256 && s_envThrottle > 1))
             {
                 bool skipped = mirrorSkipped;
@@ -10956,7 +11370,8 @@ void main()
                         const bool timed = s_profiling && ProfileWorkBegin(std::format("resolve {}x{} src f{} p{} -> {:08X} f{} front at host resolution",
                             rc.width, rc.height, source->format, pitch, rc.destBase, format));
                         // The words as the pool would hold them (no texture endianness, no conversion).
-                        ScaledCopyDispatch(*source, f.image.view, f.width, f.height, f.guestWidth, f.guestHeight, 0u, 0u, rc, r, shiftX, shiftY, false);
+                        ScaledCopyDispatch(*source, f.image.view, f.width, f.height, f.guestWidth, f.guestHeight, 0u, 0u, rc, r, shiftX, shiftY, false,
+                            s_leanFragMode != 0);
                         ResolveBarrier(0, 0, 0);
                         ProfileWorkEnd(timed);
                         f.rangeBase = rangeBase;
@@ -12591,6 +13006,32 @@ void main()
                 { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_set0, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ring, nullptr },
             };
             vkUpdateDescriptorSets(s_dev, AddSharedParts(w, 3, s_set0), w, 0, nullptr);
+            // (Only when asked for: NFSMW_UBO_SET, or a :U mode in NFSMW_SHD_AB_CYCLE; else the layouts are as before.)
+            const char* uboSetEnv = std::getenv("NFSMW_UBO_SET");
+            const char* abCycleEnv = std::getenv("NFSMW_SHD_AB_CYCLE");
+            if ((uboSetEnv && uboSetEnv[0] == '1') || (abCycleEnv && std::strstr(abCycleEnv, ":U1")))
+            {
+                VkDescriptorSetLayoutBinding ub{ 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                    nullptr };
+                VkDescriptorSetLayoutCreateInfo ul{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+                ul.bindingCount = 1;
+                ul.pBindings = &ub;
+                Check(pushfb::CreateDescriptorSetLayout(s_dev, &ul, nullptr, &s_set2Layout), "set 2 layout");
+                VkDescriptorPoolSize us{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 };
+                VkDescriptorPoolCreateInfo up{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+                up.maxSets = 1;
+                up.poolSizeCount = 1;
+                up.pPoolSizes = &us;
+                Check(vkCreateDescriptorPool(s_dev, &up, nullptr, &s_set2Pool), "set 2 pool");
+                VkDescriptorSetAllocateInfo ua{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+                ua.descriptorPool = s_set2Pool;
+                ua.descriptorSetCount = 1;
+                ua.pSetLayouts = &s_set2Layout;
+                Check(vkAllocateDescriptorSets(s_dev, &ua, &s_set2), "set 2");
+                VkWriteDescriptorSet uw{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_set2, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+                    nullptr, &constants, nullptr };
+                vkUpdateDescriptorSets(s_dev, 1, &uw, 0, nullptr);
+            }
 #ifdef _WIN32
             // (See s_slotSet0.) The same bindings, the constants at each slot.
             VkDescriptorPoolSize slotSizes[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (s_splitMemory ? 5u : 2u) * kSlots },
@@ -13330,7 +13771,7 @@ void main()
         // NFSMW_SHD_AB_CYCLE=<mode>;<mode>;... (round 2): instead of the two, the windows go through these modes in turn,
         // each L<translator level>[:<NFSMW_HAND value>[:S<NFSMW_SCALAR_REGS value>]] (e.g. "L1;L2:0;L2:9b7908b2f597f677;L2;
         // L2::S3"), one generation each.
-        struct AbMode { int level; std::string hand; int scalar; int quads; };
+        struct AbMode { int level; std::string hand; int scalar; int quads; int handVs = -1; int constStatic = -1; int uboSet = -1; int mediump = -1; };
         const std::vector<AbMode>& ShaderAbCycle()
         {
             static const std::vector<AbMode> modes = [] {
@@ -13347,7 +13788,7 @@ void main()
                         {
                             const size_t colon = m.find(':');
                             std::string hand = colon == std::string::npos ? std::string() : m.substr(colon + 1);
-                            int scalar = -1, quads = -1;
+                            int scalar = -1, quads = -1, handVs = -1, constStatic = -1, uboSet = -1, mediump = -1;
                             if (const size_t c2 = hand.find(':'); c2 != std::string::npos)
                             {
                                 for (size_t at = c2; at != std::string::npos && at + 2 <= hand.size(); at = hand.find(':', at + 1))
@@ -13356,10 +13797,18 @@ void main()
                                         scalar = std::clamp(std::atoi(hand.c_str() + at + 2), 0, 3);
                                     else if (hand[at + 1] == 'Q')
                                         quads = std::atoi(hand.c_str() + at + 2) != 0;
+                                    else if (hand[at + 1] == 'V')
+                                        handVs = std::atoi(hand.c_str() + at + 2) != 0;
+                                    else if (hand[at + 1] == 'C')
+                                        constStatic = std::atoi(hand.c_str() + at + 2) != 0;
+                                    else if (hand[at + 1] == 'U')
+                                        uboSet = std::atoi(hand.c_str() + at + 2) != 0;
+                                    else if (hand[at + 1] == 'M')
+                                        mediump = std::atoi(hand.c_str() + at + 2) != 0;
                                 }
                                 hand.resize(c2);
                             }
-                            out.push_back({ std::clamp(std::atoi(m.c_str() + 1), 0, 2), hand, scalar, quads });
+                            out.push_back({ std::clamp(std::atoi(m.c_str() + 1), 0, 2), hand, scalar, quads, handVs, constStatic, uboSet, mediump });
                         }
                     }
                 }
@@ -13784,6 +14233,19 @@ void main()
         }();
         if (!skipVs.empty() && std::find(skipVs.begin(), skipVs.end(), s_vs->hash) != skipVs.end())
             return;
+        // NFSMW_COST_CYCLE (measurement): this window's draws left out, cut to their first triangle, or with the empty
+        // pixel shader.
+        bool costTrunc = false;
+        if (const CostMode* cost = CostModeNow())
+        {
+            const bool hit = std::find(cost->vs.begin(), cost->vs.end(), s_vs->hash) != cost->vs.end() ||
+                std::find(cost->ps.begin(), cost->ps.end(), s_ps->hash) != cost->ps.end() || cost->all;
+            if (hit && cost->kind == CostMode::Skip)
+                return;
+            if (hit && cost->kind == CostMode::Flat)
+                s_ps = DepthOnlyPixelShader();
+            costTrunc = hit && cost->kind == CostMode::Trunc;
+        }
         uint32_t count = initiator.num_indices;
         if (count == 0)
             return;
@@ -14183,7 +14645,7 @@ void main()
                     }
                 return out;
             }();
-            if ((truncAll || (!trunc.empty() && std::find(trunc.begin(), trunc.end(), s_vs->hash) != trunc.end())) && vertexCount > 3 &&
+            if ((costTrunc || truncAll || (!trunc.empty() && std::find(trunc.begin(), trunc.end(), s_vs->hash) != trunc.end())) && vertexCount > 3 &&
                 topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && polygonal && (!truncAll || TruncRacing()))
                 vertexCount = 3;
         }
@@ -15660,6 +16122,8 @@ void main()
             float blend[4] = {}, bias[3] = {};
             uint32_t setOffset = ~0u;
             VkPipelineLayout textureLayout = VK_NULL_HANDLE;
+            VkPipelineLayout uboLayout = VK_NULL_HANDLE;  // (UboSetNow: set 2's)
+            bool set0Static = false;
             uint32_t textureCount = ~0u;
             VkDescriptorImageInfo textures[96];
             DrawConstants pc{};
@@ -15750,10 +16214,29 @@ void main()
         }
 #else
         uint32_t dynamicOffset = uint32_t(constantsOffset);
-        if (fresh || bound.setOffset != dynamicOffset)
+        if (UboSetNow())
+        {
+            // Set 0 once (its constants binding unused: offset 0), the constants' set 2 when they move or the layout
+            // changes (a different set 1 before it disturbs it).
+            if (fresh || !bound.set0Static)
+            {
+                const uint32_t zero = 0;
+                vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 0, 1, &s_set0, 1, &zero);
+                bound.set0Static = true;
+                bound.uboLayout = VK_NULL_HANDLE;
+            }
+            if (fresh || bound.setOffset != dynamicOffset || bound.uboLayout != layout.pipeline)
+            {
+                vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 2, 1, &s_set2, 1, &dynamicOffset);
+                bound.setOffset = dynamicOffset;
+                bound.uboLayout = layout.pipeline;
+            }
+        }
+        else if (fresh || bound.setOffset != dynamicOffset || bound.set0Static)
         {
             vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 0, 1, &s_set0, 1, &dynamicOffset);
             bound.setOffset = dynamicOffset;
+            bound.set0Static = false;
         }
 #endif
 
@@ -15806,8 +16289,15 @@ void main()
             // 1000). Each submit costs the CP ~20 us on RADV plus a pass
             // restart; every 128 draws was ~25 submits a frame in races.
             static const int64_t starveUs = [] { const char* v = std::getenv("NFSMW_STARVE_SUBMIT_US"); return v ? int64_t(std::atoll(v)) : 1000; }();
+            // NFSMW_STARVE_MIDPASS=0 (measurement): not inside an open pass (on a tile GPU a submit there ends the pass:
+            // its targets stored and loaded again); =alt: not inside one in odd 120-frame windows.
+            static const int starveMidPass = [] {
+                const char* v = std::getenv("NFSMW_STARVE_MIDPASS");
+                return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
+            }();
+            const bool starveHere = !s_passActive || starveMidPass == 1 || (starveMidPass == 2 && s_frame / 120 % 2 == 0);
             bool submit = writewatch::g_submitRequested.exchange(false);
-            if (!submit && std::chrono::steady_clock::now() - s_recordStart >= std::chrono::microseconds(starveUs))
+            if (!submit && starveHere && std::chrono::steady_clock::now() - s_recordStart >= std::chrono::microseconds(starveUs))
             {
                 std::lock_guard lock(s_submitMutex);
                 submit = s_inFlight.size() < 2;
@@ -16755,9 +17245,14 @@ void main()
                 gpu::SetHandOverride(cycle[k].hand);
                 gpu::SetScalarRegistersOverride(cycle[k].scalar);
                 gpu::SetVertexFetchQuadsOverride(cycle[k].quads);
+                s_handVsOverride = cycle[k].handVs;
+                s_constStaticOverride = cycle[k].constStatic;
+                s_uboSetOverride = cycle[k].uboSet;
+                s_psMediumpOverride = cycle[k].mediump;
                 RetranslateShaders(prev, k);
-                fprintf(stderr, "[shd-ab] frames %llu-%llu: M%u shaders (L%d:%s:S%d:Q%d)\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
-                    k, cycle[k].level, cycle[k].hand.c_str(), cycle[k].scalar, cycle[k].quads);
+                fprintf(stderr, "[shd-ab] frames %llu-%llu: M%u shaders (L%d:%s:S%d:Q%d:V%d:C%d:U%d:M%d)\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
+                    k, cycle[k].level, cycle[k].hand.c_str(), cycle[k].scalar, cycle[k].quads, cycle[k].handVs, cycle[k].constStatic, cycle[k].uboSet,
+                    cycle[k].mediump);
             }
             else
             {
@@ -16832,6 +17327,7 @@ void main()
             writewatch::SetWriterFrame(frame);
         }
         s_frame = frame;
+        CostCycleSwap(frame);
         s_envFace = 0;
         if (s_zpdOn)
             ZpdOnSwap(frame);
