@@ -22,10 +22,12 @@
 // it applies from the next start; each step is then drawn as often as the
 // display shows pictures between two guest vblanks: 2 at 120 Hz (the guest
 // vblank locked to every 2nd refresh, timed by the driver's reports,
-// VK_GOOGLE_display_timing), 1-2 at 90 Hz (its grid). Its load check goes back
-// to an even 60 while two pictures a step don't fit (judged as at 80 % of the
-// top clocks), and while the phone is hot (Android's thermal status). 144 isn't
-// offered (Smooth Motion doesn't pace it evenly).
+// VK_GOOGLE_display_timing), 1-2 at 90 Hz (its grid). The chosen rate is kept:
+// no going back to 60 for the load or the heat (the owner's call; only 2 s at a
+// cut: our settings, a resume, a new refresh grid); NFSC_HFR_ADAPTIVE=1 brings
+// back the load check (an even 60 while two pictures a step don't fit, judged
+// as at 80 % of the top clocks) and the thermal rule. Auto stays adaptive (60,
+// or 30 while hot). 144 isn't offered (Smooth Motion doesn't pace it evenly).
 #ifdef __ANDROID__
 #include "port.h"
 #include "port_fps.h"
@@ -50,7 +52,7 @@ namespace port::fps
     bool HighRateReady()
     {
         // Verified on the Galaxy S25 Ultra at 120 Hz (nfsc-g120, G120.md): the world at 60 steps, an in-between
-        // picture each, the load check back to 60 when they don't fit. NFSMW_HFR_CARBON=0: off (above 60 only asks
+        // picture each (kept at the chosen rate: game/carbon/hfr.cpp s_fixedRate). NFSMW_HFR_CARBON=0: off (above 60 only asks
         // the display for its rate, as before).
         const char* v = std::getenv("NFSMW_HFR_CARBON");
         return hfr::carbon::kHooksReady && !(v && v[0] == '0') && !SafeMode();
@@ -95,7 +97,7 @@ namespace port::fps
             settings::Set(settings::Id::VSync, vsync ? 1.0 : 0.0);
         // Smooth Motion above 60 (from the next start), where it is connected.
         const bool smooth = fps > 60 && HighRateReady();
-        if (settings::GetBool(settings::Id::SmoothMotion) != smooth)
+        if (settings::GetBool(settings::Id::SmoothMotion) != smooth && !std::getenv("NFSC_FPS"))  // (NFSC_FPS: settings.toml left as saved)
             settings::Set(settings::Id::SmoothMotion, smooth ? 1.0 : 0.0);
         // The display: the chosen rate (0: the fastest it has), or 60.
         const float hz = fps == 0 ? 1000.0f : fps > 60 ? float(fps) : 60.0f;

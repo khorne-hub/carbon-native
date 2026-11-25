@@ -13,6 +13,7 @@
 #endif
 #include <report/report.h>
 #include "command_processor.h"
+#include "picture_kind.h"
 
 void VdQueryVideoMode(XVIDEO_MODE* mode)
 {
@@ -146,6 +147,7 @@ void VdSwap(be<uint32_t>* buffer, be<uint32_t>* fetch, void* unk2, void* unk3, v
     // NFS: Carbon: the swap callback makes an in-between picture's swap immediate (game/carbon/hfr.cpp).
     hfr::carbon::NoteSwapRecorded(frontVirtual, between);
 #endif
+    gpu::picture_kind::SwapWritten();
     // On a grid that isn't a multiple of 60 Hz, also the refresh it is for.
     const int64_t target = hfr::PictureTarget();
     const uint32_t count = target ? 8 : between || own > 0.0f ? 6 : 4;
