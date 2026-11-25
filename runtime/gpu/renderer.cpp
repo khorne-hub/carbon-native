@@ -13006,6 +13006,10 @@ void main()
                 { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_set0, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ring, nullptr },
             };
             vkUpdateDescriptorSets(s_dev, AddSharedParts(w, 3, s_set0), w, 0, nullptr);
+            // (Only when asked for: NFSMW_UBO_SET, or a :U mode in NFSMW_SHD_AB_CYCLE; else the layouts are as before.)
+            const char* uboSetEnv = std::getenv("NFSMW_UBO_SET");
+            const char* abCycleEnv = std::getenv("NFSMW_SHD_AB_CYCLE");
+            if ((uboSetEnv && uboSetEnv[0] == '1') || (abCycleEnv && std::strstr(abCycleEnv, ":U1")))
             {
                 VkDescriptorSetLayoutBinding ub{ 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                     nullptr };
