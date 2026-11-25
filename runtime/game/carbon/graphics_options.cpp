@@ -361,6 +361,24 @@ namespace
     // NFSC_CAR_STATS=1: every 5 s, the cars' draws on PLAYER1 and how many were drawn (not culled).
     const bool s_carsGamePixelMin = [] { const char* v = std::getenv("NFSC_CAR_PIXELMIN"); return !(v && v[0] == '0'); }();
     const bool s_carStats = [] { const char* v = std::getenv("NFSC_CAR_STATS"); return v && v[0] == '1'; }();
+    // NFSC_CAR_STATS: the model each cop took on PLAYER1 (0 the whole one .. 4), from its size as the draw saw it.
+    uint64_t s_copModels[5] = {}, s_copModelsGame[5] = {};
+    int ModelOf(uint8_t* base, int32_t size)
+    {
+        // The draw's choice (0x825A4688): the whole model from 120 px (a literal), then the racing table's entries.
+        if (float(size) >= 120.0f)
+            return 0;
+        int lod = 0;
+        for (int i = 1; i < 4; i++)
+        {
+            const uint32_t w = PPC_LOAD_U32(kCarLod + i * 4);
+            float t;
+            std::memcpy(&t, &w, 4);
+            if (float(size) < t)
+                lod = i;
+        }
+        return lod + 1 > 4 ? 4 : lod + 1;
+    }
 
     void NoteCarDraw(uint8_t* base, uint32_t view, bool drawn, int usage)
     {
@@ -384,6 +402,14 @@ namespace
                 (unsigned long long)shownByUsage[0], (unsigned long long)shownByUsage[1], (unsigned long long)shownByUsage[2],
                 (unsigned long long)shownByUsage[3], (unsigned long long)byUsage[0], (unsigned long long)byUsage[1],
                 (unsigned long long)byUsage[2], (unsigned long long)byUsage[3]);
+            if (s_copModelsGame[0] + s_copModelsGame[1] + s_copModelsGame[2] + s_copModelsGame[3] + s_copModelsGame[4])
+                fprintf(stderr, "[detail] cops' models 0..4 (0 the whole one): taken %llu/%llu/%llu/%llu/%llu, the game's choice %llu/%llu/%llu/%llu/%llu\n",
+                    (unsigned long long)s_copModels[0], (unsigned long long)s_copModels[1], (unsigned long long)s_copModels[2],
+                    (unsigned long long)s_copModels[3], (unsigned long long)s_copModels[4], (unsigned long long)s_copModelsGame[0],
+                    (unsigned long long)s_copModelsGame[1], (unsigned long long)s_copModelsGame[2], (unsigned long long)s_copModelsGame[3],
+                    (unsigned long long)s_copModelsGame[4]);
+            for (int i = 0; i < 5; i++)
+                s_copModels[i] = s_copModelsGame[i] = 0;
             calls = shown = 0;
             for (int i = 0; i < 4; i++)
                 byUsage[i] = shownByUsage[i] = 0;
@@ -411,6 +437,7 @@ namespace
     // ones). While a cop is drawn its size comes back divided by this factor (never below what the draw culls at:
     // PixelMinSize + 10), so it takes each simpler model that much sooner: through the 3D resolution's scale where
     // it shows no more of it. The player's car and the rivals keep theirs; the culling doesn't change.
+    constexpr float kCopLodMax = 2.5f;
     float CopLodFactor()
     {
         static const float env = [] { const char* v = std::getenv("NFSC_COP_LOD"); return v ? float(std::atof(v)) : 0.0f; }();
@@ -418,11 +445,16 @@ namespace
             return s_copLodPoke;
         if (env > 0.0f)
             return env;
-        return 1.0f;
+        // Of factory in the low-end mode: by the 3D resolution (per axis), up to 2.5 (25 %: the Moto g06's Auto),
+        // 2 at 50 %; at full resolution (the Galaxy) the game's.
+        if (!port::LowEndActive())
+            return 1.0f;
+        return std::clamp(100.0f / float(std::max(port::SceneScalePercent(), 1)), 1.0f, kCopLodMax);
     }
 
-    // The factor GetPixelSize divides by on this thread (the car draw's), 0 none.
+    // The factor GetPixelSize divides by on this thread (the car draw's), 0 none; the car's usage while it is drawn.
     thread_local float t_carPixelScale = 0.0f;
+    thread_local int t_carUsage = -1;
 
     uint32_t CarsWithGamePixelMin(uint8_t* base, uint32_t view)
     {
@@ -503,6 +535,7 @@ PPC_FUNC(sub_825A4278)
     const uint32_t drawView = ctx.r4.u32;
     const int usage = CarUsage(base, ctx.r3.u32);
     const float copLod = usage == 1 ? CopLodFactor() : usage == 0 ? s_racerLodPoke : 0.0f;
+    t_carUsage = drawView == View(kPlayer1) ? usage : -1;
     if (copLod > 1.0f)
     {
         t_carPixelScale = copLod;
@@ -521,6 +554,7 @@ PPC_FUNC(sub_825A4278)
     else
         __imp__sub_825A4278(ctx, base);
     t_carPixelScale = 0.0f;
+    t_carUsage = -1;
     NoteCarDraw(base, drawView, ctx.r3.u32 != 0, usage);  // 0: culled (0x825A7270)
 #else
     __imp__sub_825A4278(ctx, base);
@@ -584,12 +618,14 @@ PPC_FUNC(sub_822C99A0)
     const float k = t_carPixelScale;
     const uint32_t view = ctx.r3.u32;
     __imp__sub_822C99A0(ctx, base);
-    if (k > 1.0f)
+    const int32_t size = ctx.r3.s32;
+    const int32_t keep = int32_t(PPC_LOAD_U32(view + 0x2C)) + 10;  // the draw culls below PixelMinSize (+10 in a case)
+    if (k > 1.0f && size > keep)
+        ctx.r3.u64 = uint64_t(uint32_t(std::max(keep, int32_t(float(size) / k))));
+    if (s_carStats && t_carUsage == 1 && size >= keep)
     {
-        const int32_t size = ctx.r3.s32;
-        const int32_t keep = int32_t(PPC_LOAD_U32(view + 0x2C)) + 10;  // the draw culls below PixelMinSize (+10 in a case)
-        if (size > keep)
-            ctx.r3.u64 = uint64_t(uint32_t(std::max(keep, int32_t(float(size) / k))));
+        s_copModelsGame[ModelOf(base, size)]++;
+        s_copModels[ModelOf(base, ctx.r3.s32)]++;
     }
 #else
     __imp__sub_822C99A0(ctx, base);
