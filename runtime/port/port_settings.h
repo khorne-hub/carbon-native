@@ -108,6 +108,9 @@ namespace port
     int SceneScaleAuto();
     const char* GpuName();
     void LoadPrefs();
+    // The frame-rate target in nfsc-port.ini (Prefs::fps), read without loading the rest: Smooth Motion is decided
+    // at launch (game/carbon/hfr.cpp hfr::Init), before port::Init loads the settings.
+    int PeekTargetFps();
     bool SavePrefs();
     std::filesystem::path DataDir();   // XDG_DATA_HOME/speedbreaker-carbon
     std::filesystem::path GameDir();   // NFSMW_GAME_DIR
