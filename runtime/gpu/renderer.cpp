@@ -5261,6 +5261,7 @@ void main()
             uint64_t loadedSequence = 0;  // writewatch::Current() when last loaded
             uint64_t checkedEpoch = ~0ull;  // writewatch::WriteEpoch() at the last validity check
             uint64_t usedSubmission = 0;    // s_submissionCounter when a draw last looked it up (HoistUpload)
+            uint64_t usedFrame = 0;         // s_frame when a draw last looked it up, the lookup cache's hits too (EvictTextures)
             bool uploaded = false;
             bool cube = false;
             bool volume = false;
@@ -5998,6 +5999,7 @@ void main()
             Texture& t = *slotRef;
             const uint64_t usedBefore = t.usedSubmission;  // (HoistUpload: not looked up before in this submission)
             t.usedSubmission = s_submissionCounter;
+            t.usedFrame = s_frame;
             {
                 // No page written anywhere since the last check: still valid
                 // (a draw binds ~7,500 textures a frame; writes are rare).
@@ -6373,6 +6375,7 @@ void main()
             if (state == TextureEntryState::kValid)
             {
                 c.hits++;
+                e.texture->usedFrame = s_frame;
                 if (s_textureVerify)
                     VerifyTexture(*e.texture, epoch);
                 if (!c.verify)
@@ -12490,6 +12493,76 @@ void main()
             DestroyImage(t.image);
         }
 
+        // Android with less than 6 GB (s_leanBlocks), or NFSMW_TEXTURE_EVICT=<seconds> (0: never): a texture no draw
+        // looked up for 45 s (at 30 fps: kept by frames) leaves the cache, and its image goes once the GPU is past the
+        // last submission that could use it. The cache kept every texture it ever loaded: the owner's 23-minute free
+        // roam on the Galaxy ended with 4,135 textures (524 MB, growing all the way), a Moto g06's had 143 MB after
+        // 2 minutes, on a phone where the system was already swapping the game out. One that is needed again is
+        // loaded again (from the GPU's copy of guest memory, as any other load). Not the ones another image lends to
+        // or that has a 3D-resolution copy, scaled ones or shadow maps.
+        const uint32_t s_evictFrames = [] {
+            if (const char* v = std::getenv("NFSMW_TEXTURE_EVICT"))
+                return uint32_t(std::max(0, std::atoi(v))) * 30u;
+            return s_leanBlocks ? 45u * 30u : 0u;
+        }();
+        struct EvictedTexture
+        {
+            std::unique_ptr<Texture> texture;
+            uint64_t submission;  // destroyed once this submission completed
+        };
+        std::vector<EvictedTexture> s_evicted;
+        uint64_t s_evictedTextures = 0, s_evictedBytes = 0;
+
+        void EvictTextures(uint64_t frame)
+        {
+            if (!s_evictFrames)
+                return;
+            if (!s_evicted.empty())
+            {
+                uint64_t completed;
+                {
+                    std::lock_guard lock(s_submitMutex);
+                    completed = s_completedSubmission;
+                }
+                std::erase_if(s_evicted, [&](EvictedTexture& e) {
+                    if (e.submission > completed)
+                        return false;
+                    DestroyTexture(*e.texture);
+                    return true;
+                });
+            }
+            if (frame % 150 != 0 || frame <= s_evictFrames)
+                return;
+            size_t count = 0;
+            uint64_t bytes = 0;
+            for (auto it = s_textures.begin(); it != s_textures.end();)
+            {
+                Texture& t = *it->second;
+                if (t.usedFrame + s_evictFrames >= frame || t.lend || t.low || t.scaled || t.shadowMap)
+                {
+                    ++it;
+                    continue;
+                }
+                // Out of the maps resolves store through now; the rest with the image.
+                if (auto d = s_directByBase.find(t.guestStart); d != s_directByBase.end() && d->second == &t)
+                    s_directByBase.erase(d);
+                if (auto d = s_directByStart.find(t.guestStart); d != s_directByStart.end() && d->second == &t)
+                    s_directByStart.erase(d);
+                bytes += t.image.bytes;
+                s_evicted.push_back({ std::move(it->second), s_submissionCounter });
+                it = s_textures.erase(it);
+                count++;
+            }
+            if (!count)
+                return;
+            s_textureCache->generation++;  // (lookups kept may name them)
+            s_evictedTextures += count;
+            s_evictedBytes += bytes;
+            fprintf(stderr, "[renderer] textures unused for %u frames left the cache: %zu (%.1f MB); %llu (%.0f MB) so far, %zu kept\n",
+                s_evictFrames, count, double(bytes) / 1048576.0, (unsigned long long)s_evictedTextures, double(s_evictedBytes) / 1048576.0,
+                s_textures.size());
+        }
+
         // Drops the cached textures `which` picks (the GPU idle); returns how many.
         template <typename Which>
         size_t DropTextures(Which which)
@@ -16388,6 +16461,7 @@ void main()
 
     void OnSwap(uint64_t frame)
     {
+        EvictTextures(frame);
         if (frame % 600 == 0 && s_hoistMode)
         {
             static uint64_t last = 0;
