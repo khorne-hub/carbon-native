@@ -41,13 +41,21 @@ namespace video
     // `hdrImage`/`hdrView`: the same picture in floats, above 1.0 where the
     // 8-bit one clipped (NFS: Carbon with an HDR display, gpu/renderer.cpp's
     // HdrSide), for the HDR composite's highlights; null otherwise.
+    // `components`: 0, the image is RGBA8 (its alpha taken as one); else it
+    // is viewed as RGBA8 with these components (VkComponentSwizzle r, g, b,
+    // a in bytes 0-3: gpu/renderer.cpp's front buffer words at host
+    // resolution, a mutable R32_UINT image).
     void SubmitFrontImage(VkImage image, uint32_t width, uint32_t height, uint32_t aspectWidth = 0, uint32_t aspectHeight = 0,
         float between = 0.0f, float shift = 0.0f, int64_t target = 0, VkImage hdrImage = VK_NULL_HANDLE,
-        VkImageView hdrView = VK_NULL_HANDLE);
+        VkImageView hdrView = VK_NULL_HANDLE, uint32_t components = 0);
 
     // Any thread: the swapchain is HDR (EDR or HDR10), so a float picture
     // given to SubmitFrontImage is used.
     bool HdrOutputActive();
+
+    // Any thread: the post-processing pass is made (it samples the renderer's
+    // images through views of its own: SubmitFrontImage's `components` need it).
+    bool PostProcessingReady();
 
     // Any thread: a display at a rate that isn't a whole multiple of 60 Hz
     // (90, 144, 165) whose presents land on a fixed refresh grid (the refresh
@@ -105,6 +113,9 @@ namespace video
     // shows a frame every other period, and each guest vblank is two world
     // steps: game/frame_time.cpp).
     int GuestVblankDivider();
+    // Development (Android's poke.txt, "set tone|ui N"; -2 leaves one as it is): the picture's tone pass forced
+    // (-1 or 1 the setting's, 0 none) and the UI left out (0) for measuring the pass.
+    void SetPresentDev(int tone, int ui);
     int64_t LastGuestVblank();
 
     // NFSMW_GPU_TIMING=1: GPU time of the post-processing of the game's

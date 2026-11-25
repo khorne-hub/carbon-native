@@ -68,6 +68,13 @@ namespace ui
     // Main thread: the same request from elsewhere (NFSMW_VIRTUAL_PAD's SHOT).
     void RequestShot();
 
+    // Main thread: the fingers on a touch screen now (its own touches: not a
+    // mouse's or a pen's), and how many landed in this touch (the last one
+    // once the screen is clear), as SDL's finger events tell, also while a
+    // press is held back for a three-finger tap.
+    int FingersDown();
+    int FingersThisTouch();
+
     // Main thread: every SDL event, before the game's input sees it. Opens
     // and closes the settings menu (keys, controller chord, three-finger
     // tap), and feeds the UI while it has input.

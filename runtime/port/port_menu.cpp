@@ -49,10 +49,8 @@ namespace port
         bool s_licenses = false;
         std::string s_licenseText;
         float s_scrollY = 0;
-        bool s_dragging = false;
         bool s_resetScroll = false;
         float s_pendingScroll = -1.0f;  // menu::OpenAt's
-        float s_scrollVel = 0.0f;       // the list's glide after a flick (points a second)
 
         // Changes wait for SAVE: the menu applies them at once (to see them: opacity, 3D resolution, brightness),
         // but writes nothing; CLOSE (or Back) with changes asks; Discard puts back what was saved.
@@ -628,21 +626,33 @@ namespace port
                       "objects a frame. Original: as on the console. Low looks almost the same and helps weak phones a lot. "
                       "Applies at once."));
                 Choice(L("Reflejos de los autos", "Car reflections"), &P().gameCarReflections, es ? carRefl : carReflEn, 4,
-                    L("Cuántas caras del cubo de reflejos de los autos dibuja el juego por cuadro: Originales las 6, Medios 2, "
-                      "Bajos 1, Mínimos 1 cada 2 cuadros. Las demás guardan su última imagen: los reflejos se actualizan más "
-                      "despacio, casi no se nota. Se aplica al instante.",
-                      "How many faces of the cars' reflection cube the game draws a frame: Original all 6, Medium 2, Low 1, "
-                      "Minimal 1 every 2 frames. The others keep their last picture: reflections update more slowly, hardly "
-                      "noticeable. Applies at once."));
-                int road = P().gameRoadReflection ? 1 : 0, mirror = P().gameMirror ? 1 : 0;
+                    L("Cuántas caras del cubo de reflejos de los autos dibuja el juego por cuadro: Originales las 6 (o 3, "
+                      "como la consola: ver abajo), Medios 2, Bajos 1, Mínimos 1 cada 2 cuadros. Las demás guardan su última "
+                      "imagen: los reflejos se actualizan más despacio, casi no se nota. Se aplica al instante.",
+                      "How many faces of the cars' reflection cube the game draws a frame: Original all 6 (or 3, as on the "
+                      "console: see below), Medium 2, Low 1, Minimal 1 every 2 frames. The others keep their last picture: "
+                      "reflections update more slowly, hardly noticeable. Applies at once."));
+                {
+                    int console = P().gameCarReflectionsConsole ? 1 : 0;
+                    ImGui::BeginDisabled(P().gameCarReflections != 3);
+                    if (Choice(L("Reflejos como la consola", "Reflections as on the console"), &console, es ? onOff : onOffEn, 2,
+                            L("Con Reflejos Originales: el juego dibuja 3 de las 6 caras del cubo en cada cuadro, así cada cara se "
+                              "renueva 30 veces por segundo, como en la Xbox 360 (allá el juego va a 30). La misma imagen; la GPU "
+                              "trabaja menos (en el Galaxy a 120 FPS: ~6 FPS más). Solo a 45 FPS o más. No: las 6 caras en cada "
+                              "cuadro. Se aplica al instante.",
+                              "With Original reflections: the game draws 3 of the cube's 6 faces each frame, so each face is renewed "
+                              "30 times a second, as on the Xbox 360 (the game runs at 30 there). The same picture; the GPU works "
+                              "less (on the Galaxy at 120 FPS: ~6 FPS more). Only at 45 FPS or more. Off: all 6 faces every frame. "
+                              "Applies at once.")))
+                        P().gameCarReflectionsConsole = console != 0;
+                    ImGui::EndDisabled();
+                }
+                int road = P().gameRoadReflection ? 1 : 0;
                 if (Choice(L("Reflejo del piso", "Road reflection"), &road, es ? onOff : onOffEn, 2,
                         L("El reflejo de la ciudad y las luces en el asfalto mojado. Se aplica al instante.",
                           "The city's and the lights' reflection on the wet asphalt. Applies at once.")))
                     P().gameRoadReflection = road != 0;
-                if (Choice(L("Retrovisor", "Rear-view mirror"), &mirror, es ? onOff : onOffEn, 2,
-                        L("El espejo de las cámaras de adentro y del capó. No: el juego no lo dibuja. Se aplica al instante.",
-                          "The mirror of the inside and hood cameras. Off: the game doesn't draw it. Applies at once.")))
-                    P().gameMirror = mirror != 0;
+                // (No rear-view mirror setting: it's always off in this port; the look-back button shows what's behind.)
                 Choice(L("Desenfoque de movimiento", "Motion blur"), &P().gameMotionBlur, es ? onOff : onOffEn, 2,
                     L("El desenfoque del propio juego a alta velocidad. Se aplica al instante.",
                       "The game's own blur at speed. Applies at once."));
@@ -1006,7 +1016,7 @@ namespace port
         s_licenses = false;
         s_lookPreview = false;
         s_ask = false;
-        s_scrollVel = 0.0f;
+        theme::StopGlide();
         touch::ReleaseAll();
         ResetFocusHelp();
         TakeSnapshot();
@@ -1103,7 +1113,7 @@ namespace port
                 s_tab = t;
                 s_licenses = false;
                 s_resetScroll = true;
-                s_scrollVel = 0.0f;
+                theme::StopGlide();
             }
             ImGui::EndDisabled();
             if (s_tabDirty[t])
@@ -1124,36 +1134,10 @@ namespace port
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8 * s, 6 * s));
         ImGui::BeginChild("##rows", ImVec2(lb.x - la.x - 16 * s, lb.y - la.y), ImGuiChildFlags_None,
             ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
-        // Drag to scroll (a finger's mouse): a vertical drag past a few points (a horizontal one is a slider's). Let
-        // go moving: the list glides on and slows down. The rows take no tap once it moved (theme: Tapped).
+        // A finger moves the list as an Android list (theme::DragScroll: past the slop, up or down; a flick glides; a
+        // touch on a gliding list only stops it); the rows take only a clean tap (theme: Tapped).
         ImGui::BeginDisabled(s_ask);
-        {
-            const ImVec2 from = io.MouseClickedPos[0];
-            const bool vertical = std::fabs(io.MousePos.y - from.y) > std::fabs(io.MousePos.x - from.x);
-            if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && (s_dragging || (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
-                    ImGui::IsMouseDragging(ImGuiMouseButton_Left, 10 * s) && vertical)))
-            {
-                ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
-                if (io.DeltaTime > 0.0f)
-                    s_scrollVel = 0.7f * s_scrollVel + 0.3f * (-io.MouseDelta.y / io.DeltaTime);
-                s_dragging = true;
-            }
-            else
-            {
-                if (s_dragging && ImGui::IsMouseReleased(ImGuiMouseButton_Left) && std::fabs(io.MouseDelta.y) < 0.5f && io.DeltaTime > 0.08f)
-                    s_scrollVel = 0.0f;  // (a finger that stopped before letting go doesn't fling)
-                s_dragging = false;
-                if (std::fabs(s_scrollVel) > 20.0f * s)
-                {
-                    ImGui::SetScrollY(std::clamp(ImGui::GetScrollY() + s_scrollVel * io.DeltaTime, 0.0f, ImGui::GetScrollMaxY()));
-                    s_scrollVel *= std::exp(-4.0f * io.DeltaTime);
-                    if (ImGui::GetScrollY() <= 0.0f || ImGui::GetScrollY() >= ImGui::GetScrollMaxY())
-                        s_scrollVel = 0.0f;
-                }
-                else
-                    s_scrollVel = 0.0f;
-            }
-        }
+        theme::DragScroll(!s_ask);
         if (s_resetScroll)
         {
             ImGui::SetScrollY(0.0f);
