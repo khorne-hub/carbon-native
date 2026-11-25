@@ -26,6 +26,8 @@
 //     resolution %, up to 2.5, as the cops' models; else 1): at 25 % an object covers a quarter of the pixels
 //     a side the game sized it for. Only where the next one down exists: an instance that has none keeps the
 //     game's size (else the division would cull it sooner).
+//   - In a heavy view (the main view's scenery list of the last frame past 800 models: an open view over the
+//     city) the factor is 4 while it lasts (see NoteSceneryList).
 //   - NFSC_SCN_MIN=<px> / "set scnmin N" (measuring): the smallest size drawn raised from 18.
 //   - NFSC_SCN_LOD=<factor> / "set scnlod N" (tenths): the factor.
 //   - NFSC_SCN_STATS=1: every 5 s, the main view's scenery: instances tested, drawn by model (and their meshes,
@@ -71,6 +73,21 @@ namespace
     std::atomic<float> s_pokeLod{ 0.0f };
     std::atomic<int> s_pokeMin{ 0 };
 
+    // Heavy views (an open one over the city: some 1,000+ scenery models on the main view, 3,600 draws a frame on
+    // the Moto g06): while the main view's scenery list of the last frame held more than HeavyThreshold() models
+    // (until it is back under three quarters of it), the low-end mode's factor is raised to kHeavyLod.
+    // NFSC_SCN_HEAVY=<models> / "set scnheavy N" (-1: never).
+    constexpr float kHeavyLod = 4.0f;
+    const int s_envHeavy = [] { const char* v = std::getenv("NFSC_SCN_HEAVY"); return v ? std::atoi(v) : 0; }();
+    std::atomic<int> s_pokeHeavy{ 0 };
+    std::atomic<bool> s_heavy{ false };
+    int HeavyThreshold()
+    {
+        const int p = s_pokeHeavy.load(std::memory_order_relaxed);
+        const int v = p ? p : s_envHeavy ? s_envHeavy : 800;
+        return v < 0 ? 0 : v;
+    }
+
     float LodFactor()
     {
         if (const float p = s_pokeLod.load(std::memory_order_relaxed); p > 0.0f)
@@ -79,7 +96,33 @@ namespace
             return s_envLod;
         if (!port::LowEndActive())
             return 1.0f;
-        return std::clamp(100.0f / float(std::max(port::SceneScalePercent(), 1)), 1.0f, 2.5f);
+        const float f = std::clamp(100.0f / float(std::max(port::SceneScalePercent(), 1)), 1.0f, 2.5f);
+        return f > 1.0f && s_heavy.load(std::memory_order_relaxed) ? std::max(f, kHeavyLod) : f;
+    }
+
+    // The main view's scenery list as drawn (sub_825878C8: r3 the cull lists, r4 the view): its models, for s_heavy.
+    void NoteSceneryList(uint8_t* base, uint32_t lists, uint32_t view)
+    {
+        const int32_t n = int32_t(PPC_LOAD_U32(lists + 960));
+        if (n <= 0 || n > 12)
+            return;
+        for (int32_t i = 0; i < n; i++)
+        {
+            const uint32_t e = lists + uint32_t(i) * 80;
+            if (PPC_LOAD_U32(e) != view)
+                continue;
+            const uint32_t begin = PPC_LOAD_U32(e + 8), end = PPC_LOAD_U32(e + 12);
+            const int models = end > begin ? int((end - begin) / 12) : 0;
+            const int t = HeavyThreshold();
+            const bool was = s_heavy.load(std::memory_order_relaxed);
+            const bool now = t > 0 && (was ? models > t * 3 / 4 : models > t);
+            if (now != was)
+            {
+                s_heavy.store(now, std::memory_order_relaxed);
+                fprintf(stderr, "[scenery] heavy view %s: %d scenery models on the main view (threshold %d)\n", now ? "on" : "off", models, t);
+            }
+            return;
+        }
     }
 
     int MinPixels()
@@ -167,6 +210,8 @@ namespace game::scenery
             s_pokeLod.store(float(value) / 10.0f, std::memory_order_relaxed);
         else if (!std::strcmp(key, "scnmin"))
             s_pokeMin.store(value, std::memory_order_relaxed);
+        else if (!std::strcmp(key, "scnheavy"))
+            s_pokeHeavy.store(value, std::memory_order_relaxed);
         else
             return false;
         return true;
@@ -252,6 +297,8 @@ PPC_FUNC(sub_82586158)
 PPC_FUNC(sub_825878C8)
 {
 #ifdef __ANDROID__
+    if (ctx.r4.u32 == kPlayer1)
+        NoteSceneryList(base, ctx.r3.u32, ctx.r4.u32);
     if (s_stats)
     {
         if (ctx.r4.u32 == kPlayer1)
