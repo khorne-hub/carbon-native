@@ -266,6 +266,19 @@ def analyze(index, name, hooks, helper_cache):
             if k == 'for' and (i + 1 >= len(fn.kinds) or fn.kinds[i + 1] != 'stmt'):
                 raise Skip('for without a single statement')
     fn.used = used
+    # The FP environment: the recompiler sets the host's flush-to-zero before each float op (on for VMX, off for
+    # scalar FP). With the registers as locals the optimizer may move a float op across that switch (it assumes
+    # a constant FP environment), so a function gets one direction only, asserted where its float values come
+    # from ctx (entry, after calls; see emit); both, or rounding/FPSCR changes: left as it was.
+    text = '\n'.join(lines)
+    if 'Unconditional' in text or 'loadFromHost' in text or 'storeFromGuest' in text:
+        raise Skip('FPSCR changes')
+    en, dis = 'enableFlushMode()' in text, 'disableFlushMode()' in text
+    if en and dis:
+        raise Skip('VMX and scalar FP flush modes')
+    fn.fpmode = 'true' if en else 'false' if dis else None
+    if fn.fpmode:
+        used.add('fpscr')
     fn.hooks = sorted(set(FREE_CALL_RE.match(l).group(1) for l, k in zip(lines, fn.kinds) if k == 'hook'))
     fn.writes = [written_regs(l) if k in ('stmt', 'ifopen', 'ifgoto', 'ifreturn', 'switch') else set()
                  for l, k in zip(lines, fn.kinds)]
@@ -496,9 +509,22 @@ def emit(fn, nv, harness, variant=None):
         else:
             out.append('\tif (__builtin_expect(g_sbFastRegsOff, 0)) { __imp__%s(ctx, base); return; }' % ret_name)
     out.append('\tPPC_FUNC_PROLOGUE();')
+    # The function's flush-to-zero direction, set in the host's FPCR before its registers are loaded (and again
+    # after each call, before they're reloaded): every float op it does depends on those loads, which can't move
+    # above it. Before calls and returns the FPCR goes back to what ctx says (what the recompiled code would have
+    # there), after a barrier its stores of float results can't cross.
+    restore = ''
+    if fn.fpmode:
+        out.append('\tPPCFPSCRRegister L_fpscr = ctx.fpscr;')
+        out.append('\tuint32_t L_fz = SbFzAssert<%s>(L_fpscr.csr);' % fn.fpmode)
+        restore = 'SbFzRestore(L_fpscr, L_fz);'
     for r in used:
-        out.append('\t%s L_%s = ctx.%s;' % (reg_type(r), r, r))
+        if r != 'fpscr' or not fn.fpmode:
+            out.append('\t%s L_%s = ctx.%s;' % (reg_type(r), r, r))
     reload_all = reload(used)
+    if fn.fpmode:
+        reload_all = 'L_fpscr = ctx.fpscr; L_fz = SbFzAssert<%s>(L_fpscr.csr); %s' % (
+            fn.fpmode, reload([r for r in used if r != 'fpscr']))
     for i, (l, k) in enumerate(zip(fn.lines, fn.kinds)):
         d = at[i] or set()
         if variant == 'ck':
@@ -507,16 +533,16 @@ def emit(fn, nv, harness, variant=None):
             l = re.sub(r'\bPPC_LOAD_U(\d+)\(', r'PPC_NV_LOAD_U\1(', l)
             l = re.sub(r'\bPPC_STORE_U(\d+)\(', r'PPC_NV_STORE_U\1(', l)
         if k == 'call':
-            out.append('\t{ %s %s %s }' % (flush(d), local(l).strip(), reload_all))
+            out.append('\t{ %s %s %s %s }' % (flush(d), restore, local(l).strip(), reload_all))
         elif k == 'hook':
             # Mid-asm hooks take ctx's registers by reference: theirs, synced around the call.
-            out.append('\t{ %s %s %s }' % (flush(d), l.strip(), reload_all))
+            out.append('\t{ %s %s %s %s }' % (flush(d), restore, l.strip(), reload_all))
         elif k in ('return', 'ifreturn'):
-            out.append(local(l).replace('return;', '{ %s return; }' % flush(d)))
+            out.append(local(l).replace('return;', '{ %s %s return; }' % (flush(d), restore)))
         else:
             out.append(local(l))
     if end is not None:
-        out.append('\t' + flush(end))
+        out.append('\t%s %s' % (flush(end), restore))
     out.append('}')
     if not harness and variant is None:
         out.append('__attribute__((weak, alias("__fast__%s"))) PPC_FUNC(%s);' % (ret_name, ret_name))
@@ -560,6 +586,22 @@ extern "C" void SbFastCheck(PPCContext& ctx, uint8_t* base, PPCFunc* fast, PPCFu
 #define PPC_CK_STORE_U16(x, y) SbCkStore(base, (x), uint64_t(y), 2)
 #define PPC_CK_STORE_U32(x, y) SbCkStore(base, (x), uint64_t(y), 4)
 #define PPC_CK_STORE_U64(x, y) SbCkStore(base, (x), uint64_t(y), 8)
+// A function's flush-to-zero direction in the host's FPCR, then a compiler barrier (nothing after it is read
+// from memory before it); and back to ctx's value, after a barrier (stores before it stay before it).
+template<bool On> static inline uint32_t SbFzAssert(uint32_t csr)
+{
+    uint32_t want = On ? (csr | uint32_t(PPCFPSCRRegister::FlushMask)) : (csr & ~uint32_t(PPCFPSCRRegister::FlushMask));
+    if (want != csr)
+        PPCFPSCRRegister{}.setcsr(want);
+    __asm__ __volatile__("" ::: "memory");
+    return want;
+}
+static inline void SbFzRestore(PPCFPSCRRegister& f, uint32_t asserted)
+{
+    __asm__ __volatile__("" ::: "memory");
+    if (f.csr != asserted)
+        f.setcsr(f.csr);
+}
 '''
 
 
