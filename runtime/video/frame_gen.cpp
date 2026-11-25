@@ -604,7 +604,7 @@ void main()
             bool linear;
         };
         Bind Tex(VkImageView v, bool linear) { return { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, v, linear }; }
-        Bind Out(VkImageView v) { return { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, v, false }; }
+        Bind Store(VkImageView v) { return { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, v, false }; }
 
         void Dispatch(VkCommandBuffer cmd, const Pass& p, const Bind* b, uint32_t n, const void* push, uint32_t pushSize, uint32_t gx,
             uint32_t gy)
@@ -654,7 +654,7 @@ void main()
                 pc.hud[pc.n][1] = x1 | (y1 << 16);
                 pc.n++;
             }
-            const Bind b[] = { Tex(src, true), Out(s.lv[slot][1].view), Out(s.lv[slot][2].view), Out(s.lv[slot][3].view), Out(s.lv[slot][4].view) };
+            const Bind b[] = { Tex(src, true), Store(s.lv[slot][1].view), Store(s.lv[slot][2].view), Store(s.lv[slot][3].view), Store(s.lv[slot][4].view) };
             Dispatch(cmd, s.levels, b, 5, &pc, sizeof(pc), s.lw[1], s.lh[1]);
         }
 
@@ -662,18 +662,18 @@ void main()
         void RecordField(VkCommandBuffer cmd, int a, int b)
         {
             const float ps[8] = { 1.0f / float(s.lw[4]), 1.0f / float(s.lh[4]), float(s.fw[4]), float(s.fh[4]), 32.0f, 6.0f, 0, 0 };
-            const Bind bs[] = { Tex(s.lv[a][4].view, false), Tex(s.lv[b][4].view, false), Out(s.fd[4].view) };
+            const Bind bs[] = { Tex(s.lv[a][4].view, false), Tex(s.lv[b][4].view, false), Store(s.fd[4].view) };
             Dispatch(cmd, s.search, bs, 3, ps, sizeof(ps), s.fw[4], s.fh[4]);
             for (int k = 3; k >= 1; k--)
             {
                 const float texel = float(4 << (k - 1)), block = k == 1 ? 4.0f : 2.0f, parent = k == 3 ? 64.0f : k == 2 ? 32.0f : 16.0f;
                 const float pr[12] = { 1.0f / float(s.lw[k]), 1.0f / float(s.lh[k]), float(s.fw[k]), float(s.fh[k]), texel, block,
                     float(s.fw[k + 1]), float(s.fh[k + 1]), parent, 0.002f, k == 1 ? 1.0f : 0.0f, 0 };
-                const Bind br[] = { Tex(s.lv[a][k].view, false), Tex(s.lv[b][k].view, false), Tex(s.fd[k + 1].view, false), Out(s.fd[k].view) };
+                const Bind br[] = { Tex(s.lv[a][k].view, false), Tex(s.lv[b][k].view, false), Tex(s.fd[k + 1].view, false), Store(s.fd[k].view) };
                 Dispatch(cmd, s.refine, br, 4, pr, sizeof(pr), s.fw[k], s.fh[k]);
             }
             const float pm[4] = { float(s.fw[1]), float(s.fh[1]), 0, 0 };
-            const Bind bm[] = { Tex(s.fd[1].view, false), Out(s.vm.view) };
+            const Bind bm[] = { Tex(s.fd[1].view, false), Store(s.vm.view) };
             Dispatch(cmd, s.clean, bm, 2, pm, sizeof(pm), s.fw[1], s.fh[1]);
         }
 
@@ -682,7 +682,7 @@ void main()
         {
             const float pc[12] = { float(s.w), float(s.h), 1.0f / float(s.w), 1.0f / float(s.h), t, make ? 1.0f : 0.0f, 1.5f / 255.0f, 0,
                 1.0f / (16.0f * float(s.fw[1])), 1.0f / (16.0f * float(s.fh[1])), s.conf[0], s.conf[1] };
-            const Bind bc[] = { Tex(s.hist[a].view, true), Tex(pb, true), Tex(s.vm.view, true), Out(s.gen.view), Out(s.hist[b].view),
+            const Bind bc[] = { Tex(s.hist[a].view, true), Tex(pb, true), Tex(s.vm.view, true), Store(s.gen.view), Store(s.hist[b].view),
                 Tex(s.lv[b][1].view, false) };
             Dispatch(cmd, s.compose, bc, 6, pc, sizeof(pc), s.w, s.h);
         }
