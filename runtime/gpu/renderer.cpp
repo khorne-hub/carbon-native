@@ -4226,6 +4226,8 @@ namespace gpu::renderer
         {
             if (!low || !hi || low == hi || r.x1 <= r.x0 || r.y1 <= r.y0)
                 return;
+            DeadPassRead(low, "the 1x picture's carry");
+            DeadPassRead(hi, "the 1x picture's carry");
             EndPass();
             // The 1x image's pending clears inside the rectangle: the blit
             // writes over them (a 1280x720 clear was ~1.8 ms of a G52's frame).
@@ -9140,6 +9142,7 @@ void main()
             if (r.offset.x != 0 || r.offset.y != 0 || r.extent.width == 0 || r.extent.height == 0 ||
                 r.extent.width > target->width || r.extent.height > target->height)
                 return;
+            DeadPassRead(target, "the grade's snapshot");
             EndPass();
             if (s_hdrGradeSnapWidth != r.extent.width || s_hdrGradeSnapHeight != r.extent.height)
             {
