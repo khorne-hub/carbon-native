@@ -255,7 +255,8 @@ namespace port
             else if (k == "game_world_detail") p.gameWorldDetail = i;
             else if (k == "game_car_reflections") p.gameCarReflections = i;
             else if (k == "game_road_reflection") p.gameRoadReflection = i != 0;
-            else if (k == "game_mirror") p.gameMirror = i != 0;
+            // (game_mirror, from before 2026-11-25: the rear-view mirror is always off now; the key is ignored and no
+            // longer written)
             else if (k == "low_end_detail_applied") p.lowEndDetailApplied = i != 0;
             else if (k == "low_end_small_mali_applied") p.lowEndSmallMaliApplied = i != 0;
             else if (k == "low_end_small_mali2_applied") p.lowEndSmallMali2Applied = i != 0;
@@ -305,7 +306,7 @@ namespace port
           << "\nps1_affine=" << p.ps1Affine << "\ngame_shadows=" << p.gameShadows << "\ngame_reflections=" << p.gameReflections
           << "\ngame_motion_blur=" << p.gameMotionBlur << "\ngame_bloom=" << p.gameBloom << "\ngame_particles=" << p.gameParticles
           << "\ngame_world_detail=" << p.gameWorldDetail << "\ngame_car_reflections=" << p.gameCarReflections
-          << "\ngame_road_reflection=" << p.gameRoadReflection << "\ngame_mirror=" << p.gameMirror
+          << "\ngame_road_reflection=" << p.gameRoadReflection
           << "\nlow_end_detail_applied=" << p.lowEndDetailApplied << "\nlow_end_small_mali_applied=" << p.lowEndSmallMaliApplied
           << "\nlow_end_small_mali2_applied=" << p.lowEndSmallMali2Applied << "\n";
         for (int t = 0; t < kPadButtons; t++)

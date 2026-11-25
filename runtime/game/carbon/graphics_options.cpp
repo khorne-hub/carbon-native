@@ -51,6 +51,7 @@ extern "C" PPC_FUNC(__imp__sub_82506AA0);
 extern "C" PPC_FUNC(__imp__sub_824F00E0);
 extern "C" PPC_FUNC(__imp__sub_825A4278);
 extern "C" PPC_FUNC(__imp__sub_825AA5E0);
+extern "C" PPC_FUNC(__imp__sub_8236AAE8);
 
 PPC_FUNC(sub_82506AA0)
 {
@@ -86,6 +87,9 @@ namespace
     // NFSC_POKE=1 (env.txt): read poke.txt.
     const bool s_pokeDev = [] { const char* v = std::getenv("NFSC_POKE"); return v && v[0] == '1'; }();
     float s_carLodPoke = 0.0f;  // "set carlod N" (tenths: 25 = x2.5), measuring; 0: the world detail's (ApplyCarLod)
+    // The rear-view mirror is off in this port, always (the owner's call, 2026-11-25: the look-back button covers it):
+    // "set mirror 1" (measuring only) gives the game its own way again.
+    bool s_mirrorGame = false;
 
     void ReadPokes()
     {
@@ -126,7 +130,7 @@ namespace
                 if (!std::strcmp(key, "world")) pr.gameWorldDetail = iv;
                 else if (!std::strcmp(key, "env")) pr.gameCarReflections = iv;
                 else if (!std::strcmp(key, "road")) pr.gameRoadReflection = iv != 0;
-                else if (!std::strcmp(key, "mirror")) pr.gameMirror = iv != 0;
+                else if (!std::strcmp(key, "mirror")) s_mirrorGame = iv != 0;
                 else if (!std::strcmp(key, "blur")) pr.gameMotionBlur = iv;
                 // (Measuring: the 3D resolution, live at the next swap; the frame rate forced, 0 lets go; the
                 // presenter's tone pass and UI, video::SetPresentDev.)
@@ -304,7 +308,7 @@ namespace
                     leaveOut(kEnvFirst + f);
         if (!p.gameRoadReflection)
             leaveOut(kReflection);
-        if (!p.gameMirror)
+        if (!s_mirrorGame)
             leaveOut(kRvm);
         if (!between)
             s_realFrame++;
@@ -433,6 +437,25 @@ PPC_FUNC(sub_825A4278)
 #else
     __imp__sub_825A4278(ctx, base);
 #endif
+}
+
+// The rear-view mirror (Android: always off). sub_8236AAE8 is Carbon's "should the rear-view mirror be visible" (Most
+// Wanted's FEngHud::ShouldRearViewMirrorBeVisible: the local player's HUD asked through two virtual calls; the argument,
+// the view, unused): the frame's render flags take it for the mirror's quad on screen (sub_824EDFE0 at 0x824EEBA8 ->
+// byte 11 of the players' render task -> sub_824ECBE8 draws sub_825053A8 only then), the view mode takes it for
+// EVIEWMODE_ONE_RVM (sub_8250A820, which turns PLAYER1_RVM's view on), and sub_824287F8 asks it too. No: the mirror's
+// quad isn't drawn, the view stays off (and ApplyDetail leaves it out besides), the HUD's mode is the one without it,
+// as in free roam. The look-back camera is the main view turned around: not this.
+PPC_FUNC(sub_8236AAE8)
+{
+#ifdef __ANDROID__
+    if (!s_mirrorGame)
+    {
+        ctx.r3.u64 = 0;
+        return;
+    }
+#endif
+    __imp__sub_8236AAE8(ctx, base);
 }
 
 PPC_FUNC(sub_825AA5E0)

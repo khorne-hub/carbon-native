@@ -630,15 +630,12 @@ namespace port
                       "How many faces of the cars' reflection cube the game draws a frame: Original all 6, Medium 2, Low 1, "
                       "Minimal 1 every 2 frames. The others keep their last picture: reflections update more slowly, hardly "
                       "noticeable. Applies at once."));
-                int road = P().gameRoadReflection ? 1 : 0, mirror = P().gameMirror ? 1 : 0;
+                int road = P().gameRoadReflection ? 1 : 0;
                 if (Choice(L("Reflejo del piso", "Road reflection"), &road, es ? onOff : onOffEn, 2,
                         L("El reflejo de la ciudad y las luces en el asfalto mojado. Se aplica al instante.",
                           "The city's and the lights' reflection on the wet asphalt. Applies at once.")))
                     P().gameRoadReflection = road != 0;
-                if (Choice(L("Retrovisor", "Rear-view mirror"), &mirror, es ? onOff : onOffEn, 2,
-                        L("El espejo de las cámaras de adentro y del capó. No: el juego no lo dibuja. Se aplica al instante.",
-                          "The mirror of the inside and hood cameras. Off: the game doesn't draw it. Applies at once.")))
-                    P().gameMirror = mirror != 0;
+                // (No rear-view mirror setting: it's always off in this port; the look-back button shows what's behind.)
                 Choice(L("Desenfoque de movimiento", "Motion blur"), &P().gameMotionBlur, es ? onOff : onOffEn, 2,
                     L("El desenfoque del propio juego a alta velocidad. Se aplica al instante.",
                       "The game's own blur at speed. Applies at once."));
