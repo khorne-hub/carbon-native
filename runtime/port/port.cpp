@@ -4,6 +4,7 @@
 #include "port.h"
 #include "port_fps.h"
 #include "port_jni.h"
+#include "port_menu.h"
 #include "port_settings.h"
 #include "port_touch.h"
 
@@ -61,22 +62,18 @@ namespace port
         {
             if (touch::Editing())
             {
-                touch::EndEdit();
+                touch::EditorBack();
                 return true;
             }
             if (s_menuInModal)
             {
-                SavePrefs();
-                s_menuInModal = false;
+                menu::Back();
                 return true;
             }
             if (ui::HasModal())
                 return true;
             if (ui::SettingsOpen())
-            {
-                SavePrefs();
-                ui::CloseSettings();
-            }
+                menu::Back();
             else
                 ui::OpenSettings();
             return true;
@@ -129,6 +126,7 @@ namespace port
 
     void Update()
     {
+        menu::Watch();
         FreezeUnderOurScreens();
         const auto now = std::chrono::steady_clock::now();
         const double dt = std::min(std::chrono::duration<double>(now - s_last).count(), 0.1);
@@ -158,7 +156,8 @@ namespace port
     void Pause()
     {
         touch::ReleaseAll();
-        SavePrefs();
+        if (!ui::SettingsOpen() && !s_menuInModal)
+            SavePrefs();  // (the settings' changes wait for SAVE)
         // Leaving the app isn't a start that went wrong: the next one is not in safe mode.
         std::error_code ec;
         std::filesystem::remove(DataDir() / "launch_pending", ec);

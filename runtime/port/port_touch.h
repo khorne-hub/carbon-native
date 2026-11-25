@@ -34,6 +34,8 @@ namespace port::touch
     // The editor (Settings > Touch > Edit layout, or the missing-game screen).
     void BeginEdit();
     void EndEdit();  // saves the profile
+    void CancelEdit();  // the layout and profile as the editor opened, nothing written
+    void EditorBack();  // Back in the editor: the question closes; else with changes it asks, without them it cancels
     bool Editing();
     // Profiles: touch_<name>.txt in the data folder.
     std::vector<std::string> Profiles();

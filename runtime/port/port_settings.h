@@ -85,6 +85,8 @@ namespace port
         int logCapMb = 8;           // the log is cut at this size
         int logsKept = 10;          // older sessions' logs deleted
         uint32_t uiScale = 100;     // %, our screens
+
+        bool operator==(const Prefs&) const = default;  // (the menu's changes waiting for SAVE)
     };
 
     Prefs& P();

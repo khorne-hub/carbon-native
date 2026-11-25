@@ -164,6 +164,10 @@ namespace port::touch
         bool s_wasRacing = false;
         int s_editLayer = kRace;      // the layer the editor shows
         bool s_editing = false;
+        // The editor's changes wait for SAVE: its layout and profile as it opened (CANCEL / Back puts them back).
+        std::vector<Control> s_editSaved;
+        std::string s_editProfile;
+        bool s_editAsk = false;  // "save the changes?" over the editor
         bool s_moreOpen = false;      // the menus' MORE buttons shown
 
         // Gestures on the free part of the screen. Menus (racing style): a tap is A, a slide steps the D-pad
@@ -535,6 +539,8 @@ namespace port::touch
         // --- The editor ---------------------------------------------------
         bool EditorEvent(const SDL_Event& e)
         {
+            if (s_editAsk)
+                return false;  // the question takes every touch (ImGui's)
             const float px = e.tfinger.x * W(), py = e.tfinger.y * H();
             const bool inBar = px >= s_barA.x && px <= s_barB.x && py >= s_barA.y && py <= s_barB.y;
             if (e.type == SDL_EVENT_FINGER_DOWN)
@@ -1145,6 +1151,67 @@ namespace port::touch
             }
         }
 
+        bool EditChanged()
+        {
+            if (P().profile != s_editProfile)
+                return true;
+            std::lock_guard lock(s_mutex);
+            if (s_controls.size() != s_editSaved.size())
+                return true;
+            for (size_t i = 0; i < s_controls.size(); i++)
+            {
+                const Control &a = s_controls[i], &b = s_editSaved[i];
+                if (a.x != b.x || a.y != b.y || a.size != b.size || a.alpha != b.alpha || a.visible != b.visible)
+                    return true;
+            }
+            return false;
+        }
+
+        // "Save the changes?" over the editor: SAVE / DISCARD / KEEP EDITING.
+        void DrawEditAsk()
+        {
+            const ImGuiIO& io = ImGui::GetIO();
+            const float s = S();
+            ImGui::SetNextWindowPos(ImVec2(0, 0));
+            ImGui::SetNextWindowSize(io.DisplaySize);
+            ImGui::SetNextWindowFocus();
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(0, 0, 0, 0));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+            ImGui::Begin("##port_edit_ask", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+            ImDrawList* d = ImGui::GetWindowDrawList();
+            d->AddRectFilled(ImVec2(0, 0), io.DisplaySize, pal::Alpha(pal::VOID_, 0.72f));
+            const float pw = std::min(620 * s, io.DisplaySize.x - 40 * s), ph = 236 * s;
+            const ImVec2 pa((io.DisplaySize.x - pw) * 0.5f, (io.DisplaySize.y - ph) * 0.5f), pb(pa.x + pw, pa.y + ph);
+            Plate(d, pa, pb, 18 * s, true, 0.97f);
+            Hud(d, ImVec2(pa.x + 28 * s, pa.y + 22 * s), 22, kText, L("¿GUARDAR CAMBIOS?", "SAVE CHANGES?"), 0.6f, 0.1f);
+            NeonLine(d, ImVec2(pa.x + 28 * s, pa.y + 62 * s), ImVec2(pa.x + 200 * s, pa.y + 62 * s), pal::NEON, 1.6f * s);
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s, pa.y + 78 * s));
+            ImGui::PushTextWrapPos(pb.x - 28 * s);
+            ImGui::PushFont(nullptr, TextSize(16));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kText));
+            ImGui::TextUnformatted(L("Los controles cambiaron. Guardar deja este diseño; Descartar vuelve al de antes.",
+                "The controls changed. Save keeps this layout; Discard goes back to the one before."));
+            ImGui::PopStyleColor();
+            ImGui::PopFont();
+            ImGui::PopTextWrapPos();
+            const float bw = (pw - 56 * s - 2 * 12 * s) / 3.0f, bh = 52 * s, by = pb.y - bh - 22 * s;
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s, by));
+            const bool save = Button(L("GUARDAR##esave", "SAVE##esave"), ImVec2(bw, bh), true);
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s + bw + 12 * s, by));
+            const bool discard = Button(L("DESCARTAR##ediscard", "DISCARD##ediscard"), ImVec2(bw, bh), false);
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s + 2 * (bw + 12 * s), by));
+            const bool keep = Button(L("SEGUIR EDITANDO##ekeep", "KEEP EDITING##ekeep"), ImVec2(bw, bh), false);
+            ImGui::End();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+            if (save)
+                EndEdit();
+            else if (discard)
+                CancelEdit();
+            else if (keep)
+                s_editAsk = false;
+        }
+
         void DrawEditor()
         {
             ImDrawList* d = ImGui::GetBackgroundDrawList();
@@ -1223,20 +1290,24 @@ namespace port::touch
                 s_profilesRow ? L("perfiles", "profiles") : sel ? Label(*sel) : L("tocá un control y arrastralo", "touch a control and drag it"));
             Hud(ImGui::GetWindowDrawList(), ImVec2(ImGui::GetCursorScreenPos().x + 8 * s, ImGui::GetCursorScreenPos().y + 10 * s), 16, kText, title, 0.4f, 0.08f);
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + inner - 4 * bs.x - 18 * s);
+            ImGui::BeginDisabled(s_editAsk);
             if (Button(s_editLayer == kRace ? L("Ver: menús", "Show: menus") : L("Ver: carrera", "Show: race"), bs))
             {
                 s_editLayer = s_editLayer == kRace ? kMenu : kRace;
                 s_selected = -1;
             }
             ImGui::SameLine();
-            if (Button(s_barBottom ? L("Barra arriba", "Bar up") : L("Barra abajo", "Bar down"), bs))
-                s_barBottom = !s_barBottom;
-            ImGui::SameLine();
             if (Button(s_profilesRow ? L("Controles", "Controls") : L("Perfiles", "Profiles"), bs))
                 s_profilesRow = !s_profilesRow;
             ImGui::SameLine();
-            if (Button(L("Listo##done", "Done##done"), bs, true))
+            const bool changed = EditChanged();
+            if (Button(L("Cancelar##cancel", "Cancel##cancel"), bs))
+                CancelEdit();
+            ImGui::SameLine();
+            if (Button(changed ? L("Guardar##done", "Save##done") : L("Listo##done", "Done##done"), bs, true))
                 EndEdit();
+            ImGui::EndDisabled();
+            ImGui::BeginDisabled(s_editAsk);
             if (!s_profilesRow)
             {
                 ImGui::BeginDisabled(!sel);
@@ -1255,6 +1326,9 @@ namespace port::touch
                 if (Button(sel && !sel->visible ? L("Mostrar", "Show") : L("Ocultar", "Hide"), bs) && sel)
                     sel->visible = !sel->visible;
                 ImGui::EndDisabled();
+                ImGui::SameLine();
+                if (Button(s_barBottom ? L("Barra arriba", "Bar up") : L("Barra abajo", "Bar down"), bs))
+                    s_barBottom = !s_barBottom;
             }
             else
             {
@@ -1296,12 +1370,15 @@ namespace port::touch
                 if (Button(L("Importar", "Import"), bs))
                     jni::PickFile(jni::Pick::Layout);
             }
+            ImGui::EndDisabled();
             s_barA = wa;
             s_barB = ImVec2(wa.x + ImGui::GetWindowSize().x, wa.y + ImGui::GetWindowSize().y);
             ImGui::End();
             ImGui::PopStyleVar(2);
             ImGui::PopStyleColor();
             }
+            if (s_editAsk)
+                DrawEditAsk();
             // A layout picked for import.
             std::string picked;
             if (jni::TakePickedText(jni::Pick::Layout, picked))
@@ -1354,6 +1431,12 @@ namespace port::touch
     void BeginEdit()
     {
         ReleaseAll();
+        {
+            std::lock_guard lock(s_mutex);
+            s_editSaved = s_controls;
+        }
+        s_editProfile = P().profile;
+        s_editAsk = false;
         s_editing = true;
         s_selected = -1;
         s_profileList.clear();
@@ -1364,8 +1447,39 @@ namespace port::touch
         SaveProfile(P().profile);
         SavePrefs();
         s_editing = false;
+        s_editAsk = false;
         s_selected = -1;
         s_dragFinger = 0;
+    }
+
+    void CancelEdit()
+    {
+        const bool otherProfile = P().profile != s_editProfile;
+        {
+            std::lock_guard lock(s_mutex);
+            s_controls = s_editSaved;
+        }
+        P().profile = s_editProfile;
+        if (otherProfile)
+        {
+            SaveProfile(s_editProfile);  // (switching profiles wrote this one as it was edited: as it was again)
+            SavePrefs();
+        }
+        s_editing = false;
+        s_editAsk = false;
+        s_selected = -1;
+        s_dragFinger = 0;
+        ReleaseAll();
+    }
+
+    void EditorBack()
+    {
+        if (s_editAsk)
+            s_editAsk = false;
+        else if (EditChanged())
+            s_editAsk = true;
+        else
+            CancelEdit();
     }
 
     void ReleaseAll()
