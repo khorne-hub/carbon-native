@@ -987,7 +987,15 @@ namespace port::touch
             const FeMap m = HudMap();
             const bool es = P().lang == Lang::Es;
             int shown = 0;
-            for (int p = 0; p < kHudParts; p++)
+            // The picked part last: its brackets and its name over the others' (the minimap's and the heat meter's
+            // names meet).
+            int order[kHudParts];
+            for (int i = 0, n = 0; i < kHudParts; i++)
+                if (i != s_hudSel)
+                    order[n++] = i;
+            if (s_hudSel >= 0 && s_hudSel < kHudParts)
+                order[kHudParts - 1] = s_hudSel;
+            for (const int p : order)
             {
                 ImVec2 a, b;
                 if (!PartRect(st[p], s_hud[p], m, a, b))
