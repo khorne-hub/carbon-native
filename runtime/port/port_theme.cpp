@@ -34,7 +34,8 @@ namespace port::theme
         // Android's own rules for lists and buttons: only a clean tap acts - the finger let go within the touch slop
         // (8 dp) of where it landed, nothing scrolled under it, no other finger came down, and the list wasn't
         // gliding as it landed (that touch only stops it). Past the slop the gesture is decided once: clearly
-        // sideways is a slider's (when it set off on its bar), anything else moves the list. Before (2026-11-25), a
+        // sideways (16 dp within ~30 degrees) is a slider's when it set off on its bar; up or down past the slop
+        // (30 degrees or steeper) moves the list. Before (2026-11-25), a
         // diagonal stroke over a slider's bar moved it, a tap on a gliding list didn't stop it and pressed the row
         // that slid under the finger, and the slop was 10 pixels (5.7 dp on these phones).
         struct Press
@@ -81,8 +82,16 @@ namespace port::theme
             {
                 const float dx = io.MousePos.x - s_press.from.x, dy = io.MousePos.y - s_press.from.y;
                 s_press.far = std::max(s_press.far, std::sqrt(dx * dx + dy * dy));
-                if (!s_press.axis && s_press.far > Slop())
-                    s_press.axis = std::fabs(dx) > 1.7f * std::fabs(dy) ? 1 : 2;  // sideways: within ~30 degrees
+                // Up or down as soon as the finger is past the slop that way at 30 degrees or steeper; sideways only
+                // once it has gone twice that far within ~30 degrees (a thumb's stroke often sets off sideways and
+                // curves up: the list wins it, the slider under it stays).
+                const float ax = std::fabs(dx), ay = std::fabs(dy);
+                if (!s_press.axis && ay > Slop() && ay * 1.7f >= ax)
+                    s_press.axis = 2;
+                else if (!s_press.axis && ax > 2.0f * Slop() && ax > 1.7f * ay)
+                    s_press.axis = 1;
+                else if (!s_press.axis && s_press.far > 3.0f * Slop())
+                    s_press.axis = ax > 1.7f * ay ? 1 : 2;
                 if (s_press.touch)
                     s_press.fingers = std::max({ s_press.fingers, ui::FingersDown(), ui::FingersThisTouch() });
             }
