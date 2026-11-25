@@ -1890,6 +1890,7 @@ namespace gpu::renderer
             uint64_t hash;
             TranslatedShader info;         // immutable once loaded
             bool hdrGrade = false;         // NFS: Carbon's grade pass with its HDR path (HdrGradePatch)
+            std::vector<uint32_t> ucodeKept;  // (NFSMW_SHD_AB only: translated again at each switch)
             std::mutex compileMutex;
             bool vertexCompiled = false, rectCompiled = false;
             VkShaderModule module = VK_NULL_HANDLE;      // VS
@@ -2357,6 +2358,64 @@ namespace gpu::renderer
             return g.substr(0, begin) + kB268 + g.substr(end + 3);
         }
 
+        // NFSMW_PIPE_STATS=1 (measurement; the presenter enables VK_KHR_pipeline_executable_properties where the
+        // device has it): each new game pipeline's statistics from the driver, one line per stage:
+        // [pstats] vs_<hash> ps_<hash> <stage name>: <statistic>=<value> ...
+        PFN_vkGetPipelineExecutablePropertiesKHR s_getPipeExecs = nullptr;
+        PFN_vkGetPipelineExecutableStatisticsKHR s_getPipeStats = nullptr;
+        bool PipelineStatsOn()
+        {
+            static const bool on = [] {
+                const char* v = std::getenv("NFSMW_PIPE_STATS");
+                if (!(v && v[0] == '1'))
+                    return false;
+                s_getPipeExecs = (PFN_vkGetPipelineExecutablePropertiesKHR)vkGetDeviceProcAddr(s_dev, "vkGetPipelineExecutablePropertiesKHR");
+                s_getPipeStats = (PFN_vkGetPipelineExecutableStatisticsKHR)vkGetDeviceProcAddr(s_dev, "vkGetPipelineExecutableStatisticsKHR");
+                return s_getPipeExecs && s_getPipeStats;
+            }();
+            return on;
+        }
+        void LogPipelineStats(VkPipeline pipeline, uint64_t vs, uint64_t ps)
+        {
+            VkPipelineInfoKHR info{ VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR };
+            info.pipeline = pipeline;
+            uint32_t n = 0;
+            if (s_getPipeExecs(s_dev, &info, &n, nullptr) != VK_SUCCESS || n == 0)
+                return;
+            std::vector<VkPipelineExecutablePropertiesKHR> execs(n, { VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR });
+            if (s_getPipeExecs(s_dev, &info, &n, execs.data()) != VK_SUCCESS)
+                return;
+            for (uint32_t e = 0; e < n; e++)
+            {
+                VkPipelineExecutableInfoKHR ei{ VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR };
+                ei.pipeline = pipeline;
+                ei.executableIndex = e;
+                uint32_t sn = 0;
+                if (s_getPipeStats(s_dev, &ei, &sn, nullptr) != VK_SUCCESS)
+                    continue;
+                std::vector<VkPipelineExecutableStatisticKHR> st(sn, { VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR });
+                if (s_getPipeStats(s_dev, &ei, &sn, st.data()) != VK_SUCCESS)
+                    continue;
+                std::string line = std::format("[pstats] vs_{:016x} ps_{:016x} {}:", vs, ps, execs[e].name);
+                for (auto& x : st)
+                {
+                    std::string name = x.name;
+                    for (char& c : name)
+                        if (c == ' ')
+                            c = '_';
+                    switch (x.format)
+                    {
+                    case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR: line += std::format(" {}={}", name, x.value.b32 ? 1 : 0); break;
+                    case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR: line += std::format(" {}={}", name, x.value.i64); break;
+                    case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR: line += std::format(" {}={}", name, x.value.u64); break;
+                    case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR: line += std::format(" {}={:.3f}", name, x.value.f64); break;
+                    default: break;
+                    }
+                }
+                fprintf(stderr, "%s\n", line.c_str());
+            }
+        }
+
         // Two variants: rectangle lists (RECT_LIST) run the body up to three times in a loop for their 4th
         // corner, every other draw runs it once with no loop (shader_translator.cpp: Adreno hung the GPU on the
         // loop form). NFSMW_VS_LOOP=1: the loop form for every draw, as before (A/B).
@@ -2424,6 +2483,9 @@ namespace gpu::renderer
                 return {};
             auto c = [](int i) { return std::format("u.c[pc.psConstBase + {}u]", i); };
             std::string b = "    {\n        vec2 uv = r[0].xy;\n        float bias = fetchLodBias(0u);\n";
+            // Texels times constants, both finite: with the smart SM3 multiply, plain products (as the translator).
+            if (gpu::SmartXmulActive())
+                b += "#define xmul(a, b) ((a) * (b))\n";
             b += std::format("        vec4 acc = xmul(texture(t2d_0, uv + {}.xy, bias).wzyx, {}.wzyx);\n", c(0), c(15));
             for (int k = 14; k >= 2; k--)
             {
@@ -2432,6 +2494,8 @@ namespace gpu::renderer
                 b += std::format("        acc = xmul(texture(t2d_0, uv + {}.xy, bias).{}, {}.{}) + acc.{};\n", c(15 - k), w, c(30 - k), w, a);
             }
             b += std::format("        o_color[0] = xmul(texture(t2d_0, uv + {}.xy, bias), {}) + acc.xwyz;\n    }}\n", c(14), c(29));
+            if (gpu::SmartXmulActive())
+                b += "#undef xmul\n";
             return g.substr(0, begin) + b + g.substr(end);
         }
 
@@ -3733,6 +3797,8 @@ namespace gpu::renderer
             }
         };
         std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> s_pipelines;
+        uint64_t s_pipelineEpoch = 0;  // bumped when s_pipelines is emptied (NFSMW_SHD_AB)
+        int s_legacyXmulMode = 0;      // the SM3 multiply before the smart one (NFSMW_SHD_AB): Mali dot, others exact
 
         VkBlendFactor BlendFactor(uint32_t f)
         {
@@ -3891,6 +3957,9 @@ namespace gpu::renderer
             gpci.layout = layout;
             VkPipeline pipeline = VK_NULL_HANDLE;
             VkResult r;
+            const bool stats = PipelineStatsOn();
+            if (stats)
+                gpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
             {
                 DriverLock driver;
                 r = vkCreateGraphicsPipelines(s_dev, s_pipelineCache, 1, &gpci, nullptr, &pipeline);
@@ -3901,6 +3970,8 @@ namespace gpu::renderer
                     (unsigned long long)key.vs, (unsigned long long)key.ps, int(r));
                 pipeline = VK_NULL_HANDLE;
             }
+            else if (stats)
+                LogPipelineStats(pipeline, key.vs, key.ps);
             return pipeline;
         }
 
@@ -3981,6 +4052,12 @@ namespace gpu::renderer
             pending = false;
             static PipelineKey lastKey{};
             static VkPipeline lastPipeline = VK_NULL_HANDLE;
+            static uint64_t lastEpoch = 0;
+            if (lastEpoch != s_pipelineEpoch)
+            {
+                lastEpoch = s_pipelineEpoch;
+                lastPipeline = VK_NULL_HANDLE;
+            }
             if (lastPipeline != VK_NULL_HANDLE && key == lastKey)
                 return lastPipeline;
             auto it = s_pipelines.find(key);
@@ -10227,8 +10304,11 @@ void main()
                 gpu::SetStructuredLoopsDefault(true);
                 // (Adreno: lookups kept finite, see gpu::SafeSampling.)
                 gpu::SetSafeSamplingDefault(DriverId(props) == VK_DRIVER_ID_QUALCOMM_PROPRIETARY);
-                // (Mali: SM3 multiplies as dot products, see gpu::SetXmulDefault.)
-                gpu::SetXmulDefault(DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY ? 2 : 0);
+                // (Every phone GPU: the SM3 multiply's rule only where an operand may be infinite or NaN,
+                // gpu::SetXmulDefault's smart.)
+                gpu::SetXmulDefault(4);
+                gpu::SetVertexFetchBlockDefault(true);
+                s_legacyXmulMode = DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY ? 2 : 0;
 #else
                 gpu::SetStructuredLoopsDefault(DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY);
 #endif
@@ -11025,6 +11105,55 @@ void main()
         return s_vk != nullptr;
     }
 
+    // NFSMW_SHD_AB=<frames> (measurement, Android port): the shader translator's forms of before this round
+    // (gpu::SetTranslatorLegacy) and the current ones alternate every <frames> frames, in the same run: at each
+    // switch every shader is translated again and its pipelines built again (the old ones stay: frames in flight
+    // use them). Image comparisons of one scene (a paused race) and A/B timings. 0: off.
+    namespace
+    {
+        uint32_t ShaderAbFrames()
+        {
+            static const uint32_t frames = [] { const char* v = std::getenv("NFSMW_SHD_AB"); return v ? uint32_t(std::atoi(v)) : 0u; }();
+            return frames;
+        }
+        void RetranslateShaders()
+        {
+            static std::vector<std::unique_ptr<Shader>> graveyard;
+            uint32_t n = 0;
+            for (auto& [h, p] : s_shaders)
+            {
+                if (!p || p->ucodeKept.empty())
+                    continue;
+                auto fresh = std::make_unique<Shader>();
+                fresh->stage = p->stage;
+                fresh->hash = p->hash;
+                fresh->ucodeKept = p->ucodeKept;
+                fresh->info = TranslateShader(fresh->stage, fresh->ucodeKept.data(), fresh->ucodeKept.size());
+#ifdef SB_GAME_CARBON
+                if (h == kHdrGradeShader && fresh->stage == ShaderStage::Pixel && fresh->info.ok)
+                    fresh->hdrGrade = HdrGradePatch(fresh->info.glsl);
+#endif
+                if (s_vs == p.get())
+                    s_vs = fresh.get();
+                if (s_ps == p.get())
+                    s_ps = fresh.get();
+                graveyard.push_back(std::move(p));
+                p = std::move(fresh);
+                n++;
+            }
+            for (auto& e : s_shaderCache->entries)
+            {
+                e.words = nullptr;
+                e.shader = nullptr;
+                e.copy.clear();
+            }
+            s_pipelines.clear();
+            s_pendingPipelines.clear();
+            s_pipelineEpoch++;
+            fprintf(stderr, "[shd-ab] %u shaders translated again\n", n);
+        }
+    }
+
     void LoadShader(uint32_t type, const uint32_t* words, uint32_t dwords)
     {
         if (!s_vk || dwords == 0 || type > 1)
@@ -11081,6 +11210,16 @@ void main()
             for (uint32_t i = 0; i < dwords; i++)
                 ucode[i] = __builtin_bswap32(words[i]);
             slot->info = TranslateShader(slot->stage, ucode.data(), dwords);
+            if (ShaderAbFrames())
+                slot->ucodeKept = ucode;
+            // NFSMW_GLSL_DIR=<dir>: the microcode too (host-order dwords), for the translator offline.
+            static const char* const ucodeDir = std::getenv("NFSMW_GLSL_DIR");
+            if (ucodeDir)
+                if (FILE* f = fopen(std::format("{}/{}_{:016x}.ucode", ucodeDir, type == 0 ? "vs" : "ps", h).c_str(), "wb"))
+                {
+                    fwrite(ucode.data(), 4, ucode.size(), f);
+                    fclose(f);
+                }
 #ifdef SB_GAME_CARBON
             if (h == kHdrGradeShader && slot->stage == ShaderStage::Pixel && slot->info.ok)
             {
@@ -14085,6 +14224,15 @@ void main()
 
     void OnSwap(uint64_t frame)
     {
+        // NFSMW_SHD_AB: odd windows with the translator's old forms (Mali's old SM3 multiply: dot; the others' exact).
+        if (const uint32_t ab = ShaderAbFrames(); ab && s_vk && frame > 0 && frame % ab == 0)
+        {
+            const bool legacy = frame / ab % 2 == 1;
+            gpu::SetTranslatorLegacy(legacy, s_legacyXmulMode);
+            RetranslateShaders();
+            fprintf(stderr, "[shd-ab] frames %llu-%llu: %s shaders\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
+                legacy ? "OLD" : "NEW");
+        }
         if (pushfb::CacheAlternates())
             pushfb::SetCacheWindow(frame / 120 % 2 == 1);
         {
