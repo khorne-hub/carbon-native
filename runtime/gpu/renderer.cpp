@@ -946,10 +946,11 @@ namespace gpu::renderer
                 }();
                 return modes;
             }
+            bool s_costScene = false;  // this frame is a racing scene's (Android: the menus are left alone, so scripts find their way)
             const CostMode* CostModeNow()
             {
                 const auto& cycle = CostCycle();
-                if (cycle.empty())
+                if (cycle.empty() || !s_costScene)
                     return nullptr;
                 const CostMode& m = cycle[size_t(s_frame / CostFrames() % cycle.size())];
                 return m.kind == CostMode::None ? nullptr : &m;
@@ -957,7 +958,14 @@ namespace gpu::renderer
             void CostCycleSwap(uint64_t frame)
             {
                 const auto& cycle = CostCycle();
-                if (cycle.empty() || frame % CostFrames() != 0)
+                if (cycle.empty())
+                    return;
+#ifdef __ANDROID__
+                s_costScene = port::touch::RacingScene();
+#else
+                s_costScene = true;
+#endif
+                if (frame % CostFrames() != 0)
                     return;
                 const size_t k = size_t(frame / CostFrames() % cycle.size());
                 fprintf(stderr, "[cost] frames %llu-%llu: C%zu %s\n", (unsigned long long)frame, (unsigned long long)(frame + CostFrames() - 1), k,
