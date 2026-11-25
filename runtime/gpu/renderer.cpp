@@ -7637,8 +7637,10 @@ void main()
         // Before a draw whose vertex shader fetches vertices or indices from
         // memory a deferred resolve still owes (never seen: they're shadow
         // maps): its guest part, then a full barrier.
+        void ScaledVertexCheck(uint32_t indexBase, uint32_t indexBytes);
         void LendVertexCheck(uint32_t indexBase, uint32_t indexBytes)
         {
+            ScaledVertexCheck(indexBase, indexBytes);
             if (s_lends.empty())
                 return;
             bool owed = false;
@@ -8712,6 +8714,41 @@ void main()
             ScaledCollect();
         }
 
+        // Before a draw: owed parts whose memory it fetches vertices or indices from run first.
+        void ScaledVertexCheck(uint32_t indexBase, uint32_t indexBytes)
+        {
+            if (s_scaledLends.empty() || !s_vs)
+                return;
+            auto overlaps = [&](const ScaledLend& L, uint32_t base, uint32_t size) {
+                base &= 0x1FFFFFFF;
+                return L.guestOwed && size && uint64_t(base) < uint64_t(L.rangeBase) + L.rangeBytes && uint64_t(L.rangeBase) < uint64_t(base) + size;
+            };
+            bool ran = false;
+            for (ScaledLend& L : s_scaledLends)
+            {
+                bool owed = overlaps(L, indexBase, indexBytes);
+                for (uint32_t word = 0; word < 3 && !owed; word++)
+                    for (uint32_t bits = s_vs->info.vertexFetchConstants[word]; bits && !owed; bits &= bits - 1)
+                    {
+                        const uint32_t* vf = &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + (word * 32 + uint32_t(__builtin_ctz(bits))) * 2];
+                        owed = overlaps(L, vf[0] & 0x1FFFFFFC, ((vf[1] >> 2) & 0xFFFFFF) * 4);
+                    }
+                if (owed)
+                {
+                    LogOnce(0x4107, "lean resolve: a draw fetches vertices or indices from its memory: its guest part runs first");
+                    ScaledGuestRun(L);
+                    ran = true;
+                }
+            }
+            if (ran)
+            {
+                ScaledCollect();
+                EndPass();
+                Begin();
+                FullBarrier();
+            }
+        }
+
         // A texture about to be loaded again (its image rewritten): owed parts it holds run first.
         void ScaledTextureWrite(Texture& t)
         {
@@ -9552,13 +9589,24 @@ void main()
                         rc.flags |= 16u | 32u;  // the samples alone (no px(), no guest memory: see the shader)
                         rc.texWrite = 0;
                     }
+#ifdef __ANDROID__
+                    // A 1x resolve into its cached 1x texture (whole, 32-bit as it is, one layer): into the texture
+                    // alone (flags 4), guest memory owed (a ScaledLend: the texture's texels, exactly the resolve's words).
+                    const bool lean1x = ScaledLeanOn() && !scaledWrite && fused && !lowThis && !defer && !lean && !leanFront && bl == 2 &&
+                        !depthSource && fused->convert == 0 && !fused->lend && !fused->cube && fused->layers == 1 && !destInfo.copy_dest_array &&
+                        uint32_t(r.x1) + texX <= fused->width && uint32_t(r.y1) + texY <= fused->height && !(fused->low && fused->low->active);
+#else
+                    const bool lean1x = false;
+#endif
+                    if (lean1x)
+                        rc.flags |= 4u;
                     if (s_logDrawsNow)
                         fprintf(stderr, "[draws] RESOLVE %ux%u@%d,%d src b%u p%u f%u%s host %ux%u -> %08X+%u f%u pitch %u%s%s%s%s%s%s%s%s%s shift %d,%d tex %u,%u clear%s%s\n",
                             rc.width, rc.height, r.x0, r.y0, source->base, pitch, source->format, depthSource ? " depth" : "", source->width,
                             source->height, rangeBase, rangeBytes, format, rc.destPitch, scaledWrite ? " scaled" : "", coalesced ? " coalesced" : "",
                             fused ? (partial ? " +tex(partial)" : " +tex") : "", hosted ? (hold ? " +hosted(hold)" : " +hosted") : "",
                             lowThis ? " low" : "", defer ? " deferred" : "", quad ? " quad" : "", source->scale.IsOne() ? "" : " srcScaled",
-                            lean ? " lean" : leanFront ? " leanFront" : "", shiftX, shiftY, hosted ? hostX : texX, hosted ? hostY : texY,
+                            lean ? " lean" : leanFront ? " leanFront" : lean1x ? " lean1x" : "", shiftX, shiftY, hosted ? hostX : texX, hosted ? hostY : texY,
                             copyControl.color_clear_enable ? " colour" : "", copyControl.depth_clear_enable ? " depth" : "");
                     vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ResolvePipeline(coalesced, source->scale));
                     s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_resolveLayout, 0, AddSharedParts(w, 6), w);
@@ -9719,6 +9767,28 @@ void main()
                             LogOnce(0x4105, "lean front buffer resolves: into the scaled memory alone, guest memory owed (the first: %ux%u to %08X)",
                                 rc.width, rc.height, rc.destBase);
                         }
+                        if (lean1x)
+                        {
+                            ScaledLend L;
+                            L.fused = fused;
+                            L.texX = texX;
+                            L.texY = texY;
+                            L.writes = writes;
+                            L.rangeBase = rangeBase;
+                            L.rangeBytes = rangeBytes;
+                            L.originX = r.x0;
+                            L.originY = r.y0;
+                            L.width = rc.width;
+                            L.height = rc.height;
+                            L.destBase = rc.destBase;
+                            L.destPitch = rc.destPitch;
+                            L.endian = rc.endian;
+                            L.scale = source->scale;
+                            s_scaledLends.push_back(L);
+                            s_leanCounts.lean++;
+                            LogOnce(0x4106, "lean 1x resolves: into the cached texture alone, guest memory owed (the first: %ux%u to %08X)",
+                                rc.width, rc.height, rc.destBase);
+                        }
                         if (defer)
                         {
                             // NFSMW_SHADOW_VERIFY: the resolve ran (guest memory and
@@ -9761,7 +9831,7 @@ void main()
                         s_lends.back().written = written;
                     if (lowThis)
                         s_lowLends.back().written = written;
-                    if (lean || leanFront)
+                    if (lean || leanFront || lean1x)
                         s_scaledLends.back().written = written;
                     if (directShadowResolve && !(s_exp & 2))
                     {
@@ -9847,7 +9917,7 @@ void main()
                             s_scaled.pageSeq[q] = writewatch::WriteSequence(q << 12, 4096);
                     }
                     // (Deferred: when its guest part runs, see RunLend, LowGuestRun.)
-                    if ((!defer || s_shadowVerify) && !lowThis && !lean && !leanFront)
+                    if ((!defer || s_shadowVerify) && !lowThis && !lean && !leanFront && !lean1x)
                     {
                         GuardGpu(rangeBase, rangeBytes, true, "resolve");
                         writewatch::MarkGpuOwned(rangeBase, rangeBytes);
