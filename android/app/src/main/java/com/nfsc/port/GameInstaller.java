@@ -3,9 +3,11 @@ package com.nfsc.port;
 
 import android.content.ContentResolver;
 import android.content.Context;
+import android.database.Cursor;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
 import android.os.StatFs;
+import android.provider.DocumentsContract;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -29,9 +31,18 @@ import java.util.Map;
  * Xbox 360 disc image (XDVDFS, read through the picker's own descriptor with positional reads: no /proc/self/fd,
  * offsets past 4 GB) or from an extracted disc picked as a folder, hashing each file as it is copied (one pass:
  * copy and verify). Lives in the APK, so it works whatever libspeedbreaker.so is there (or none).
+ * Run by BuilderService (a foreground service: the screen may go off). Resumable: each file verified and in place is
+ * written down in `record` (its size and time); a run cut short goes on with the files not written down.
  */
 final class GameInstaller {
-    interface Progress { void step(float fraction, String line); }
+    interface Progress {
+        void step(float fraction, String line);
+        /** Cancel asked: the copy stops at its next block (copyAll returns CANCELLED). */
+        default boolean cancelled() { return false; }
+    }
+
+    /** copyAll's answer when it was cancelled (not an error to show). */
+    static final String CANCELLED = "\u0000cancelled";
 
     static final class Entry {
         final String path, sha;
@@ -45,6 +56,8 @@ final class GameInstaller {
 
     final List<Entry> manifest = new ArrayList<>();
     long totalBytes;
+    /** The files of a run cut short already verified and in place ("path<TAB>size<TAB>mtime" lines), or null. */
+    File record;
 
     GameInstaller(Context c) throws Exception {
         try (BufferedReader r = new BufferedReader(new InputStreamReader(c.getAssets().open("carbon_manifest.txt"), StandardCharsets.UTF_8))) {
@@ -55,6 +68,34 @@ final class GameInstaller {
                 Entry e = new Entry(f[0], Long.parseLong(f[1]), f[2]);
                 manifest.add(e);
                 totalBytes += e.size;
+            }
+        }
+    }
+
+    /** The room the copy needs in `dst`: the files not there yet at their size, and a margin. */
+    long need(File dst) {
+        long need = totalBytes;
+        for (Entry e : manifest)
+            if (new File(dst, e.path).length() == e.size)
+                need -= e.size;  // (overwritten anyway: just the room)
+        return need + (64L << 20);
+    }
+
+    /** A picked folder's files, recursively: {document id, path under the folder, size}. */
+    static void listTree(ContentResolver cr, Uri tree, String parent, String rel, List<String[]> out, int depth) {
+        if (depth > 8)
+            return;
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
+        try (Cursor c = cr.query(children, new String[] {DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE}, null, null, null)) {
+            while (c != null && c.moveToNext()) {
+                String id = c.getString(0), name = c.getString(1), mime = c.getString(2);
+                String path = rel.isEmpty() ? name : rel + "/" + name;
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime))
+                    listTree(cr, tree, id, path, out, depth + 1);
+                else
+                    out.add(new String[] {id, path, Long.toString(c.getLong(3))});
             }
         }
     }
@@ -183,7 +224,7 @@ final class GameInstaller {
     /** An exception's message for the page: ours as they are, anything else plain (the details go to the log). */
     static String failure(Exception e) {
         String m = e.getMessage();
-        if (m != null && (m.equals(CUT) || m.equals(EDITION)))
+        if (m != null && (m.equals(CUT) || m.equals(EDITION) || m.equals(CANCELLED)))
             return m;
         NfscActivity.jlog("import: " + e);
         return Look.L("No se pudo leer el juego. Probá de nuevo; si vuelve a pasar, compartí el registro.",
@@ -235,34 +276,55 @@ final class GameInstaller {
                 }
             }
             dst.mkdirs();
-            long need = totalBytes;
-            for (Entry e : manifest) {
-                File f = new File(dst, e.path);
-                if (f.length() == e.size)
-                    need -= e.size;  // (overwritten anyway: just the room)
-            }
+            // what a run cut short left: its half-written files go (they take room), its verified ones stay
+            Map<String, String> verified = new HashMap<>();
+            if (record != null)
+                for (String line : BuilderTools.readText(record).split("\n")) {
+                    int tab = line.indexOf('\t');
+                    if (tab > 0)
+                        verified.put(line.substring(0, tab), line.substring(tab + 1));
+                }
+            for (Entry e : manifest)
+                new File(dst, e.path + ".part").delete();
+            long need = need(dst);
             long free = new StatFs(dst.getAbsolutePath()).getAvailableBytes();
-            if (free < need + (64L << 20))
-                return String.format(Locale.US, Look.L("No hay lugar en el teléfono: hacen falta %.1f GB libres y hay %.1f GB.",
-                    "Not enough room on the phone: %.1f GB needed, %.1f GB free."), (need + (64L << 20)) / 1e9, free / 1e9);
+            if (free < need)
+                return String.format(Look.es() ? new Locale("es") : Locale.US, Look.L(
+                    "No hay lugar en el teléfono: para copiar el juego hacen falta %.1f GB libres y hay %.1f GB. Borrá lo que no uses y volvé a intentar.",
+                    "Not enough space on the phone: copying the game needs %.1f GB free and there are %.1f GB. Delete what you don't use and try again."),
+                    need / 1e9, free / 1e9);
             byte[] buf = new byte[1 << 20];
-            long done = 0, t0 = System.currentTimeMillis(), lastUi = 0;
-            int index = 0;
+            long done = 0, skipped = 0, t0 = System.currentTimeMillis(), lastUi = 0;
+            int index = 0, kept = 0;
             for (Entry e : manifest) {
                 index++;
                 File out = new File(dst, e.path), part = new File(dst, e.path + ".part");
+                String was = verified.get(e.path);
+                if (was != null && out.length() == e.size && was.equals(e.size + "\t" + out.lastModified())) {
+                    done += e.size;  // (copied and verified by the run that was cut)
+                    skipped += e.size;
+                    kept++;
+                    continue;
+                }
+                if (p.cancelled())
+                    return CANCELLED;
                 out.getParentFile().mkdirs();
                 MessageDigest sha = MessageDigest.getInstance("SHA-256");
                 Source s = opener.open(e);
                 try (FileOutputStream o = new FileOutputStream(part)) {
                     for (int n; (n = s.read(buf)) > 0; ) {
+                        if (p.cancelled()) {
+                            o.close();
+                            part.delete();
+                            return CANCELLED;
+                        }
                         sha.update(buf, 0, n);
                         o.write(buf, 0, n);
                         done += n;
                         long now = System.currentTimeMillis();
                         if (now - lastUi > 250) {
                             lastUi = now;
-                            double secs = (now - t0) / 1000.0, rate = secs > 1 ? done / secs : 0;
+                            double secs = (now - t0) / 1000.0, rate = secs > 1 ? (done - skipped) / secs : 0;
                             String eta = rate > 0 && totalBytes > done ? String.format(Locale.US, " · %s %s", Look.L("faltan", "left"),
                                 fmtTime((totalBytes - done) / rate)) : "";
                             p.step((float) ((double) done / totalBytes), String.format(Locale.US, "%s · %.1f / %.1f GB%s",
@@ -284,8 +346,14 @@ final class GameInstaller {
                     NfscActivity.jlog("import: couldn't rename " + part);
                     return Look.L("No se pudo guardar el juego en el teléfono (¿hay lugar?).", "The game couldn't be saved on the phone (is there room?).");
                 }
+                if (record != null) {
+                    try (FileOutputStream r = new FileOutputStream(record, true)) {
+                        r.write((e.path + "\t" + e.size + "\t" + out.lastModified() + "\n").getBytes(StandardCharsets.UTF_8));
+                    }
+                }
             }
-            NfscActivity.jlog(String.format(Locale.US, "import: %d files copied and verified (%.2f GB)", manifest.size(), totalBytes / 1e9));
+            NfscActivity.jlog(String.format(Locale.US, "import: %d files copied and verified (%.2f GB)%s", manifest.size(), totalBytes / 1e9,
+                kept > 0 ? ", " + kept + " of them by the run that was cut short" : ""));
             p.step(1, Look.L("Listo: el juego está copiado y revisado", "Done: the game is copied and checked"));
             return null;
         } catch (Exception ex) {
