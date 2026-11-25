@@ -500,9 +500,9 @@ namespace port
                 static std::string help;
                 help = std::string(L("Cuántos cuadros por segundo muestra el juego. Auto: 60, o 30 si el teléfono se calienta. 90/120: el "
                                      "juego sigue en 60 pasos por segundo (misma física y tiempos) y dibuja un cuadro intermedio entre cada "
-                                     "dos; vuelve solo a 60 si el teléfono no llega o se calienta. Sin tope: sin sincronía vertical. Pantalla: ",
+                                     "dos (desde el próximo arranque); vuelve solo a 60 si el teléfono no llega o se calienta. Sin tope: sin sincronía vertical. Pantalla: ",
                                      "How many pictures a second the game shows. Auto: 60, or 30 when the phone gets hot. 90/120: the game "
-                                     "still runs 60 steps a second (the same physics and timing) and draws a picture between each two; it "
+                                     "still runs 60 steps a second (the same physics and timing) and draws a picture between each two (from the next start); it "
                                      "goes back to 60 by itself when the phone can't keep up or gets hot. No cap: no V-Sync. Display: ")) +
                     jni::RefreshRates() + " Hz.";
                 if (Choice(L("FPS objetivo", "Target FPS"), &cur, names, count, help.c_str()))
