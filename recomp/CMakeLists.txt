@@ -65,6 +65,17 @@ set(SB_RECOMP_OPT "" CACHE STRING "Optimization flag for the recompiled code onl
 if(SB_RECOMP_OPT)
     target_compile_options(NfsmwRecompLib PRIVATE ${SB_RECOMP_OPT})
 endif()
+# Android: the recompiled code with Zig 0.13.0's clang (SB_RECOMP_ZIG = its zig program) instead of the NDK's: the
+# compiler the app's on-phone builder runs (scripts/android_builder, BuilderService.java), so a library built here
+# has the code a player's phone builds (the NDK's clang 18.0.1 and Zig's 18.1.6 pick other instructions in a few
+# hundred functions). The release's library is built with it.
+set(SB_RECOMP_ZIG "" CACHE FILEPATH "Zig 0.13.0's zig program: the recompiled code compiled with its clang, as the phone's builder")
+if(SB_RECOMP_ZIG)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    set_target_properties(NfsmwRecompLib PROPERTIES CXX_COMPILER_LAUNCHER
+        "${Python3_EXECUTABLE};-I;${ROOT}/scripts/android_builder/zig_launcher.py;${SB_RECOMP_ZIG}")
+    message(STATUS "Recompiled code: Zig's clang (${SB_RECOMP_ZIG}), as the phone's builder")
+endif()
 # Profile-guided optimization (SB_PGO, ../CMakeLists.txt); a new profile rebuilds the code.
 if(SB_PGO_COMPILE)
     target_compile_options(NfsmwRecompLib PRIVATE ${SB_PGO_COMPILE})

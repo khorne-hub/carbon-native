@@ -90,6 +90,7 @@ def main() -> None:
     ap.add_argument("--stub-ppc", help="only write an empty ppc_recomp.0.cpp into this folder (to configure without the game)")
     ap.add_argument("--build-inputs", action="store_true", help="build the runtime's objects and libraries first")
     ap.add_argument("--cmake", default="cmake")
+    ap.add_argument("--jobs", type=int, default=8, help="--build-inputs: compilers at a time")
     a = ap.parse_args()
     if a.stub_ppc:
         os.makedirs(a.stub_ppc, exist_ok=True)
@@ -114,7 +115,7 @@ def main() -> None:
     if a.build_inputs:
         targets = inputs + [l for l in link_libs if l.endswith(".a") and not os.path.isabs(l)
                             and not l.replace("\\", "/").endswith("recomp/libNfsmwRecompLib.a")]
-        subprocess.run([a.cmake, "--build", build, "--target"] + targets, check=True)
+        subprocess.run([a.cmake, "--build", build, "--parallel", str(a.jobs), "--target"] + targets, check=True)
     link: list[str] = ["-EL", "--fix-cortex-a53-843419", "-z", "now", "-z", "relro", "-z", "max-page-size=4096",
                        "--hash-style=gnu", "--eh-frame-hdr", "-m", "aarch64linux", "-shared", "-o", "@OUT@",
                        "@KIT@/lib/crtbegin_so.o"]
