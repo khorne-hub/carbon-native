@@ -876,6 +876,94 @@ namespace gpu::renderer
         const int s_profileEvery = [] { const char* v = std::getenv("NFSMW_PASS_PROFILE_EVERY"); return v ? std::atoi(v) : 0; }();
         VkQueryPool s_passQueries = VK_NULL_HANDLE;
         uint64_t s_frame = 0;
+        // NFSMW_COST_CYCLE=<mode>;<mode>;... (measurement, Android port): what draws cost, in the same run. The frames go
+        // in windows of NFSMW_COST_FRAMES (default 120, the [perf] line's) through these modes in turn (window w: mode
+        // w % n), each "-" (nothing changed) or <kind>:<hash>[,<hash>...] ("all" for every draw), a hash with a leading
+        // 'v' a vertex shader's, without it a pixel shader's; kinds: skip (the draws left out), flat (the empty pixel
+        // shader instead of theirs: the pixel shader's cost), trunc (triangle lists cut to their first triangle: the cost
+        // per draw), res (resolves of these guest sizes, "640x360" colour, "d1280x368" depth, left out as the mirror's: what
+        // their copies cost). E.g. "-;skip:9b7908b2f597f677;flat:9b7908b2f597f677;trunc:vb268c910a5aae6a2;res:640x360".
+        // [cost] at each switch.
+        namespace
+        {
+            struct CostMode
+            {
+                enum Kind { None, Skip, Flat, Trunc, Res } kind = None;
+                std::vector<uint64_t> vs, ps;
+                std::vector<uint32_t> res;  // Res: resolves of these guest sizes left out (w << 16 | h, bit 31: depth)
+                bool all = false;
+                std::string text;
+            };
+            uint32_t CostFrames()
+            {
+                static const uint32_t frames = [] { const char* v = std::getenv("NFSMW_COST_FRAMES"); return v ? std::max(1u, uint32_t(std::atoi(v))) : 120u; }();
+                return frames;
+            }
+            const std::vector<CostMode>& CostCycle()
+            {
+                static const std::vector<CostMode> modes = [] {
+                    std::vector<CostMode> out;
+                    const char* v = std::getenv("NFSMW_COST_CYCLE");
+                    if (!v)
+                        return out;
+                    std::string all = v;
+                    for (size_t at = 0; at <= all.size();)
+                    {
+                        size_t end = all.find(';', at);
+                        std::string m = all.substr(at, end == std::string::npos ? std::string::npos : end - at);
+                        at = end == std::string::npos ? all.size() + 1 : end + 1;
+                        CostMode mode;
+                        mode.text = m;
+                        const size_t colon = m.find(':');
+                        if (colon != std::string::npos)
+                        {
+                            const std::string kind = m.substr(0, colon);
+                            mode.kind = kind == "skip" ? CostMode::Skip : kind == "flat" ? CostMode::Flat : kind == "trunc" ? CostMode::Trunc
+                                : kind == "res" ? CostMode::Res : CostMode::None;
+                            for (size_t p = colon + 1; p < m.size();)
+                            {
+                                size_t e = m.find(',', p);
+                                std::string h = m.substr(p, e == std::string::npos ? std::string::npos : e - p);
+                                p = e == std::string::npos ? m.size() : e + 1;
+                                if (mode.kind == CostMode::Res)
+                                {
+                                    const bool depth = !h.empty() && h[0] == 'd';
+                                    unsigned w = 0, hh = 0;
+                                    if (std::sscanf(h.c_str() + (depth ? 1 : 0), "%ux%u", &w, &hh) == 2)
+                                        mode.res.push_back((depth ? 0x80000000u : 0u) | (w & 0x7FFF) << 16 | (hh & 0xFFFF));
+                                }
+                                else if (h == "all")
+                                    mode.all = true;
+                                else if (!h.empty() && h[0] == 'v')
+                                    mode.vs.push_back(std::strtoull(h.c_str() + 1, nullptr, 16));
+                                else if (!h.empty())
+                                    mode.ps.push_back(std::strtoull(h.c_str(), nullptr, 16));
+                            }
+                        }
+                        out.push_back(std::move(mode));
+                    }
+                    return out;
+                }();
+                return modes;
+            }
+            const CostMode* CostModeNow()
+            {
+                const auto& cycle = CostCycle();
+                if (cycle.empty())
+                    return nullptr;
+                const CostMode& m = cycle[size_t(s_frame / CostFrames() % cycle.size())];
+                return m.kind == CostMode::None ? nullptr : &m;
+            }
+            void CostCycleSwap(uint64_t frame)
+            {
+                const auto& cycle = CostCycle();
+                if (cycle.empty() || frame % CostFrames() != 0)
+                    return;
+                const size_t k = size_t(frame / CostFrames() % cycle.size());
+                fprintf(stderr, "[cost] frames %llu-%llu: C%zu %s\n", (unsigned long long)frame, (unsigned long long)(frame + CostFrames() - 1), k,
+                    cycle[k].text.c_str());
+            }
+        }
         // The after-grade resolve (Resolve, NFSMW_SKIP_AFTERGRADE): the last one's destination and frame, whether
         // it was left out, and the last frame a draw read that texture right after one (LookupTexture).
         uint32_t s_afterGradeBase = 0;
@@ -10096,6 +10184,11 @@ void main()
                 }
             }
 #endif
+            // NFSMW_COST_CYCLE res:<w>x<h>: this window's resolves of that size left out the same way (measurement).
+            if (const CostMode* cost = CostModeNow(); cost && cost->kind == CostMode::Res &&
+                std::find(cost->res.begin(), cost->res.end(), (depthSource ? 0x80000000u : 0u) | uint32_t(r.x1 - r.x0) << 16 | uint32_t(r.y1 - r.y0)) !=
+                    cost->res.end())
+                mirrorSkipped = true;
             if (mirrorSkipped || (!depthSource && pitch == kEnvPitch && r.x1 - r.x0 == 256 && r.y1 - r.y0 == 256 && s_envThrottle > 1))
             {
                 bool skipped = mirrorSkipped;
@@ -13784,6 +13877,19 @@ void main()
         }();
         if (!skipVs.empty() && std::find(skipVs.begin(), skipVs.end(), s_vs->hash) != skipVs.end())
             return;
+        // NFSMW_COST_CYCLE (measurement): this window's draws left out, cut to their first triangle, or with the empty
+        // pixel shader.
+        bool costTrunc = false;
+        if (const CostMode* cost = CostModeNow())
+        {
+            const bool hit = std::find(cost->vs.begin(), cost->vs.end(), s_vs->hash) != cost->vs.end() ||
+                std::find(cost->ps.begin(), cost->ps.end(), s_ps->hash) != cost->ps.end() || cost->all;
+            if (hit && cost->kind == CostMode::Skip)
+                return;
+            if (hit && cost->kind == CostMode::Flat)
+                s_ps = DepthOnlyPixelShader();
+            costTrunc = hit && cost->kind == CostMode::Trunc;
+        }
         uint32_t count = initiator.num_indices;
         if (count == 0)
             return;
@@ -14183,7 +14289,7 @@ void main()
                     }
                 return out;
             }();
-            if ((truncAll || (!trunc.empty() && std::find(trunc.begin(), trunc.end(), s_vs->hash) != trunc.end())) && vertexCount > 3 &&
+            if ((costTrunc || truncAll || (!trunc.empty() && std::find(trunc.begin(), trunc.end(), s_vs->hash) != trunc.end())) && vertexCount > 3 &&
                 topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && polygonal && (!truncAll || TruncRacing()))
                 vertexCount = 3;
         }
@@ -15806,8 +15912,15 @@ void main()
             // 1000). Each submit costs the CP ~20 us on RADV plus a pass
             // restart; every 128 draws was ~25 submits a frame in races.
             static const int64_t starveUs = [] { const char* v = std::getenv("NFSMW_STARVE_SUBMIT_US"); return v ? int64_t(std::atoll(v)) : 1000; }();
+            // NFSMW_STARVE_MIDPASS=0 (measurement): not inside an open pass (on a tile GPU a submit there ends the pass:
+            // its targets stored and loaded again); =alt: not inside one in odd 120-frame windows.
+            static const int starveMidPass = [] {
+                const char* v = std::getenv("NFSMW_STARVE_MIDPASS");
+                return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
+            }();
+            const bool starveHere = !s_passActive || starveMidPass == 1 || (starveMidPass == 2 && s_frame / 120 % 2 == 0);
             bool submit = writewatch::g_submitRequested.exchange(false);
-            if (!submit && std::chrono::steady_clock::now() - s_recordStart >= std::chrono::microseconds(starveUs))
+            if (!submit && starveHere && std::chrono::steady_clock::now() - s_recordStart >= std::chrono::microseconds(starveUs))
             {
                 std::lock_guard lock(s_submitMutex);
                 submit = s_inFlight.size() < 2;
@@ -16832,6 +16945,7 @@ void main()
             writewatch::SetWriterFrame(frame);
         }
         s_frame = frame;
+        CostCycleSwap(frame);
         s_envFace = 0;
         if (s_zpdOn)
             ZpdOnSwap(frame);
