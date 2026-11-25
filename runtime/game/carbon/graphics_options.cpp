@@ -53,6 +53,7 @@ extern "C" PPC_FUNC(__imp__sub_82506AA0);
 extern "C" PPC_FUNC(__imp__sub_824F00E0);
 extern "C" PPC_FUNC(__imp__sub_825A4278);
 extern "C" PPC_FUNC(__imp__sub_825AA5E0);
+extern "C" PPC_FUNC(__imp__sub_822C99A0);
 extern "C" PPC_FUNC(__imp__sub_8236AAE8);
 extern "C" PPC_FUNC(__imp__sub_8231DEC8);
 
@@ -402,9 +403,12 @@ namespace
         return u < 3 ? int(u) : 3;
     }
 
-    // The cops' models in a pursuit (a car draw with usage 1): all of the racing table's thresholds, its first one
-    // too (the whole model at 120 px and over), times this factor while a cop is drawn. Through the 3D resolution's
-    // scale a cop takes its next model where it would show no more of it; the player's car and the rivals keep theirs.
+    // The cops' models in a pursuit (a car draw with usage 1): the car draw picks a car's model by its size on
+    // screen (eView::GetPixelSize, sub_822C99A0, called at its start: the whole model from 120 px, a literal at
+    // 0x82062AD8 the code loads, not the table's first entry; then the table from 0x8205DBF0 + 4 for the smaller
+    // ones). While a cop is drawn its size comes back divided by this factor (never below what the draw culls at:
+    // PixelMinSize + 10), so it takes each simpler model that much sooner: through the 3D resolution's scale where
+    // it shows no more of it. The player's car and the rivals keep theirs; the culling doesn't change.
     float CopLodFactor()
     {
         static const float env = [] { const char* v = std::getenv("NFSC_COP_LOD"); return v ? float(std::atof(v)) : 0.0f; }();
@@ -415,29 +419,8 @@ namespace
         return 1.0f;
     }
 
-    // Returns whether the racing table was scaled (put back with CopLodDone).
-    bool CopLod(uint8_t* base, float factor, uint32_t (&saved)[4])
-    {
-        if (s_carLodState <= 0 || factor <= 1.0f)
-            return false;
-        for (int i = 0; i < 4; i++)
-        {
-            saved[i] = PPC_LOAD_U32(kCarLod + i * 4);
-            float cur;
-            std::memcpy(&cur, &saved[i], 4);
-            const float want = std::max(cur, kCarLodGame[0][i] * factor);
-            uint32_t w;
-            std::memcpy(&w, &want, 4);
-            PPC_STORE_U32(kCarLod + i * 4, w);
-        }
-        return true;
-    }
-
-    void CopLodDone(uint8_t* base, const uint32_t (&saved)[4])
-    {
-        for (int i = 0; i < 4; i++)
-            PPC_STORE_U32(kCarLod + i * 4, saved[i]);
-    }
+    // The factor GetPixelSize divides by on this thread (the car draw's), 0 none.
+    thread_local float t_carPixelScale = 0.0f;
 
     uint32_t CarsWithGamePixelMin(uint8_t* base, uint32_t view)
     {
@@ -517,8 +500,17 @@ PPC_FUNC(sub_825A4278)
 #ifdef __ANDROID__
     const uint32_t drawView = ctx.r4.u32;
     const int usage = CarUsage(base, ctx.r3.u32);
-    uint32_t saved[4];
-    const bool copLod = usage == 1 && CopLod(base, CopLodFactor(), saved);
+    const float copLod = usage == 1 ? CopLodFactor() : 0.0f;
+    if (copLod > 1.0f)
+    {
+        t_carPixelScale = copLod;
+        static float logged = 0.0f;
+        if (copLod != logged)
+        {
+            logged = copLod;
+            fprintf(stderr, "[detail] cops' models: their size on screen / %.2f for the model they take\n", copLod);
+        }
+    }
     if (const uint32_t view = CarsWithGamePixelMin(base, drawView))
     {
         __imp__sub_825A4278(ctx, base);
@@ -526,8 +518,7 @@ PPC_FUNC(sub_825A4278)
     }
     else
         __imp__sub_825A4278(ctx, base);
-    if (copLod)
-        CopLodDone(base, saved);
+    t_carPixelScale = 0.0f;
     NoteCarDraw(base, drawView, ctx.r3.u32 != 0, usage);  // 0: culled (0x825A7270)
 #else
     __imp__sub_825A4278(ctx, base);
@@ -581,6 +572,26 @@ namespace game::hud
         return true;
 #endif
     }
+}
+
+// eView::GetPixelSize (r3 the view, r4 the position, f1 the radius; the size in pixels in r3, 0 behind): while a cop
+// is drawn (t_carPixelScale), divided for its model's choice (CopLodFactor).
+PPC_FUNC(sub_822C99A0)
+{
+#ifdef __ANDROID__
+    const float k = t_carPixelScale;
+    const uint32_t view = ctx.r3.u32;
+    __imp__sub_822C99A0(ctx, base);
+    if (k > 1.0f)
+    {
+        const int32_t size = ctx.r3.s32;
+        const int32_t keep = int32_t(PPC_LOAD_U32(view + 0x2C)) + 10;  // the draw culls below PixelMinSize (+10 in a case)
+        if (size > keep)
+            ctx.r3.u64 = uint64_t(uint32_t(std::max(keep, int32_t(float(size) / k))));
+    }
+#else
+    __imp__sub_822C99A0(ctx, base);
+#endif
 }
 
 PPC_FUNC(sub_825AA5E0)
