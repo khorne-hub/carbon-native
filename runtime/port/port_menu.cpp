@@ -662,11 +662,13 @@ namespace port
                     if (Choice(L("Reflejos como la consola", "Reflections as on the console"), &console, es ? onOff : onOffEn, 2,
                             L("Con Reflejos Originales: el juego dibuja 3 de las 6 caras del cubo en cada cuadro, así cada cara se "
                               "renueva 30 veces por segundo, como en la Xbox 360 (allá el juego va a 30). La misma imagen; la GPU "
-                              "trabaja menos (en el Galaxy a 120 FPS: ~6 FPS más). Solo a 45 FPS o más. No: las 6 caras en cada "
+                              "trabaja menos (en el Galaxy a 120 FPS: ~6 FPS más). Actúa mientras el juego dibuje más de ~30 cuadros "
+                              "por segundo. No: las 6 caras en cada "
                               "cuadro. Se aplica al instante.",
                               "With Original reflections: the game draws 3 of the cube's 6 faces each frame, so each face is renewed "
                               "30 times a second, as on the Xbox 360 (the game runs at 30 there). The same picture; the GPU works "
-                              "less (on the Galaxy at 120 FPS: ~6 FPS more). Only at 45 FPS or more. Off: all 6 faces every frame. "
+                              "less (on the Galaxy at 120 FPS: ~6 FPS more). It acts while the game draws more than ~30 frames a "
+                              "second. Off: all 6 faces every frame. "
                               "Applies at once.")))
                         P().gameCarReflectionsConsole = console != 0;
                     ImGui::EndDisabled();

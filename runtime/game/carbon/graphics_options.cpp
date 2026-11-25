@@ -215,16 +215,18 @@ namespace
     }
 
     // Original reflections as on the console (Prefs::gameCarReflectionsConsole, nfsc-gpu4): three faces a real
-    // picture at 45+ of them a second, each face 30 times a second at 60 (the 360's own rate: the game runs at 30
-    // there). Galaxy S25 Ultra at 120 in the city: GPU -0.9 ms a picture, +6 FPS shown. NFSC_ENV_HALF=0|1 overrides
-    // the option; =alt: on in odd 120-frame windows (A/B).
+    // picture while the game draws more than ~30 of them a second (on at 32, off at 28: no back and forth at the
+    // edge), each face 30 times a second at 60 (the 360's own rate: the game runs at 30 there). The owner asked for it
+    // on whenever the game goes above ~30: a race at 120 on the Galaxy (~44 real a second) sat on the old 45 and the
+    // cube went back to 6 faces (+0.8-1.2 ms a picture). Galaxy S25 Ultra at 120 in the city: GPU -0.9 ms a picture,
+    // +6 FPS shown. NFSC_ENV_HALF=0|1 overrides the option; =alt: on in odd 120-frame windows (A/B).
     const int s_envHalf = [] {
         const char* v = std::getenv("NFSC_ENV_HALF");
         return !v ? -1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
     }();
-    // The real pictures' interval, smoothed (ms): the split only at 45+ a second (at 30 each face would be renewed
-    // less often than on the console).
+    // The real pictures' interval, smoothed (ms), and the split on (above ~30 a second, with hysteresis).
     float s_realInterval = 33.3f;
+    bool s_envSplitOn = false;
 
     bool EnvFaceThisFrame(uint32_t face, int level)
     {
@@ -327,7 +329,7 @@ namespace
             if (!between)
                 envWhole--;
         }
-        else if (env < 3 || (env == 3 && !between && s_realInterval < 1000.0f / 45.0f &&
+        else if (env < 3 || (env == 3 && !between && s_envSplitOn &&
                      (s_envHalf == 1 || (s_envHalf == 2 && gpu::FrameCount() / 120 % 2 == 1) || (s_envHalf < 0 && p.gameCarReflectionsConsole))))
             for (uint32_t f = 0; f < 6; f++)
                 if (!EnvFaceThisFrame(f, env))
@@ -344,6 +346,15 @@ namespace
             const float ms = std::chrono::duration<float, std::milli>(now - last).count();
             last = now;
             s_realInterval += (std::min(ms, 200.0f) - s_realInterval) * 0.05f;
+            const bool was = s_envSplitOn;
+            if (s_realInterval < 1000.0f / 32.0f)
+                s_envSplitOn = true;
+            else if (s_realInterval > 1000.0f / 28.0f)
+                s_envSplitOn = false;
+            static int lines = 0;
+            if (was != s_envSplitOn && env == 3 && lines < 20)
+                fprintf(stderr, "[detail] the cars' reflection cube as on the console: %s (%.1f real pictures a second)\n",
+                    s_envSplitOn ? "on" : "off", double(1000.0f / s_realInterval)), lines++;
         }
         return mask;
     }
