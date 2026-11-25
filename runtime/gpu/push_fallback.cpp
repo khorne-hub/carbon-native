@@ -2,6 +2,7 @@
 // Android port: the push-descriptor fallback (push_fallback.h).
 #include "push_fallback.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -121,6 +122,214 @@ namespace pushfb
         }
     }
 
+    namespace
+    {
+        // PushCached's sets. Key: the set layout, then per write its binding, view, sampler and image layout.
+        struct CachedSet
+        {
+            std::vector<uint64_t> key;
+            VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+            VkDescriptorSet set = VK_NULL_HANDLE;
+        };
+        struct Zombie
+        {
+            VkDescriptorSetLayout setLayout;
+            VkDescriptorSet set;
+            uint64_t begins;  // s_begins when it left the cache
+        };
+        const bool s_cacheOn = [] { const char* v = std::getenv("NFSMW_SET_CACHE"); return !(v && v[0] == '0'); }();
+        const bool s_cacheAlt = [] { const char* v = std::getenv("NFSMW_SET_CACHE"); return v && std::strcmp(v, "alt") == 0; }();
+        std::atomic<bool> s_cacheWindow{ true };
+        std::unordered_map<uint64_t, CachedSet> s_cache;                      // by the key's hash
+        std::unordered_map<VkImageView, std::vector<uint64_t>> s_cacheByView;  // view -> hashes of sets holding it
+        std::vector<Zombie> s_zombies;
+        std::vector<VkDescriptorPool> s_cachePools;
+        uint64_t s_begins = 0;
+        unsigned long long s_cacheHits = 0, s_cacheMisses = 0;
+        constexpr size_t kCacheMax = 12288;  // sets held; past it the cache starts over (all its sets to zombies)
+
+        uint64_t HashKey(const std::vector<uint64_t>& key)
+        {
+            uint64_t h = 0xcbf29ce484222325ull;
+            for (uint64_t w : key)
+            {
+                h ^= w;
+                h *= 0x100000001b3ull;
+                h ^= h >> 29;
+            }
+            return h;
+        }
+
+        VkDescriptorPool NewCachePool()
+        {
+            static const VkDescriptorPoolSize sizes[] = { { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192 } };
+            VkDescriptorPoolCreateInfo dpci{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+            dpci.maxSets = 2048;
+            dpci.poolSizeCount = 1;
+            dpci.pPoolSizes = sizes;
+            VkDescriptorPool pool = VK_NULL_HANDLE;
+            if (vkCreateDescriptorPool(s_device, &dpci, nullptr, &pool) != VK_SUCCESS)
+                return VK_NULL_HANDLE;
+            s_cachePools.push_back(pool);
+            if (s_cachePools.size() % 4 == 0)
+                fprintf(stderr, "[renderer] set cache: %zu descriptor pools\n", s_cachePools.size());
+            return pool;
+        }
+
+        // A set of `setLayout` for the cache: a zombie no command buffer can still use, or a new one.
+        VkDescriptorSet CacheSet(VkDescriptorSetLayout setLayout)
+        {
+            for (size_t i = 0; i < s_zombies.size(); i++)
+                if (s_zombies[i].setLayout == setLayout && s_begins >= s_zombies[i].begins + 13)
+                {
+                    VkDescriptorSet set = s_zombies[i].set;
+                    s_zombies[i] = s_zombies.back();
+                    s_zombies.pop_back();
+                    return set;
+                }
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                if (s_cachePools.empty() || attempt == 1)
+                    if (!NewCachePool())
+                        return VK_NULL_HANDLE;
+                VkDescriptorSetAllocateInfo dsai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+                dsai.descriptorPool = s_cachePools.back();
+                dsai.descriptorSetCount = 1;
+                dsai.pSetLayouts = &setLayout;
+                VkDescriptorSet set = VK_NULL_HANDLE;
+                if (vkAllocateDescriptorSets(s_device, &dsai, &set) == VK_SUCCESS)
+                    return set;
+            }
+            return VK_NULL_HANDLE;
+        }
+
+        void Bury(const CachedSet& c)
+        {
+            s_zombies.push_back({ c.setLayout, c.set, s_begins });
+        }
+    }
+
+    void PushCached(VkCommandBuffer cmd, VkPipelineBindPoint bindPoint, VkPipelineLayout layout, uint32_t set,
+        uint32_t writeCount, const VkWriteDescriptorSet* writes)
+    {
+        if (!s_emulated || !s_cacheOn || !s_cacheWindow.load(std::memory_order_relaxed))
+        {
+            Push()(cmd, bindPoint, layout, set, writeCount, writes);
+            return;
+        }
+        VkDescriptorSet ds = VK_NULL_HANDLE;
+        {
+            std::lock_guard lock(s_mutex);
+            static VkPipelineLayout lastLayout = VK_NULL_HANDLE;
+            static uint32_t lastSet = ~0u;
+            static VkDescriptorSetLayout lastSetLayout = VK_NULL_HANDLE;
+            if (layout != lastLayout || set != lastSet)
+            {
+                auto it = s_pipelineLayouts.find(layout);
+                if (it == s_pipelineLayouts.end() || set >= it->second.sets.size() || !it->second.sets[set])
+                    lastSetLayout = VK_NULL_HANDLE;
+                else
+                    lastSetLayout = it->second.sets[set];
+                lastLayout = layout;
+                lastSet = set;
+            }
+            const VkDescriptorSetLayout setLayout = lastSetLayout;
+            bool cacheable = setLayout != VK_NULL_HANDLE;
+            thread_local std::vector<uint64_t> key;
+            key.clear();
+            key.push_back(uint64_t(reinterpret_cast<uintptr_t>(setLayout)));
+            for (uint32_t i = 0; cacheable && i < writeCount; i++)
+            {
+                const VkWriteDescriptorSet& w = writes[i];
+                if (w.descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || w.descriptorCount != 1 || !w.pImageInfo ||
+                    w.dstArrayElement != 0)
+                {
+                    cacheable = false;
+                    break;
+                }
+                key.push_back(uint64_t(w.dstBinding) << 32 | uint32_t(w.pImageInfo->imageLayout));
+                key.push_back(uint64_t(reinterpret_cast<uintptr_t>(w.pImageInfo->imageView)));
+                key.push_back(uint64_t(reinterpret_cast<uintptr_t>(w.pImageInfo->sampler)));
+            }
+            if (cacheable)
+            {
+                const uint64_t h = HashKey(key);
+                auto it = s_cache.find(h);
+                if (it != s_cache.end() && it->second.key == key)
+                {
+                    ds = it->second.set;
+                    s_cacheHits++;
+                }
+                else if (it == s_cache.end())
+                {
+                    if (s_cache.size() >= kCacheMax)
+                    {
+                        for (auto& [hash, c] : s_cache)
+                            Bury(c);
+                        s_cache.clear();
+                        s_cacheByView.clear();
+                        fprintf(stderr, "[renderer] set cache: full (%zu sets), started over\n", kCacheMax);
+                    }
+                    ds = CacheSet(setLayout);
+                    if (ds)
+                    {
+                        thread_local std::vector<VkWriteDescriptorSet> copy;
+                        copy.assign(writes, writes + writeCount);
+                        for (VkWriteDescriptorSet& w : copy)
+                            w.dstSet = ds;
+                        vkUpdateDescriptorSets(s_device, writeCount, copy.data(), 0, nullptr);
+                        CachedSet& c = s_cache[h];
+                        c.key = key;
+                        c.setLayout = setLayout;
+                        c.set = ds;
+                        for (uint32_t i = 0; i < writeCount; i++)
+                        {
+                            std::vector<uint64_t>& v = s_cacheByView[writes[i].pImageInfo->imageView];
+                            if (std::find(v.begin(), v.end(), h) == v.end())
+                                v.push_back(h);
+                        }
+                        s_cacheMisses++;
+                    }
+                }
+                // (else a hash collision with another set: pushed as before)
+            }
+        }
+        if (ds)
+            vkCmdBindDescriptorSets(cmd, bindPoint, layout, set, 1, &ds, 0, nullptr);
+        else
+            EmulatedPush(cmd, bindPoint, layout, set, writeCount, writes);
+    }
+
+    void ForgetImageView(VkImageView view)
+    {
+        if (!s_emulated || !s_cacheOn || view == VK_NULL_HANDLE)
+            return;
+        std::lock_guard lock(s_mutex);
+        auto v = s_cacheByView.find(view);
+        if (v == s_cacheByView.end())
+            return;
+        for (uint64_t h : v->second)
+        {
+            auto it = s_cache.find(h);
+            if (it == s_cache.end())
+                continue;
+            Bury(it->second);
+            s_cache.erase(it);
+        }
+        s_cacheByView.erase(v);
+    }
+
+    bool CacheAlternates() { return s_cacheAlt; }
+    void SetCacheWindow(bool on) { s_cacheWindow.store(on, std::memory_order_relaxed); }
+
+    void CacheStats(unsigned long long& hits, unsigned long long& misses, unsigned& held)
+    {
+        std::lock_guard lock(s_mutex);
+        hits = s_cacheHits;
+        misses = s_cacheMisses;
+        held = unsigned(s_cache.size());
+    }
+
     bool WantExtension(VkPhysicalDevice physical)
     {
         uint32_t count = 0;
@@ -192,6 +401,7 @@ namespace pushfb
         if (s_emulated)
         {
             std::lock_guard lock(s_mutex);
+            s_begins++;
             auto it = s_cmdPools.find(cmd);
             if (it != s_cmdPools.end())
             {
