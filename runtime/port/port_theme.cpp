@@ -27,6 +27,28 @@ namespace port::theme
         double s_lastPad = -1.0, s_lastPointer = 0.0;
 
         bool NavLeft() { return ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft) || ImGui::IsKeyPressed(ImGuiKey_LeftArrow) || ImGui::IsKeyPressed(ImGuiKey_GamepadLStickLeft); }
+
+        // A finger that moved before letting go was scrolling the list, not choosing: the row it lands on (the list
+        // scrolls under it, so the finger stays on the same row) must not change. Before, dragging the Graphics list
+        // by its Aspect Ratio row switched it to 16:9 with bars, and a slider took the finger's place.
+        bool Moved()
+        {
+            const ImGuiIO& io = ImGui::GetIO();
+            const float slop = 10.0f * S();
+            return io.MouseDragMaxDistanceSqr[0] > slop * slop;
+        }
+        bool Tapped(bool pressed)
+        {
+            // (Only a press the pointer made: a pad's A or a key activates without moving it.)
+            return pressed && !(ImGui::GetIO().MouseReleased[0] && Moved());
+        }
+        // A finger moving the list up or down (a slider under it keeps its value).
+        bool Scrolling()
+        {
+            const ImGuiIO& io = ImGui::GetIO();
+            const float dy = std::fabs(io.MousePos.y - io.MouseClickedPos[0].y), dx = std::fabs(io.MousePos.x - io.MouseClickedPos[0].x);
+            return io.MouseDown[0] && dy > 10.0f * S() && dy > dx;
+        }
         bool NavRight() { return ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight) || ImGui::IsKeyPressed(ImGuiKey_RightArrow) || ImGui::IsKeyPressed(ImGuiKey_GamepadLStickRight); }
 
         void NoteHelp(const char* help)
@@ -111,7 +133,7 @@ namespace port::theme
             const float w = ImGui::GetContentRegionAvail().x, h = kRowH * s;
             ImGui::PushID(label);
             const ImVec2 a = ImGui::GetCursorScreenPos();
-            const bool clicked = ImGui::InvisibleButton("##c", ImVec2(w, h));
+            const bool clicked = Tapped(ImGui::InvisibleButton("##c", ImVec2(w, h)));
             const ImGuiID id = ImGui::GetItemID();
             const bool focused = ImGui::IsItemFocused(), hot = focused || ImGui::IsItemHovered() || ImGui::IsItemActive();
             const bool off = Disabled();
@@ -550,7 +572,7 @@ namespace port::theme
         const float s = S();
         ImGui::PushID(label);
         ImGui::BeginDisabled(!enabled);
-        const bool pressed = ImGui::InvisibleButton("##b", size);
+        const bool pressed = Tapped(ImGui::InvisibleButton("##b", size));
         const ImGuiID id = ImGui::GetItemID();
         const bool active = ImGui::IsItemActive();
         const bool hot = ImGui::IsItemHovered() || ImGui::IsItemFocused() || active;
@@ -622,7 +644,7 @@ namespace port::theme
     {
         const float s = S();
         ImGui::PushID(label);
-        const bool pressed = ImGui::InvisibleButton("##t", size);
+        const bool pressed = Tapped(ImGui::InvisibleButton("##t", size));
         const ImGuiID id = ImGui::GetItemID();
         const bool hot = ImGui::IsItemHovered() || ImGui::IsItemFocused() || ImGui::IsItemActive();
         ImGui::PopID();
@@ -680,7 +702,7 @@ namespace port::theme
         const float w = ImGui::GetContentRegionAvail().x, h = kRowH * s;
         ImGui::PushID(label);
         const ImVec2 a = ImGui::GetCursorScreenPos();
-        bool changed = ImGui::InvisibleButton("##s", ImVec2(w, h));
+        bool changed = Tapped(ImGui::InvisibleButton("##s", ImVec2(w, h)));
         const ImGuiID id = ImGui::GetItemID();
         const bool focused = ImGui::IsItemFocused(), hot = focused || ImGui::IsItemHovered() || ImGui::IsItemActive();
         const bool off = Disabled();
@@ -728,6 +750,7 @@ namespace port::theme
         const ImVec2 a = ImGui::GetCursorScreenPos();
         ImGui::InvisibleButton("##v", ImVec2(w, h));
         const ImGuiID id = ImGui::GetItemID();
+        const bool activated = ImGui::IsItemActivated();
         const bool focused = ImGui::IsItemFocused(), active = ImGui::IsItemActive(), hot = focused || active || ImGui::IsItemHovered();
         const bool off = Disabled();
         NoteHelp(help);
@@ -736,7 +759,12 @@ namespace port::theme
         const float barW = std::min(300 * s, w * 0.46f);
         const ImVec2 ba(b.x - barW - 10 * s, a.y + 13 * s), bb(b.x - 10 * s, b.y - 13 * s);
         const float old = *value;
-        if (active && ImGui::GetIO().MousePos.x >= ba.x - 20 * s)
+        ImGuiStorage* st = ImGui::GetStateStorage();
+        if (activated)
+            st->SetFloat(id + 7, *value);  // the value when the finger landed
+        if (active && Scrolling())
+            *value = st->GetFloat(id + 7, *value);  // scrolling the list, not sliding: as it was
+        else if (active && ImGui::GetIO().MousePos.x >= ba.x - 20 * s)
         {
             float t = std::clamp((ImGui::GetIO().MousePos.x - ba.x) / (bb.x - ba.x), 0.0f, 1.0f);
             float v = min + t * (max - min);
@@ -791,7 +819,7 @@ namespace port::theme
         const float w = ImGui::GetContentRegionAvail().x, h = kRowH * s;
         ImGui::PushID(label);
         const ImVec2 a = ImGui::GetCursorScreenPos();
-        const bool pressed = ImGui::InvisibleButton("##a", ImVec2(w, h));
+        const bool pressed = Tapped(ImGui::InvisibleButton("##a", ImVec2(w, h)));
         const ImGuiID id = ImGui::GetItemID();
         const bool hot = ImGui::IsItemFocused() || ImGui::IsItemHovered() || ImGui::IsItemActive();
         const bool off = Disabled();
