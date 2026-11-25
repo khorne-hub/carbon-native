@@ -99,6 +99,8 @@ namespace gpu::renderer
     {
         uint64_t draws, skipped, resolves, submits, pipelines, uploads, gpuBusyUs, passes, constantUploads, gpuExecUs, tileSkips, snapshotBytes, shadowWaits, shaderCacheHits, pipelineSkips, lateFrames;
         uint64_t narrowedRanges;  // HFR M3: large vertex ranges copied or guarded as the draw's vertices only
+        uint64_t staticRanges, staticBytes;  // Android: small static vertex ranges read in place, not copied (NFSMW_SNAP_STATIC)
+        uint64_t pipelineBinds, constantBinds, textureBinds, pushes, dynamicCopies;  // per-draw state changes recorded
     };
     Stats GetStats();
     // The scaled data path (internal resolution above 1x), totals so far:
@@ -200,6 +202,10 @@ namespace gpu::renderer
     };
     inline uint64_t g_cpBusyNs = 0, g_cpWaitNs = 0, g_cpWaitKindNs[CP_WAIT_KINDS] = {};
     inline thread_local bool t_commandProcessor = false;
+    // The presenter, before its frame's submit: until the renderer's work for that frame is in the queue (the
+    // renderer records on a thread of its own on Mali: NFSMW_DEFER_CMD). Returns at once otherwise.
+    void WaitFrontSubmitted();
+
     struct CpWaitTimer
     {
         CpWait kind;

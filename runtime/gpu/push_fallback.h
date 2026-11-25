@@ -44,4 +44,21 @@ namespace pushfb
 
     // Counters for the log: sets allocated, pools made.
     void Stats(unsigned long long& sets, unsigned& pools);
+
+    // The renderer's per-draw texture sets (combined image samplers): with the
+    // fallback, each distinct set (layout, bindings, views, samplers, layouts)
+    // is allocated and written once, from pools of its own, and bound again
+    // after that; without it, a push. Every image view a pushed set may hold
+    // goes through ForgetImageView before it is destroyed (its sets leave the
+    // cache and are reused once no command buffer recorded before can still
+    // run: 13 BeginCommandBuffer calls later, the renderer having 12 slots).
+    // NFSMW_SET_CACHE=0: plain pushes.
+    void PushCached(VkCommandBuffer cmd, VkPipelineBindPoint bindPoint, VkPipelineLayout layout, uint32_t set,
+        uint32_t writeCount, const VkWriteDescriptorSet* writes);
+    void ForgetImageView(VkImageView view);
+    // NFSMW_SET_CACHE=alt (measurement): the renderer turns the cache on in odd 120-frame windows.
+    bool CacheAlternates();
+    void SetCacheWindow(bool on);
+    // Counters for the log: hits, misses (sets written), sets held.
+    void CacheStats(unsigned long long& hits, unsigned long long& misses, unsigned& held);
 }

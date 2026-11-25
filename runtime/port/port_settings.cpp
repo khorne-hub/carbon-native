@@ -90,6 +90,11 @@ namespace port
             return kSmoothSceneScale;
         if (!LowEndActive() || !std::strstr(s_gpu, "Mali"))
             return 100;  // (safe mode turns the low-end mode on anywhere: only Mali was measured)
+        // Two cores or fewer of the small Bifrost GPUs (Moto g06: Mali-G52 MC2): 25 %. At 50 % its game menus (the
+        // garage) ran at 19 fps and races at 16; at 25 % the menus 31-39 (round 4).
+        if ((std::strstr(s_gpu, "G52") || std::strstr(s_gpu, "G51") || std::strstr(s_gpu, "G31")) &&
+            (std::strstr(s_gpu, "MC1") || std::strstr(s_gpu, "MC2")))
+            return 25;
         if (std::strstr(s_gpu, "G52") || std::strstr(s_gpu, "G51") || std::strstr(s_gpu, "G31") || std::strstr(s_gpu, "G71") ||
             std::strstr(s_gpu, "G72") || std::strstr(s_gpu, "T8"))
             return 50;

@@ -118,11 +118,31 @@ namespace hostcpu
                 std::sort(seen.begin(), seen.end(), [](const Seen& a, const Seen& b) { return a.delta > b.delta; });
                 // As many as there are big cores, and one more (the three of a two-big-core phone add up to ~1.7
                 // cores of work at 30 fps), each busy at least 15 % of a core (30 of 200 ticks).
+                // NFSMW_BIG_THREADS=<name>,...: exactly those on the big cores (a guest thread by its "g<N>"
+                // prefix: g2 is g2-<entry>), every other one of ours on the little ones (to compare placements).
+                static const std::vector<std::string> fixed = [] {
+                    std::vector<std::string> names;
+                    if (const char* v = std::getenv("NFSMW_BIG_THREADS"))
+                        for (const char* p = v; *p;)
+                        {
+                            const char* e = strchr(p, ',');
+                            names.emplace_back(p, e ? size_t(e - p) : strlen(p));
+                            p = e ? e + 1 : p + strlen(p);
+                        }
+                    return names;
+                }();
+                auto fixedBig = [&](const std::string& name) {
+                    for (const std::string& f : fixed)
+                        if (name == f || (name.size() > f.size() && name.compare(0, f.size(), f) == 0 && name[f.size()] == '-'))
+                            return true;
+                    return false;
+                };
                 int heavy = 0;
                 std::string text;
                 for (const Seen& s : seen)
                 {
-                    const bool big = OursHeavyCandidate(s.name) && heavy < s_bigCount + 1 && s.delta >= 30;
+                    const bool big = !fixed.empty() ? fixedBig(s.name)
+                                                    : OursHeavyCandidate(s.name) && heavy < s_bigCount + 1 && s.delta >= 30;
                     if (big)
                         heavy++;
                     const int want = big ? 1 : 0;
