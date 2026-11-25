@@ -1132,6 +1132,60 @@ namespace
     // loop around them (it ran ~6% of the sound thread recompiled), with the
     // registers the ops see set as the game's loop has them.
     constexpr uint32_t kOpTable = 0x82B69EC8;
+    constexpr uint32_t kOpZero = 0x8205E0D0, kOpHalf = 0x820639DC;
+
+    // The busiest of the program's ops (~60% of its ~130 thousand a second in free roam), done here instead of
+    // calling them: r3 is the frame (f), the result goes back in r3. false: not one of these (or the table no longer
+    // points at the game's own), call it.
+    bool InlineOp(uint32_t target, uint64_t frame, PPCContext& ctx, uint8_t* base)
+    {
+        const uint32_t f = uint32_t(frame);
+        switch (target)
+        {
+        case 0x826A6488:  // op 10: frame[20] against two ranges, with a latch at +16 (and +17 = "just entered")
+        {
+            const int32_t v = int32_t(LdU32(base, f + 20));
+            if (v >= int32_t(LdU32(base, f)) && v <= int32_t(LdU32(base, f + 4)))
+            {
+                if (base[f + 16] == 0)
+                {
+                    base[f + 16] = 1;
+                    base[f + 17] = 1;
+                    ctx.r3.u64 = 1;
+                    return true;
+                }
+            }
+            else if (v >= int32_t(LdU32(base, f + 8)) && v <= int32_t(LdU32(base, f + 12)))
+                base[f + 16] = 0;
+            base[f + 17] = 0;
+            ctx.r3.u64 = 0;
+            return true;
+        }
+        case 0x826A6AE8:  // op 17: the word at f + 4 * (i + 1) for 1 <= i = frame[4] <= the byte at f, else 0
+        {
+            const int32_t i = int32_t(LdU32(base, f + 4));
+            ctx.r3.u64 = (i <= 0 || i > int32_t(base[f])) ? 0 : LdU32(base, f + ((uint32_t(i + 1) << 2) & 0xFFFFFFFCu));
+            return true;
+        }
+        case 0x826A6D60:  // op 36: frame[0] + frame[1] (64-bit, as the game's add leaves it)
+            ctx.r3.u64 = uint64_t(LdU32(base, f + 4)) + uint64_t(LdU32(base, f));
+            return true;
+        case 0x826A6CB8:  // op 35: round(frame[0] (float) * frame[2] * frame[1]) half away from zero, fctiwz
+        {
+            ctx.fpscr.disableFlushMode();
+            const float a = float(double(int32_t(LdU32(base, f + 8))));
+            const float b = float(double(int32_t(LdU32(base, f + 4))));
+            float x = (a * b) * LdF(base, f);
+            const float half = LdF(base, kOpHalf);
+            x = x < LdF(base, kOpZero) ? x - half : x + half;
+            const double d = x;
+            const int32_t r = d > 2147483647.0 ? INT32_MAX : !(d > -2147483649.0) ? INT32_MIN : int32_t(d);
+            ctx.r3.u64 = uint32_t(r);
+            return true;
+        }
+        }
+        return false;
+    }
     std::atomic<uint64_t> s_opCalls[256];
     bool Interp(PPCContext& ctx, uint8_t* base)
     {
@@ -1156,7 +1210,8 @@ namespace
             ctx.r11.u64 = target;
             ctx.ctr.u64 = target;
             ctx.lr = 0x826A7EE0;
-            PPCCallIndirect(ctx, base, target);
+            if (!InlineOp(target, frame, ctx, base))
+                PPCCallIndirect(ctx, base, target);
             const uint32_t f = uint32_t(frame);
             uint64_t p = pc + 4;
             for (uint32_t i = 0; i < base[uint32_t(pc) + 1]; i++, p += 8)
