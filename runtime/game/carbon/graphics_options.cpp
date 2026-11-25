@@ -125,7 +125,7 @@ namespace
             }
             char key[32] = {};
             int iv = 0;
-            if (std::sscanf(line, "set %31s %d", key, &iv) == 2)  // "set world|env|road|mirror|blur|scale|rate|tone|ui N", live
+            if (std::sscanf(line, "set %31s %d", key, &iv) == 2)  // "set world|env|road|mirror|blur|scale|rate|tone|ui|carlod N", live
             {
                 port::Prefs& pr = port::P();
                 if (!std::strcmp(key, "world")) pr.gameWorldDetail = iv;
