@@ -83,4 +83,8 @@ namespace game::hud
         float x0, x1, y0, y1;
     };
     int DrawnBoxes(ClipRect* out, int max, uint64_t* ageMs = nullptr);
+
+    // The rear-view mirror as the game has it (game/carbon/graphics_options.cpp): on Android it is off in this
+    // port, so false (the HUD leaves its frame out too) unless "set mirror 1" (poke.txt, measuring) gives it back.
+    bool MirrorFromGame();
 }

@@ -32,6 +32,7 @@
 #include <stdafx.h>
 #include <kernel/function.h>
 #include <game/hfr.h>
+#include <game/hud_layout.h>
 #include <gpu/command_processor.h>
 
 #ifdef __ANDROID__
@@ -52,6 +53,7 @@ extern "C" PPC_FUNC(__imp__sub_82506AA0);
 extern "C" PPC_FUNC(__imp__sub_824F00E0);
 extern "C" PPC_FUNC(__imp__sub_825A4278);
 extern "C" PPC_FUNC(__imp__sub_825AA5E0);
+extern "C" PPC_FUNC(__imp__sub_822C99A0);
 extern "C" PPC_FUNC(__imp__sub_8236AAE8);
 extern "C" PPC_FUNC(__imp__sub_8231DEC8);
 
@@ -89,6 +91,9 @@ namespace
     // NFSC_POKE=1 (env.txt): read poke.txt.
     const bool s_pokeDev = [] { const char* v = std::getenv("NFSC_POKE"); return v && v[0] == '1'; }();
     float s_carLodPoke = 0.0f;  // "set carlod N" (tenths: 25 = x2.5), measuring; 0: the world detail's (ApplyCarLod)
+    float s_copLodPoke = 0.0f;  // "set coplod N" (tenths), measuring; 0: the world detail's (CopLodFactor)
+    bool s_flaresOff = false;   // "set flares 0": the cars' lights not drawn (measuring only)
+    float s_racerLodPoke = 0.0f;  // "set racerlod N" (tenths): the same for the racing cars, the player's too (pictures only)
     // The rear-view mirror is off in this port, always (the owner's call, 2026-11-25: the look-back button covers it):
     // "set mirror 1" (measuring only) gives the game its own way again.
     bool s_mirrorGame = false;
@@ -141,6 +146,9 @@ namespace
                 else if (!std::strcmp(key, "tone")) video::SetPresentDev(iv, -2);
                 else if (!std::strcmp(key, "ui")) video::SetPresentDev(-2, iv);
                 else if (!std::strcmp(key, "carlod")) s_carLodPoke = float(iv) / 10.0f;
+                else if (!std::strcmp(key, "coplod")) s_copLodPoke = float(iv) / 10.0f;
+                else if (!std::strcmp(key, "flares")) s_flaresOff = iv == 0;
+                else if (!std::strcmp(key, "racerlod")) s_racerLodPoke = float(iv) / 10.0f;
                 fprintf(stderr, "[detail] set %s %d\n", key, iv);
                 continue;
             }
@@ -238,11 +246,13 @@ namespace
     // sooner, with fewer draws. The racing cars' first one stays: the player's car (~300 px behind it) keeps its
     // whole model. Checked against the game's values first; anything else: left alone.
     constexpr uint32_t kCarLod = 0x8205DBF0, kTrafficLod = 0x8205DC08;
+    const float kCarLodGame[2][4] = { { 120.0f, 25.0f, 20.0f, 10.0f }, { 80.0f, 40.0f, 20.0f, 10.0f } };
+    int s_carLodState = 0;  // 0 unchecked, 1 the game's values, -1 not them (off)
     void ApplyCarLod(uint8_t* base, int world)
     {
-        static const float kGame[2][4] = { { 120.0f, 25.0f, 20.0f, 10.0f }, { 80.0f, 40.0f, 20.0f, 10.0f } };
+        const auto& kGame = kCarLodGame;
         static const float envFactor = [] { const char* v = std::getenv("NFSC_CAR_LOD"); return v ? float(std::atof(v)) : 0.0f; }();
-        static int state = 0;  // 0 unchecked, 1 the game's values, -1 not them (off)
+        int& state = s_carLodState;
         static float applied = 1.0f;
         auto load = [&](uint32_t a) { const uint32_t w = PPC_LOAD_U32(a); float f; std::memcpy(&f, &w, 4); return f; };
         auto store = [&](uint32_t a, float f) { uint32_t w; std::memcpy(&w, &f, 4); PPC_STORE_U32(a, w); };
@@ -351,26 +361,100 @@ namespace
     // NFSC_CAR_STATS=1: every 5 s, the cars' draws on PLAYER1 and how many were drawn (not culled).
     const bool s_carsGamePixelMin = [] { const char* v = std::getenv("NFSC_CAR_PIXELMIN"); return !(v && v[0] == '0'); }();
     const bool s_carStats = [] { const char* v = std::getenv("NFSC_CAR_STATS"); return v && v[0] == '1'; }();
+    // NFSC_CAR_STATS: the model each cop took on PLAYER1 (0 the whole one .. 4), from its size as the draw saw it.
+    uint64_t s_copModels[5] = {}, s_copModelsGame[5] = {};
+    int ModelOf(uint8_t* base, int32_t size)
+    {
+        // The draw's choice (0x825A4688): the whole model from 120 px (a literal), then the racing table's entries.
+        if (float(size) >= 120.0f)
+            return 0;
+        int lod = 0;
+        for (int i = 1; i < 4; i++)
+        {
+            const uint32_t w = PPC_LOAD_U32(kCarLod + i * 4);
+            float t;
+            std::memcpy(&t, &w, 4);
+            if (float(size) < t)
+                lod = i;
+        }
+        return lod + 1 > 4 ? 4 : lod + 1;
+    }
 
-    void NoteCarDraw(uint8_t* base, uint32_t view, bool drawn)
+    void NoteCarDraw(uint8_t* base, uint32_t view, bool drawn, int usage)
     {
         if (!s_carStats || view != View(kPlayer1))
             return;
-        static uint64_t calls = 0, shown = 0;
+        static uint64_t calls = 0, shown = 0, byUsage[4] = {}, shownByUsage[4] = {};
         static auto last = std::chrono::steady_clock::now();
         calls++;
         shown += drawn;
+        const int u = std::clamp(usage, 0, 3);
+        byUsage[u]++;
+        shownByUsage[u] += drawn;
         const auto now = std::chrono::steady_clock::now();
         if (now - last >= std::chrono::seconds(5))
         {
             fprintf(stderr, "[detail] cars on PLAYER1: %llu draws, %llu drawn (%llu not: too small or out of view) in 5 s; PixelMinSize the game's %u, "
-                "world detail's %u, the cars' %s\n", (unsigned long long)calls, (unsigned long long)shown,
+                "world detail's %u, the cars' %s; by usage (racing/cop/traffic/other) drawn %llu/%llu/%llu/%llu of %llu/%llu/%llu/%llu\n",
+                (unsigned long long)calls, (unsigned long long)shown,
                 (unsigned long long)(calls - shown), s_pmsGame[kPlayer1], s_pmsWritten[kPlayer1],
-                s_carsGamePixelMin ? "the game's" : "the world detail's (NFSC_CAR_PIXELMIN=0)");
+                s_carsGamePixelMin ? "the game's" : "the world detail's (NFSC_CAR_PIXELMIN=0)",
+                (unsigned long long)shownByUsage[0], (unsigned long long)shownByUsage[1], (unsigned long long)shownByUsage[2],
+                (unsigned long long)shownByUsage[3], (unsigned long long)byUsage[0], (unsigned long long)byUsage[1],
+                (unsigned long long)byUsage[2], (unsigned long long)byUsage[3]);
+            if (s_copModelsGame[0] + s_copModelsGame[1] + s_copModelsGame[2] + s_copModelsGame[3] + s_copModelsGame[4])
+                fprintf(stderr, "[detail] cops' models 0..4 (0 the whole one): taken %llu/%llu/%llu/%llu/%llu, the game's choice %llu/%llu/%llu/%llu/%llu\n",
+                    (unsigned long long)s_copModels[0], (unsigned long long)s_copModels[1], (unsigned long long)s_copModels[2],
+                    (unsigned long long)s_copModels[3], (unsigned long long)s_copModels[4], (unsigned long long)s_copModelsGame[0],
+                    (unsigned long long)s_copModelsGame[1], (unsigned long long)s_copModelsGame[2], (unsigned long long)s_copModelsGame[3],
+                    (unsigned long long)s_copModelsGame[4]);
+            for (int i = 0; i < 5; i++)
+                s_copModels[i] = s_copModelsGame[i] = 0;
             calls = shown = 0;
+            for (int i = 0; i < 4; i++)
+                byUsage[i] = shownByUsage[i] = 0;
             last = now;
         }
     }
+
+    // A car's usage, as the car draw has it (sub_825A4278: the car's render info +1016, its type info, +148; Most
+    // Wanted's CarUsageType): 0 racing (the player's car, rivals), 1 cop (the draw counts these on its view at +84),
+    // 2 traffic (its own LOD table), else other; -1 none.
+    int CarUsage(uint8_t* base, uint32_t info)
+    {
+        if (info < 0x40000000u)
+            return -1;
+        const uint32_t type = PPC_LOAD_U32(info + 1016);
+        if (type < 0x40000000u)
+            return -1;
+        const uint32_t u = PPC_LOAD_U32(type + 148);
+        return u < 3 ? int(u) : 3;
+    }
+
+    // The cops' models in a pursuit (a car draw with usage 1): the car draw picks a car's model by its size on
+    // screen (eView::GetPixelSize, sub_822C99A0, called at its start: the whole model from 120 px, a literal at
+    // 0x82062AD8 the code loads, not the table's first entry; then the table from 0x8205DBF0 + 4 for the smaller
+    // ones). While a cop is drawn its size comes back divided by this factor (never below what the draw culls at:
+    // PixelMinSize + 10), so it takes each simpler model that much sooner: through the 3D resolution's scale where
+    // it shows no more of it. The player's car and the rivals keep theirs; the culling doesn't change.
+    constexpr float kCopLodMax = 2.5f;
+    float CopLodFactor()
+    {
+        static const float env = [] { const char* v = std::getenv("NFSC_COP_LOD"); return v ? float(std::atof(v)) : 0.0f; }();
+        if (s_copLodPoke > 0.0f)
+            return s_copLodPoke;
+        if (env > 0.0f)
+            return env;
+        // Of factory in the low-end mode: by the 3D resolution (per axis), up to 2.5 (25 %: the Moto g06's Auto),
+        // 2 at 50 %; at full resolution (the Galaxy) the game's.
+        if (!port::LowEndActive())
+            return 1.0f;
+        return std::clamp(100.0f / float(std::max(port::SceneScalePercent(), 1)), 1.0f, kCopLodMax);
+    }
+
+    // The factor GetPixelSize divides by on this thread (the car draw's), 0 none; the car's usage while it is drawn.
+    thread_local float t_carPixelScale = 0.0f;
+    thread_local int t_carUsage = -1;
 
     uint32_t CarsWithGamePixelMin(uint8_t* base, uint32_t view)
     {
@@ -449,6 +533,19 @@ PPC_FUNC(sub_825A4278)
 {
 #ifdef __ANDROID__
     const uint32_t drawView = ctx.r4.u32;
+    const int usage = CarUsage(base, ctx.r3.u32);
+    const float copLod = usage == 1 ? CopLodFactor() : usage == 0 ? s_racerLodPoke : 0.0f;
+    t_carUsage = drawView == View(kPlayer1) ? usage : -1;
+    if (copLod > 1.0f)
+    {
+        t_carPixelScale = copLod;
+        static float logged = 0.0f;
+        if (copLod != logged)
+        {
+            logged = copLod;
+            fprintf(stderr, "[detail] cops' models: their size on screen / %.2f for the model they take\n", copLod);
+        }
+    }
     if (const uint32_t view = CarsWithGamePixelMin(base, drawView))
     {
         __imp__sub_825A4278(ctx, base);
@@ -456,7 +553,9 @@ PPC_FUNC(sub_825A4278)
     }
     else
         __imp__sub_825A4278(ctx, base);
-    NoteCarDraw(base, drawView, ctx.r3.u32 != 0);  // 0: culled (0x825A7270)
+    t_carPixelScale = 0.0f;
+    t_carUsage = -1;
+    NoteCarDraw(base, drawView, ctx.r3.u32 != 0, usage);  // 0: culled (0x825A7270)
 #else
     __imp__sub_825A4278(ctx, base);
 #endif
@@ -485,6 +584,8 @@ PPC_FUNC(sub_8236AAE8)
 // string at 0x8207E6BC, hashed, looked up in the camera's attributes at +24 by sub_825B2248: "this camera shows the
 // rear-view mirror"; the camera menu's MIRROR_HELP_ON/OFF line asks it too, sub_82661940). With only the hook above
 // the race HUD still drew the empty frame (Moto, Beachfront, 2026-11-25). No here as well: no camera has a mirror.
+// (Neither took the frame away: it is the HUD's top-level group MIRROR_FADER, 7FAC287B, drawn whatever these say;
+// game/carbon/hud_layout.cpp leaves it out with MirrorFromGame below.)
 PPC_FUNC(sub_8231DEC8)
 {
 #ifdef __ANDROID__
@@ -497,9 +598,45 @@ PPC_FUNC(sub_8231DEC8)
     __imp__sub_8231DEC8(ctx, base);
 }
 
+namespace game::hud
+{
+    bool MirrorFromGame()
+    {
+#ifdef __ANDROID__
+        return s_mirrorGame;
+#else
+        return true;
+#endif
+    }
+}
+
+// eView::GetPixelSize (r3 the view, r4 the position, f1 the radius; the size in pixels in r3, 0 behind): while a cop
+// is drawn (t_carPixelScale), divided for its model's choice (CopLodFactor).
+PPC_FUNC(sub_822C99A0)
+{
+#ifdef __ANDROID__
+    const float k = t_carPixelScale;
+    const uint32_t view = ctx.r3.u32;
+    __imp__sub_822C99A0(ctx, base);
+    const int32_t size = ctx.r3.s32;
+    const int32_t keep = int32_t(PPC_LOAD_U32(view + 0x2C)) + 10;  // the draw culls below PixelMinSize (+10 in a case)
+    if (k > 1.0f && size > keep)
+        ctx.r3.u64 = uint64_t(uint32_t(std::max(keep, int32_t(float(size) / k))));
+    if (s_carStats && t_carUsage == 1 && size >= keep)
+    {
+        s_copModelsGame[ModelOf(base, size)]++;
+        s_copModels[ModelOf(base, ctx.r3.s32)]++;
+    }
+#else
+    __imp__sub_822C99A0(ctx, base);
+#endif
+}
+
 PPC_FUNC(sub_825AA5E0)
 {
 #ifdef __ANDROID__
+    if (s_flaresOff)
+        return;
     if (const uint32_t view = CarsWithGamePixelMin(base, ctx.r3.u32))
     {
         __imp__sub_825AA5E0(ctx, base);
