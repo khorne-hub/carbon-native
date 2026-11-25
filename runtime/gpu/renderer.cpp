@@ -2837,6 +2837,14 @@ namespace gpu::renderer
         struct RenderTarget* s_lowGradeTarget = nullptr;  // the low target the grade drew into
         Rect s_lowGradeRect{};                     // and where (guest pixels)
         uint64_t s_lowFrames = 0, s_lowGradeFrames = 0;  // frames drawn low, and of those switched by the grade
+        // The front end's 3D scenes too (the main menu's garage, the car lots: ~1,200 draws of cars with their
+        // reflections, 9-11 fps at 1x on a Moto g06): a frame starts low there when the two frames before it had
+        // the colour grade (a 3D scene under the menus); the grade ends the low part as in a race, and the game's
+        // menus are drawn after it, at 1x. A menu without a 3D scene has no grade: its first frame is drawn low
+        // (one frame, then 1x). NFSMW_LOW_MENUS=0: racing only, as before.
+        const bool s_lowMenus = [] { const char* v = std::getenv("NFSMW_LOW_MENUS"); return !(v && v[0] == '0'); }();
+        bool s_gradeThisFrame = false;
+        uint32_t s_gradeStreak = 0;  // frames in a row with the grade
 #endif
         int32_t s_shadowResolutionSetting = settings::kShadowResolutionDefault;
         uint32_t s_scalePitchMin = 640, s_scalePitchMax = 1280;
@@ -9593,6 +9601,13 @@ layout(std430, set = 0, binding = 3) readonly buffer ScaledTable { uint s_table[
 // width, height: the output (host pixels when scaled: from the scaled memory,
 // at sx / denX x sy / denY host pixels per guest pixel).
 layout(push_constant) uniform P { uint base, pitch, tiled, endian, format, swizzle, width, height, sx, sy, slotWords, scaled, denX, denY; } p;
+// A swizzle component (0-3 the channels, 4 zero, 5 one) picked without indexing an array: Mali kept the 6-entry
+// array the shader used in memory, and the front buffer's untile cost 6.4 ms a frame on a Mali-G52 (1280x720).
+float frontPick(uint s, vec4 c)
+{
+    s = min(s, 5u);
+    return s == 0u ? c.x : s == 1u ? c.y : s == 2u ? c.z : s == 3u ? c.w : s == 4u ? 0.0 : 1.0;
+}
 )" GLSL_SCALE_CODE R"(
 uint tiled2D(uint x, uint y, uint pitch, uint bppLog2)
 {
@@ -9634,18 +9649,12 @@ void main()
         v = memLoad((addr & 0x1FFFFFFFu) >> 2);
     }
 )" GLSL_FRONT_SWAP R"(
-    float c[6];
+    vec4 c;
     if (p.format == 7u || p.format == 54u)
-    {
-        c[0] = float(v & 0x3FFu) / 1023.0; c[1] = float((v >> 10) & 0x3FFu) / 1023.0;
-        c[2] = float((v >> 20) & 0x3FFu) / 1023.0; c[3] = float(v >> 30) / 3.0;
-    }
+        c = vec4(float(v & 0x3FFu) / 1023.0, float((v >> 10) & 0x3FFu) / 1023.0, float((v >> 20) & 0x3FFu) / 1023.0, float(v >> 30) / 3.0);
     else
-    {
-        for (int i = 0; i < 4; i++) c[i] = float((v >> (8 * i)) & 0xFFu) / 255.0;
-    }
-    c[4] = 0.0; c[5] = 1.0;
-    vec3 rgb = vec3(c[min(p.swizzle & 7u, 5u)], c[min((p.swizzle >> 3) & 7u, 5u)], c[min((p.swizzle >> 6) & 7u, 5u)]);
+        c = vec4(float(v & 0xFFu) / 255.0, float((v >> 8) & 0xFFu) / 255.0, float((v >> 16) & 0xFFu) / 255.0, float((v >> 24) & 0xFFu) / 255.0);
+    vec3 rgb = vec3(frontPick(p.swizzle & 7u, c), frontPick((p.swizzle >> 3) & 7u, c), frontPick((p.swizzle >> 6) & 7u, c));
     imageStore(outImage, ivec2(g), vec4(rgb, 1.0));
 }
 )";
@@ -11403,13 +11412,20 @@ void main()
         // full-screen quad (vs_6db0be7aa1ff6019, the post chain's) into the 1280-pitch 7e3 target: its shader
         // varies (ps_e1db6ca59e1163be in the menus' scenes and Main Street at dusk, ps_f4b951dd20d78daf in a night
         // race); the prologue's full-screen blurs before it go into an 8-bit target.
+        constexpr uint64_t kPostVs = 0x6db0be7aa1ff6019ull;
+        if (!s_lowPhase && !s_gradeThisFrame && edramMode == xenos::EdramMode::kColorDepth &&
+            (s_ps->hash == kHdrGradeShader || (s_vs->hash == kPostVs && pitch == 1280 &&
+                BaseColorFormat(uint32_t(RegAt<reg::RB_COLOR_INFO>(XE_GPU_REG_RB_COLOR_INFO).color_format)) ==
+                    uint32_t(xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT))))
+            s_gradeThisFrame = true;  // (a frame at 1x with the grade: the front end's next ones may start low)
         if (s_lowPhase && edramMode == xenos::EdramMode::kColorDepth)
         {
-            constexpr uint64_t kPostVs = 0x6db0be7aa1ff6019ull;
             bool grade = s_ps->hash == kHdrGradeShader;
             if (!grade && s_vs->hash == kPostVs && pitch == 1280)
                 grade = BaseColorFormat(uint32_t(RegAt<reg::RB_COLOR_INFO>(XE_GPU_REG_RB_COLOR_INFO).color_format)) ==
                     uint32_t(xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT);
+            if (grade)
+                s_gradeThisFrame = true;
             auto ci0 = RegAt<reg::RB_COLOR_INFO>(XE_GPU_REG_RB_COLOR_INFO);
             if (grade && s_lowGrade)
             {
@@ -14038,7 +14054,12 @@ void main()
                 fprintf(stderr, "[renderer] 3D resolution %d%%%s: the scene %ux%u while racing, the grade and the HUD 1x (%zu targets dropped)\n",
                     pct, fixedPct ? " (NFSMW_SCENE_SCALE)" : "", s_sceneScale.x.Size(1280), s_sceneScale.y.Size(720), dropped);
             }
-            const bool low = !s_sceneScale.IsOne() && port::touch::RacingScene();
+            s_gradeStreak = s_gradeThisFrame ? s_gradeStreak + 1 : 0;
+            s_gradeThisFrame = false;
+            const bool racing = port::touch::RacingScene();
+            const bool low = !s_sceneScale.IsOne() && (racing || (s_lowMenus && s_gradeStreak >= 2));
+            if (low && !racing)
+                LogOnce(0x3A00, "3D resolution: the front end's 3D scenes too (%d%%, NFSMW_LOW_MENUS=0: racing only)", s_scenePercent);
             if (low)
             {
                 s_lowFrames++;
