@@ -894,7 +894,7 @@ namespace gpu::renderer
                 enum Kind { None, Skip, Flat, Trunc, Res, Dup, DupSet, DupTex, DupPc, DupAll } kind = None;
                 // nfsc-gpu6: switches a mode turns on with "+<name>" (or alone): dedup (NFSMW_CONST_DEDUP), idxfirst
                 // (NFSMW_INDEX_FIRST), dead (NFSMW_DEAD_PASS), for the same-run A/B.
-                enum Flag : uint32_t { kDedup = 1, kIndexFirst = 2, kDeadPass = 4 };
+                enum Flag : uint32_t { kDedup = 1, kIndexFirst = 2, kDeadPass = 4, kPcPartial = 8 };
                 uint32_t flags = 0;
                 std::vector<uint64_t> vs, ps;
                 std::vector<uint32_t> res;  // Res: resolves of these guest sizes left out (w << 16 | h, bit 31: depth)
@@ -922,10 +922,11 @@ namespace gpu::renderer
                         CostMode mode;
                         mode.text = m;
                         // "+dedup", "+idxfirst", "+dead" (or one alone): switches for this window.
-                        for (size_t plus; (plus = m.rfind('+')) != std::string::npos || m == "dedup" || m == "idxfirst" || m == "dead";)
+                        for (size_t plus; (plus = m.rfind('+')) != std::string::npos || m == "dedup" || m == "idxfirst" || m == "dead" || m == "pcpart";)
                         {
                             const std::string f = plus == std::string::npos ? m : m.substr(plus + 1);
-                            mode.flags |= f == "dedup" ? CostMode::kDedup : f == "idxfirst" ? CostMode::kIndexFirst : f == "dead" ? CostMode::kDeadPass : 0u;
+                            mode.flags |= f == "dedup" ? CostMode::kDedup : f == "idxfirst" ? CostMode::kIndexFirst : f == "dead" ? CostMode::kDeadPass
+                                : f == "pcpart" ? CostMode::kPcPartial : 0u;
                             m = plus == std::string::npos ? std::string() : m.substr(0, plus);
                         }
                         const size_t colon = m.find(':');
@@ -1099,6 +1100,9 @@ namespace gpu::renderer
         // NFSMW_INDEX_FIRST=1: the ring bound once as the index buffer (per index type), each draw's indices found
         // by its first index instead of a bind at their offset. Also "+idxfirst" in an NFSMW_COST_CYCLE mode.
         const int s_indexFirst = [] { const char* v = std::getenv("NFSMW_INDEX_FIRST"); return v && v[0] == '1' ? 1 : 0; }();
+        // NFSMW_PC_PARTIAL=1: a draw's push constants pushed from the first word that changed to the last one (most
+        // draws change a few words of the 116 bytes). Also "+pcpart" in an NFSMW_COST_CYCLE mode.
+        const int s_pcPartial = [] { const char* v = std::getenv("NFSMW_PC_PARTIAL"); return v && v[0] == '1' ? 1 : 0; }();
         // NFSMW_DRAW_STATS=1 (measurement): every 120 frames a [draw6] line: per recorded draw, the state it changed
         // (pipeline, the constants' set, textures, push constants and which of their fields, the index buffer),
         // constant uploads that equal the last one, and draws that change nothing but their indices.
@@ -16573,7 +16577,20 @@ void main()
                 s_ds6.pcRedirect += memcmp(o.vfRedirect, pc.vfRedirect, sizeof(pc.vfRedirect)) != 0;
                 s_ds6.pcRing += o.constRing != pc.constRing;
             }
-            pushConstants(pc);
+            if (!fresh && (s_pcPartial || (CostFlagsNow() & CostMode::kPcPartial)))
+            {
+                const uint32_t* a = reinterpret_cast<const uint32_t*>(&bound.pc);
+                const uint32_t* b = reinterpret_cast<const uint32_t*>(&pc);
+                uint32_t lo = 0, hi = uint32_t(sizeof(pc) / 4);
+                while (lo < hi && a[lo] == b[lo])
+                    lo++;
+                while (hi > lo && a[hi - 1] == b[hi - 1])
+                    hi--;
+                vkCmdPushConstants(s_cmd, layout.pipeline, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, lo * 4, (hi - lo) * 4, b + lo);
+                bound.pc = pc;
+            }
+            else
+                pushConstants(pc);
             s_stats.pushes++;
             s_ds6.pcs++;
             changed = true;
