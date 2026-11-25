@@ -982,6 +982,15 @@ namespace gpu::renderer
             return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
         }();
         bool LeanFragOn() { return s_leanFragMode == 1 || (s_leanFragMode == 2 && s_frame / 120 % 2 == 1); }
+        // Android port (nfsc-gpu5): a lean copy whose words are the source's texels as they are (8_8_8_8 into an RGBA8
+        // texture, the same endianness both ways so the two swaps cancel, no exponent or red/blue swap) by the copy
+        // engine: vkCmdCopyImage from an RGBA8 target (the same bytes), vkCmdBlitImage from an RGBA16F one (its texels
+        // to 8 bits as the shader's packUnorm4x8 does). NFSMW_LEAN_BLIT=1 on, =0 off, =alt in odd 120-frame windows.
+        const int s_leanBlitMode = [] {
+            const char* v = std::getenv("NFSMW_LEAN_BLIT");
+            return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+        }();
+        bool LeanBlitOn() { return s_leanBlitMode == 1 || (s_leanBlitMode == 2 && s_frame / 120 % 2 == 1); }
         // The after-grade resolve (Resolve, NFSMW_SKIP_AFTERGRADE): the last one's destination and frame, whether
         // it was left out, and the last frame a draw read that texture right after one (LookupTexture).
         uint32_t s_afterGradeBase = 0;
@@ -6122,7 +6131,8 @@ void main()
                     // turned down is staged instead, below.
                     t.attachable = scaled && !cube && s_leanFragMode != 0;  // (the lean copy as a draw: s_leanFragMode)
                     t.image = CreateImage(VK_IMAGE_TYPE_2D, fi.vk, { t.width, t.height, 1 }, layers,
-                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | (direct1x ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0) |
+                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+                            (direct1x || (scaled && !cube && s_leanBlitMode != 0) ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0) |
                             (t.attachable ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0),
                         cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT,
                         VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | (cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0),
@@ -10178,9 +10188,69 @@ void main()
         void ScaledCopyDispatch(RenderTarget& source, VkImageView storeView, uint32_t dstWidth, uint32_t dstHeight, uint32_t guestWidth,
             uint32_t guestHeight, uint32_t hostEndian, uint32_t hostConvert, const ResolveConstants& rc, const Rect& r, int32_t shiftX,
             int32_t shiftY, bool verify, bool attachable = false);
+        uint64_t s_leanBlits = 0, s_leanBlitMisses = 0;
+        // The lean copy by the copy engine when its words are the source's texels as they are (s_leanBlitMode); false: not.
+        bool LeanBlit(RenderTarget& source, Texture& t, const ResolveConstants& rc, const Rect& r, int32_t shiftX, int32_t shiftY)
+        {
+            const bool rgba8 = source.vkFormat == VK_FORMAT_R8G8B8A8_UNORM, half = source.vkFormat == VK_FORMAT_R16G16B16A16_SFLOAT;
+            const bool raw = (rc.flags & 2u) != 0u || (rc.expScale == 1.0f && (rc.flags & 1u) == 0u);
+            const bool eligible = t.scaled && !t.cube && t.format == VK_FORMAT_R8G8B8A8_UNORM && (rc.format == 6u || rc.format == 14u) &&
+                t.convert == 0u && rc.endian == t.endian && raw && (rgba8 || half) && t.image.image && source.image.image;
+            {
+                const uint64_t key = (0x5Bull << 56) | uint64_t(eligible) << 40 | uint64_t(source.vkFormat & 0xFF) << 32 |
+                    uint64_t(t.format & 0xFF) << 24 | uint64_t(rc.format & 0xFF) << 16 | uint64_t(rc.endian & 3) << 12 |
+                    uint64_t(t.endian & 3) << 8 | uint64_t(t.convert & 0xF) << 4 | uint64_t(rc.flags & 3) << 2 | uint64_t(rc.expScale == 1.0f);
+                LogOnce(key, "lean copies by the copy engine (NFSMW_LEAN_BLIT): %s: source format %d, texture format %d, guest format %u, "
+                    "endian %u/%u, convert %u, flags %u, exponent scale %g", eligible ? "yes" : "no", int(source.vkFormat), int(t.format),
+                    rc.format, rc.endian, t.endian, t.convert, rc.flags & 3u, rc.expScale);
+            }
+            if (!eligible)
+            {
+                s_leanBlitMisses++;
+                return false;
+            }
+            const int32_t x0 = source.scale.x.EdgeAt(r.x0 + shiftX), y0 = source.scale.y.EdgeAt(r.y0 + shiftY);
+            const int32_t x1 = std::min({ source.scale.x.EdgeAt(r.x1 + shiftX), source.scale.x.EdgeAt(int32_t(t.guestWidth)), int32_t(t.width) });
+            const int32_t y1 = std::min({ source.scale.y.EdgeAt(r.y1 + shiftY), source.scale.y.EdgeAt(int32_t(t.guestHeight)), int32_t(t.height) });
+            if (x1 <= x0 || y1 <= y0)
+                return true;
+            if (x0 < 0 || y0 < 0 || uint32_t(x1) > source.width || uint32_t(y1) > source.height)
+            {
+                s_leanBlitMisses++;
+                return false;  // (the dispatch clamps its reads to the source's edge)
+            }
+            EndPass();
+            Begin();
+            if (rgba8)
+            {
+                VkImageCopy c{};
+                c.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                c.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                c.srcOffset = { x0, y0, 0 };
+                c.dstOffset = { x0, y0, 0 };
+                c.extent = { uint32_t(x1 - x0), uint32_t(y1 - y0), 1 };
+                vkCmdCopyImage(s_cmd, source.image.image, VK_IMAGE_LAYOUT_GENERAL, t.image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
+            }
+            else
+            {
+                VkImageBlit b{};
+                b.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                b.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                b.srcOffsets[0] = { x0, y0, 0 };
+                b.srcOffsets[1] = { x1, y1, 1 };
+                b.dstOffsets[0] = { x0, y0, 0 };
+                b.dstOffsets[1] = { x1, y1, 1 };
+                vkCmdBlitImage(s_cmd, source.image.image, VK_IMAGE_LAYOUT_GENERAL, t.image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_NEAREST);
+            }
+            NarrowBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            s_leanBlits++;
+            return true;
+        }
         void ScaledLeanDispatch(RenderTarget& source, Texture& t, const ResolveConstants& rc, const Rect& r, int32_t shiftX, int32_t shiftY,
             bool verify)
         {
+            if (!verify && s_leanBlitMode && LeanBlitOn() && LeanBlit(source, t, rc, r, shiftX, shiftY))
+                return;
             ScaledCopyDispatch(source, t.storeView, t.width, t.height, t.guestWidth, t.guestHeight, t.endian, t.convert, rc, r, shiftX, shiftY,
                 verify, t.attachable);
         }
