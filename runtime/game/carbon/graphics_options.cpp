@@ -52,6 +52,7 @@ extern "C" PPC_FUNC(__imp__sub_824F00E0);
 extern "C" PPC_FUNC(__imp__sub_825A4278);
 extern "C" PPC_FUNC(__imp__sub_825AA5E0);
 extern "C" PPC_FUNC(__imp__sub_8236AAE8);
+extern "C" PPC_FUNC(__imp__sub_8231DEC8);
 
 PPC_FUNC(sub_82506AA0)
 {
@@ -456,6 +457,22 @@ PPC_FUNC(sub_8236AAE8)
     }
 #endif
     __imp__sub_8236AAE8(ctx, base);
+}
+
+// The mirror's frame on the HUD follows the camera, not that: sub_8231DEC8 reads the camera's "MIRROR" attribute (the
+// string at 0x8207E6BC, hashed, looked up in the camera's attributes at +24 by sub_825B2248: "this camera shows the
+// rear-view mirror"; the camera menu's MIRROR_HELP_ON/OFF line asks it too, sub_82661940). With only the hook above
+// the race HUD still drew the empty frame (Moto, Beachfront, 2026-11-25). No here as well: no camera has a mirror.
+PPC_FUNC(sub_8231DEC8)
+{
+#ifdef __ANDROID__
+    if (!s_mirrorGame)
+    {
+        ctx.r3.u64 = 0;
+        return;
+    }
+#endif
+    __imp__sub_8231DEC8(ctx, base);
 }
 
 PPC_FUNC(sub_825AA5E0)
