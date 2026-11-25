@@ -760,6 +760,11 @@ namespace gpu::renderer
             VkCommandBuffer cmd = VK_NULL_HANDLE;
             VkFence fence = VK_NULL_HANDLE;
             bool inFlight = false;
+            // Texture uploads put ahead of the submission (HoistUpload): recorded directly on the command processor
+            // (its own pool), submitted before `cmd` in the same vkQueueSubmit. preOpen: begun, not ended yet;
+            // preUsed: goes with this submission (set before its job is closed, read by the recorder).
+            VkCommandBuffer pre = VK_NULL_HANDLE;
+            bool preOpen = false, preUsed = false;
             // A write whose `event` is set runs as soon as the GPU passes that
             // point of the command buffer (vkCmdSetEvent after the work it
             // follows); the rest run when the whole submission completes.
@@ -824,9 +829,43 @@ namespace gpu::renderer
         std::atomic<uint64_t> s_gpuExecNs{ 0 };
         std::chrono::steady_clock::time_point s_lastCompletion;
         VkCommandPool s_commandPool = VK_NULL_HANDLE;
+        VkCommandPool s_prePool = VK_NULL_HANDLE;  // the submissions' `pre` buffers (command processor thread only)
         Submission s_submissions[kSlots];
         uint32_t s_slot = 0;
         uint64_t s_submissionCounter = 1;       // bumps on every submit
+
+        // Texture uploads put ahead of the submission (NFSMW_HOIST_UPLOADS=1, the default; =0 off; =alt only in
+        // odd 120-frame windows). A texture loaded inside an open pass cut it: end the pass, untile and copy, begin
+        // it again (a load and a store of the whole target on a tiler). When the HUD shows a new text on the Moto
+        // g06 its textures did that ~17 times in its 1280x720 pass: a frame of 18 passes, +14 ms (nfsc-resolves).
+        // A load is recorded instead into the submission's `pre` command buffer, which runs before everything the
+        // submission holds, when that changes nothing anything else sees: the texture wasn't looked up before in
+        // this submission (no earlier draw sees the new contents) and its guest memory has never been a resolve's
+        // destination (what it reads is the CPU's, already in the GPU's copy when the submission goes).
+        const int s_hoistMode = [] {
+            const char* v = std::getenv("NFSMW_HOIST_UPLOADS");
+            return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+        }();
+        std::atomic<uint64_t> s_hoisted{ 0 };  // loads put ahead ([gpu] line)
+        std::vector<uint64_t> s_resolvePages = std::vector<uint64_t>((512u << 20) / 4096 / 64, 0);  // 4 KB pages ever resolved into
+
+        void MarkResolvePages(uint32_t base, uint32_t bytes)
+        {
+            if (!bytes)
+                return;
+            for (uint32_t p = (base & 0x1FFFFFFF) >> 12, e = std::min<uint32_t>(((base & 0x1FFFFFFF) + bytes - 1) >> 12, (512u << 8) - 1); p <= e; p++)
+                s_resolvePages[p >> 6] |= 1ull << (p & 63);
+        }
+
+        bool ResolvePagesTouched(uint32_t base, uint32_t bytes)
+        {
+            if (!bytes)
+                return false;
+            for (uint32_t p = (base & 0x1FFFFFFF) >> 12, e = std::min<uint32_t>(((base & 0x1FFFFFFF) + bytes - 1) >> 12, (512u << 8) - 1); p <= e; p++)
+                if (s_resolvePages[p >> 6] & (1ull << (p & 63)))
+                    return true;
+            return false;
+        }
         uint64_t s_completedSubmission = 0;     // guarded by s_submitMutex
         VkDeviceSize s_lastConstantsOffset = 0;
         uint64_t s_lastConstantsSubmission = 0; // submission holding s_lastConstantsOffset
@@ -1044,8 +1083,9 @@ namespace gpu::renderer
                 s_recOps.fetch_add(done, std::memory_order_relaxed);
                 Check(vkEndCommandBuffer(sub.cmd), "vkEndCommandBuffer");
                 VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
-                si.commandBufferCount = 1;
-                si.pCommandBuffers = &sub.cmd;
+                const VkCommandBuffer both[2] = { sub.pre, sub.cmd };
+                si.commandBufferCount = sub.preUsed ? 2 : 1;  // (preUsed was set before the job was closed)
+                si.pCommandBuffers = sub.preUsed ? both : &sub.cmd;
                 {
                     std::unique_lock lock(*s_vk->queueMutex);
                     video::WaitForeground(lock);
@@ -1087,6 +1127,7 @@ namespace gpu::renderer
                 s_submitCv.wait(lock, [&] { return !sub.inFlight; });
             }
             vkResetFences(s_dev, 1, &sub.fence);
+            sub.preUsed = false;  // (its last submission has retired)
             s_cmd = sub.cmd;
             s_deferNow = s_deferCmd && (!s_deferAlt || s_frame / 120 % 2 == 1);
             if (s_deferNow)
@@ -1130,6 +1171,21 @@ namespace gpu::renderer
                 s_zpdUsed[s_slot] = 0;
             }
             s_ringOffset = 0;
+        }
+
+        // The current submission's `pre` command buffer, begun on first use (see s_hoistMode).
+        VkCommandBuffer PreCmd()
+        {
+            Submission& sub = s_submissions[s_slot];
+            if (!sub.preOpen)
+            {
+                vkResetCommandBuffer(sub.pre, 0);
+                VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+                bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                Check(pushfb::BeginCommandBufferExtra(sub.pre, &bi), "vkBeginCommandBuffer(pre)");
+                sub.preOpen = true;
+            }
+            return sub.pre;
         }
 
         // Submits per call site (NFSMW_LOG_LATENCY): 1 ring full, 2 Submit, 3 SubmitIfIdle,
@@ -1272,6 +1328,12 @@ namespace gpu::renderer
                 vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_timestamps, s_slot * 2 + 1);
             Submission& sub = s_submissions[s_slot];
             sub.number = s_submissionCounter;
+            if (sub.preOpen)
+            {
+                Check(vkEndCommandBuffer(sub.pre), "vkEndCommandBuffer(pre)");
+                sub.preOpen = false;
+                sub.preUsed = true;
+            }
             if (s_deferNow)
             {
                 dcr::g_stream = nullptr;
@@ -1288,8 +1350,9 @@ namespace gpu::renderer
             DrainRecorder();  // (=alt: what the recorder holds goes to the queue first)
             Check(vkEndCommandBuffer(s_cmd), "vkEndCommandBuffer");
             VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
-            si.commandBufferCount = 1;
-            si.pCommandBuffers = &s_cmd;
+            const VkCommandBuffer both[2] = { sub.pre, s_cmd };
+            si.commandBufferCount = sub.preUsed ? 2 : 1;
+            si.pCommandBuffers = sub.preUsed ? both : &s_cmd;
             {
                 auto t0 = std::chrono::steady_clock::now();
                 std::unique_lock lock(*s_vk->queueMutex);
@@ -5077,6 +5140,7 @@ void main()
             uint32_t guestStart, guestSize;
             uint64_t loadedSequence = 0;  // writewatch::Current() when last loaded
             uint64_t checkedEpoch = ~0ull;  // writewatch::WriteEpoch() at the last validity check
+            uint64_t usedSubmission = 0;    // s_submissionCounter when a draw last looked it up (HoistUpload)
             bool uploaded = false;
             bool cube = false;
             bool volume = false;
@@ -5812,6 +5876,8 @@ void main()
                         cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, t.levels);
             }
             Texture& t = *slotRef;
+            const uint64_t usedBefore = t.usedSubmission;  // (HoistUpload: not looked up before in this submission)
+            t.usedSubmission = s_submissionCounter;
             {
                 // No page written anywhere since the last check: still valid
                 // (a draw binds ~7,500 textures a frame; writes are rare).
@@ -5876,6 +5942,48 @@ void main()
                         rowWords = (bw + perWord - 1) / perWord;
                         rowTexels = rowWords * perWord;
                     }
+                    // Put ahead of the submission (s_hoistMode) when a pass is open and nothing else would see it.
+                    const bool hoist = s_hoistMode && (s_hoistMode == 1 || s_frame / 120 % 2 == 1) && s_passActive && s_recording &&
+                        usedBefore != s_submissionCounter && !t.dropped && !t.storeView && !t.lend && !t.low &&
+                        !ResolvePagesTouched(base, size) && !(mipSize && ResolvePagesTouched(mipBase, mipSize)) &&
+                        // room in the slot's staging for all of it (a full ring submits, which a hoisted load can't)
+                        s_ringOffset + 8ull * (uint64_t(size) + mipSize) + (64u << 10) < kSlotSize;
+                    const VkCommandBuffer mainCmd = s_cmd;
+                    if (hoist)
+                    {
+                        s_cmd = PreCmd();  // (not the recorder's buffer: the calls below go straight to Vulkan)
+                        s_hoisted.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    struct BackToMain
+                    {
+                        bool on;
+                        VkCommandBuffer cmd;
+                        ~BackToMain()
+                        {
+                            if (on)
+                                s_cmd = cmd;
+                        }
+                    } backToMain{ hoist, mainCmd };
+                    // A hoisted load's barriers are the pre buffer's: the main buffer's pending vertex hazards stay.
+                    auto uploadBarrier = [&] {
+                        if (!hoist)
+                        {
+                            FullBarrier();
+                            return;
+                        }
+                        VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+                        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+                        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                        vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
+                            nullptr, 0, nullptr);
+                    };
+                    auto passBreak = [&] {
+                        if (!hoist)
+                        {
+                            EndPass();
+                            Begin();
+                        }
+                    };
                     if (t.dropped && !t.uploaded)
                     {
                         EndPass();
@@ -5913,8 +6021,7 @@ void main()
                             LogOnce(0x2200, "texture %ux%u format %u is too large for a staging slot", width, height, format);
                             return dummy;
                         }
-                        EndPass();
-                        Begin();
+                        passBreak();
                         uint32_t layer = volume ? 0 : slice, zSlice = volume ? slice : 0;
                         uint32_t sliceBase = base + (volume ? (f.tiled ? 0 : zSlice * sliceStride) : layer * sliceStride);
                         UntileConstants uc{ sliceBase, f.tiled ? 1u : 0u, f.tiled ? pitchAligned : rowBytes, fi.bpbLog2,
@@ -5934,7 +6041,7 @@ void main()
                         uint32_t groupsX = fi.convert != 0 || fi.bpbLog2 >= 2 ? bw : rowWords;
                         if (!(s_exp & 4))
                             vkCmdDispatch(s_cmd, (groupsX + 7) / 8, (bh + 7) / 8, 1);
-                        FullBarrier();
+                        uploadBarrier();
                         if (!t.uploaded && slice == 0)
                             ToGeneral(t.image.image, VK_IMAGE_ASPECT_COLOR_BIT, layers);
                         VkBufferImageCopy region{};
@@ -5945,8 +6052,9 @@ void main()
                         region.imageExtent = { width, height, 1 };
                         if (!(s_exp & 16))  // NFSMW_GPU_EXP bit 16: no staging copy (upload cost experiment)
                             vkCmdCopyBufferToImage(s_cmd, s_ring, t.image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-                        FullBarrier();
-                        SubmitIfStarving();
+                        uploadBarrier();
+                        if (!hoist)
+                            SubmitIfStarving();
                     }
                     // Mip levels 1..maxLevel, each face from its storage.
                     for (uint32_t level = 1; level <= maxLevel; level++)
@@ -5979,8 +6087,7 @@ void main()
                             VkDeviceSize staging = RingAllocate(VkDeviceSize(levelRowWords) * 4 * lbh * outRows);
                             if (staging == ~VkDeviceSize(0))
                                 break;
-                            EndPass();
-                            Begin();
+                            passBreak();
                             UntileConstants uc{ levelBase + layer * mips.SliceStride(storage), f.tiled ? 1u : 0u,
                                 f.tiled ? mips.PitchBlocks(storage) : mips.RowBytes(storage), fi.bpbLog2,
                                 levelOffX, levelOffY, lbw, lbh, uint32_t(f.endianness), fi.convert, uint32_t(staging / 4), levelRowWords,
@@ -5996,7 +6103,7 @@ void main()
                             vkCmdPushConstants(s_cmd, s_untileLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uc), &uc);
                             uint32_t groupsX = fi.convert != 0 || fi.bpbLog2 >= 2 ? lbw : levelRowWords;
                             vkCmdDispatch(s_cmd, (groupsX + 7) / 8, (lbh + 7) / 8, 1);
-                            FullBarrier();
+                            uploadBarrier();
                             VkBufferImageCopy region{};
                             region.bufferOffset = staging;
                             region.bufferRowLength = levelRowTexels;
@@ -6004,7 +6111,7 @@ void main()
                             region.imageExtent = { lw, lh, 1 };
                             if (!(s_exp & 16))  // NFSMW_GPU_EXP bit 16: no staging copy (upload cost experiment)
                                 vkCmdCopyBufferToImage(s_cmd, s_ring, t.image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-                            FullBarrier();
+                            uploadBarrier();
                         }
                     }
                     t.uploaded = true;
@@ -9711,6 +9818,7 @@ void main()
             {
                 auto [extentStart, extentEnd] = ResolveExtent(r, (destPitch.copy_dest_pitch + 31) & ~31u, ResolveBppLog2(format));
                 uint32_t rangeBase = (destBase & 0x1FFFFFFF) + extentStart, rangeBytes = extentEnd - extentStart;
+                MarkResolvePages(rangeBase, rangeBytes);
                 // A deferred resolve's guest bytes this one writes: the same
                 // resolve again rewrites them all (nothing to run); any other
                 // overlap runs it first, in order.
@@ -12640,6 +12748,10 @@ void main()
             cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             cbai.commandBufferCount = 1;
             Check(vkAllocateCommandBuffers(s_dev, &cbai, &sub.cmd), "vkAllocateCommandBuffers");
+            if (!s_prePool)
+                Check(vkCreateCommandPool(s_dev, &cpci, nullptr, &s_prePool), "vkCreateCommandPool(pre)");
+            cbai.commandPool = s_prePool;
+            Check(vkAllocateCommandBuffers(s_dev, &cbai, &sub.pre), "vkAllocateCommandBuffers(pre)");
             VkFenceCreateInfo fci{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
             Check(vkCreateFence(s_dev, &fci, nullptr, &sub.fence), "vkCreateFence");
         }
@@ -16031,6 +16143,14 @@ void main()
 
     void OnSwap(uint64_t frame)
     {
+        if (frame % 600 == 0 && s_hoistMode)
+        {
+            static uint64_t last = 0;
+            const uint64_t now = s_hoisted.load(std::memory_order_relaxed);
+            fprintf(stderr, "[gpu] texture loads put ahead of their submission (NFSMW_HOIST_UPLOADS): %llu in the last 600 frames\n",
+                (unsigned long long)(now - last));
+            last = now;
+        }
         // NFSMW_SHD_AB: odd windows with the translator's old forms (Mali's old SM3 multiply: dot; the others' exact).
         if (const uint32_t ab = ShaderAbFrames(); ab && s_vk && frame > 0 && frame % ab == 0)
         {

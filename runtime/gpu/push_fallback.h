@@ -41,6 +41,10 @@ namespace pushfb
     VkResult CreatePipelineLayout(VkDevice device, const VkPipelineLayoutCreateInfo* info,
         const VkAllocationCallbacks* allocator, VkPipelineLayout* layout);
     VkResult BeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBufferBeginInfo* info);
+    // The same for a command buffer that goes in the same submission as one begun with BeginCommandBuffer (the
+    // renderer's uploads put ahead of a submission): its sets are reset, but it doesn't count as a submission for
+    // the cache's reuse (13 BeginCommandBuffer calls).
+    VkResult BeginCommandBufferExtra(VkCommandBuffer cmd, const VkCommandBufferBeginInfo* info);
 
     // Counters for the log: sets allocated, pools made.
     void Stats(unsigned long long& sets, unsigned& pools);
