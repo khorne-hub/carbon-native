@@ -951,6 +951,12 @@ namespace port
                    "investigación de la consola.",
                    "Thanks also to hedge-dev, for XenonRecomp and Unleashed Recompiled, and to the Xenia project, for its research "
                    "into the console."));
+            Note(L("Armar el código del juego en el teléfono fue idea de Klark231 (github.com/klark231/mh4u-builder). El armador "
+                   "usa XenonRecomp (hedge-dev, MIT) y Zig (MIT; con LLVM, Apache-2.0 con excepciones de LLVM), que la app "
+                   "descarga la primera vez.",
+                   "Building the game's code on the phone was Klark231's idea (github.com/klark231/mh4u-builder). The builder "
+                   "uses XenonRecomp (hedge-dev, MIT) and Zig (MIT; with LLVM, Apache-2.0 with LLVM exceptions), which the app "
+                   "downloads the first time."));
             Note(L("Usa además FFmpeg (LGPL-2.1), SDL3 (zlib), Dear ImGui (MIT), glslang y SPIRV-Tools (BSD, Apache-2.0), "
                    "toml++, SIMDe y o1heap (MIT), libmspack (LGPL-2.1), FSR 1 (MIT) y Roboto (Apache-2.0).",
                    "It also uses FFmpeg (LGPL-2.1), SDL3 (zlib), Dear ImGui (MIT), glslang and SPIRV-Tools (BSD, Apache-2.0), "
