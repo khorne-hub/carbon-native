@@ -2598,7 +2598,20 @@ namespace gpu::renderer
         // through an index from the push constants at each read.
         // NFSMW_CONST_STATIC=0: as indexed from the push constants.
         int s_constStaticOverride = -1;  // NFSMW_SHD_AB_CYCLE's :C<0/1> (-1: NFSMW_CONST_STATIC)
+        bool UboSetNow();
+        std::string StaticConstantsBody(const std::string& g);
         std::string StaticConstants(const std::string& g)
+        {
+            std::string out = StaticConstantsBody(g);
+            if (UboSetNow())
+            {
+                static const char* const from = "layout(std140, set = 0, binding = 1) uniform XenosConstants";
+                if (const size_t at = out.find(from); at != std::string::npos)
+                    out.replace(at, std::strlen(from), "layout(std140, set = 2, binding = 0) uniform XenosConstants");
+            }
+            return out;
+        }
+        std::string StaticConstantsBody(const std::string& g)
         {
             static const bool env = [] { const char* v = std::getenv("NFSMW_CONST_STATIC"); return !(v && v[0] == '0'); }();
             const bool on = s_constStaticOverride < 0 ? env : s_constStaticOverride != 0;
@@ -2911,6 +2924,18 @@ namespace gpu::renderer
         // set 1 = the textures a shader pair uses (push descriptors).
 
         VkDescriptorSetLayout s_set0Layout = VK_NULL_HANDLE;
+        // Android port (nfsc-gpu5, measurement): the constants' uniform buffer also alone in a set 2, so a draw whose
+        // constants moved binds only that one (dynamic offset) and set 0 (guest memory and the ring) stays bound.
+        // NFSMW_UBO_SET=1 (or NFSMW_SHD_AB_CYCLE's :U1): the shaders read their constants from set 2.
+        VkDescriptorSetLayout s_set2Layout = VK_NULL_HANDLE;
+        VkDescriptorPool s_set2Pool = VK_NULL_HANDLE;
+        VkDescriptorSet s_set2 = VK_NULL_HANDLE;
+        int s_uboSetOverride = -1;
+        bool UboSetNow()
+        {
+            static const bool env = [] { const char* v = std::getenv("NFSMW_UBO_SET"); return v && v[0] == '1'; }();
+            return s_set2 != VK_NULL_HANDLE && (s_uboSetOverride < 0 ? env : s_uboSetOverride != 0);
+        }
         VkDescriptorPool s_descriptorPool = VK_NULL_HANDLE;
         VkDescriptorSet s_set0 = VK_NULL_HANDLE;
 #ifdef _WIN32
@@ -2994,10 +3019,10 @@ namespace gpu::renderer
             dslci.bindingCount = uint32_t(bindings.size());
             dslci.pBindings = bindings.data();
             Check(pushfb::CreateDescriptorSetLayout(s_dev, &dslci, nullptr, &slot->set), "vkCreateDescriptorSetLayout(textures)");
-            VkDescriptorSetLayout sets[] = { s_set0Layout, slot->set };
+            VkDescriptorSetLayout sets[] = { s_set0Layout, slot->set, s_set2Layout };
             VkPushConstantRange range{ VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(DrawConstants) };
             VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
-            plci.setLayoutCount = 2;
+            plci.setLayoutCount = s_set2Layout ? 3 : 2;
             plci.pSetLayouts = sets;
             plci.pushConstantRangeCount = 1;
             plci.pPushConstantRanges = &range;
@@ -12966,6 +12991,28 @@ void main()
                 { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_set0, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ring, nullptr },
             };
             vkUpdateDescriptorSets(s_dev, AddSharedParts(w, 3, s_set0), w, 0, nullptr);
+            {
+                VkDescriptorSetLayoutBinding ub{ 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                    nullptr };
+                VkDescriptorSetLayoutCreateInfo ul{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+                ul.bindingCount = 1;
+                ul.pBindings = &ub;
+                Check(pushfb::CreateDescriptorSetLayout(s_dev, &ul, nullptr, &s_set2Layout), "set 2 layout");
+                VkDescriptorPoolSize us{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 };
+                VkDescriptorPoolCreateInfo up{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+                up.maxSets = 1;
+                up.poolSizeCount = 1;
+                up.pPoolSizes = &us;
+                Check(vkCreateDescriptorPool(s_dev, &up, nullptr, &s_set2Pool), "set 2 pool");
+                VkDescriptorSetAllocateInfo ua{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+                ua.descriptorPool = s_set2Pool;
+                ua.descriptorSetCount = 1;
+                ua.pSetLayouts = &s_set2Layout;
+                Check(vkAllocateDescriptorSets(s_dev, &ua, &s_set2), "set 2");
+                VkWriteDescriptorSet uw{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_set2, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+                    nullptr, &constants, nullptr };
+                vkUpdateDescriptorSets(s_dev, 1, &uw, 0, nullptr);
+            }
 #ifdef _WIN32
             // (See s_slotSet0.) The same bindings, the constants at each slot.
             VkDescriptorPoolSize slotSizes[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (s_splitMemory ? 5u : 2u) * kSlots },
@@ -13705,7 +13752,7 @@ void main()
         // NFSMW_SHD_AB_CYCLE=<mode>;<mode>;... (round 2): instead of the two, the windows go through these modes in turn,
         // each L<translator level>[:<NFSMW_HAND value>[:S<NFSMW_SCALAR_REGS value>]] (e.g. "L1;L2:0;L2:9b7908b2f597f677;L2;
         // L2::S3"), one generation each.
-        struct AbMode { int level; std::string hand; int scalar; int quads; int handVs = -1; int constStatic = -1; };
+        struct AbMode { int level; std::string hand; int scalar; int quads; int handVs = -1; int constStatic = -1; int uboSet = -1; };
         const std::vector<AbMode>& ShaderAbCycle()
         {
             static const std::vector<AbMode> modes = [] {
@@ -13722,7 +13769,7 @@ void main()
                         {
                             const size_t colon = m.find(':');
                             std::string hand = colon == std::string::npos ? std::string() : m.substr(colon + 1);
-                            int scalar = -1, quads = -1, handVs = -1, constStatic = -1;
+                            int scalar = -1, quads = -1, handVs = -1, constStatic = -1, uboSet = -1;
                             if (const size_t c2 = hand.find(':'); c2 != std::string::npos)
                             {
                                 for (size_t at = c2; at != std::string::npos && at + 2 <= hand.size(); at = hand.find(':', at + 1))
@@ -13735,10 +13782,12 @@ void main()
                                         handVs = std::atoi(hand.c_str() + at + 2) != 0;
                                     else if (hand[at + 1] == 'C')
                                         constStatic = std::atoi(hand.c_str() + at + 2) != 0;
+                                    else if (hand[at + 1] == 'U')
+                                        uboSet = std::atoi(hand.c_str() + at + 2) != 0;
                                 }
                                 hand.resize(c2);
                             }
-                            out.push_back({ std::clamp(std::atoi(m.c_str() + 1), 0, 2), hand, scalar, quads, handVs, constStatic });
+                            out.push_back({ std::clamp(std::atoi(m.c_str() + 1), 0, 2), hand, scalar, quads, handVs, constStatic, uboSet });
                         }
                     }
                 }
@@ -16052,6 +16101,8 @@ void main()
             float blend[4] = {}, bias[3] = {};
             uint32_t setOffset = ~0u;
             VkPipelineLayout textureLayout = VK_NULL_HANDLE;
+            VkPipelineLayout uboLayout = VK_NULL_HANDLE;  // (UboSetNow: set 2's)
+            bool set0Static = false;
             uint32_t textureCount = ~0u;
             VkDescriptorImageInfo textures[96];
             DrawConstants pc{};
@@ -16142,10 +16193,29 @@ void main()
         }
 #else
         uint32_t dynamicOffset = uint32_t(constantsOffset);
-        if (fresh || bound.setOffset != dynamicOffset)
+        if (UboSetNow())
+        {
+            // Set 0 once (its constants binding unused: offset 0), the constants' set 2 when they move or the layout
+            // changes (a different set 1 before it disturbs it).
+            if (fresh || !bound.set0Static)
+            {
+                const uint32_t zero = 0;
+                vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 0, 1, &s_set0, 1, &zero);
+                bound.set0Static = true;
+                bound.uboLayout = VK_NULL_HANDLE;
+            }
+            if (fresh || bound.setOffset != dynamicOffset || bound.uboLayout != layout.pipeline)
+            {
+                vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 2, 1, &s_set2, 1, &dynamicOffset);
+                bound.setOffset = dynamicOffset;
+                bound.uboLayout = layout.pipeline;
+            }
+        }
+        else if (fresh || bound.setOffset != dynamicOffset || bound.set0Static)
         {
             vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 0, 1, &s_set0, 1, &dynamicOffset);
             bound.setOffset = dynamicOffset;
+            bound.set0Static = false;
         }
 #endif
 
@@ -17156,9 +17226,10 @@ void main()
                 gpu::SetVertexFetchQuadsOverride(cycle[k].quads);
                 s_handVsOverride = cycle[k].handVs;
                 s_constStaticOverride = cycle[k].constStatic;
+                s_uboSetOverride = cycle[k].uboSet;
                 RetranslateShaders(prev, k);
-                fprintf(stderr, "[shd-ab] frames %llu-%llu: M%u shaders (L%d:%s:S%d:Q%d:V%d:C%d)\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
-                    k, cycle[k].level, cycle[k].hand.c_str(), cycle[k].scalar, cycle[k].quads, cycle[k].handVs, cycle[k].constStatic);
+                fprintf(stderr, "[shd-ab] frames %llu-%llu: M%u shaders (L%d:%s:S%d:Q%d:V%d:C%d:U%d)\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
+                    k, cycle[k].level, cycle[k].hand.c_str(), cycle[k].scalar, cycle[k].quads, cycle[k].handVs, cycle[k].constStatic, cycle[k].uboSet);
             }
             else
             {
