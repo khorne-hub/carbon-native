@@ -33,6 +33,10 @@
 #include <string>
 #include <vector>
 
+// The public repository (its releases are the official downloads; android/.../Notices.java REPO) and the community's Discord.
+#define NFSC_REPO "khorne-hub/carbon-native"
+#define NFSC_DISCORD "https://discord.gg/sk5xEjEMwF"
+
 namespace port
 {
     namespace
@@ -410,8 +414,8 @@ namespace port
         void PreviewRow()
         {
             if (ActionRow(L("Vista previa", "Preview"), L("Ver", "View"),
-                    L("La imagen sola, con una barra para cambiar el color y el modo PS1 y ver el efecto. Sin el juego: una escena de prueba (noche o día).",
-                      "The picture alone, with a bar to change the colour and the PS1 mode and see them. Without the game: a test scene (night or day).")))
+                    L("La imagen sola, con una barra para cambiar el color y el modo PS1 y ver el efecto. Sin el juego: una escena de muestra (noche o día).",
+                      "The picture alone, with a bar to change the colour and the PS1 mode and see them. Without the game: a sample scene (night or day).")))
             {
                 s_lookPreview = true;
                 ResetFocusHelp();
@@ -679,7 +683,7 @@ namespace port
             ImDrawList* d = ImGui::GetWindowDrawList();
             Plate(d, a, b, 12 * s, true, 0.9f);
             Hud(d, ImVec2(a.x + 20 * s, a.y + 12 * s), 16, kText, L("VISTA PREVIA", "PREVIEW"), 0.6f, 0.1f);
-            Hud(d, ImVec2(a.x + 20 * s, a.y + 34 * s), 12, kTextDim, test ? L("ESCENA DE PRUEBA · SIN EL JUEGO", "TEST SCENE · NO GAME") : L("EL JUEGO, EN PAUSA", "THE GAME, PAUSED"),
+            Hud(d, ImVec2(a.x + 20 * s, a.y + 34 * s), 12, kTextDim, test ? L("ESCENA DE MUESTRA · SIN EL JUEGO", "SAMPLE SCENE · NO GAME") : L("EL JUEGO, EN PAUSA", "THE GAME, PAUSED"),
                 0.0f, 0.12f);
             const char* const* names;
             int count;
@@ -874,9 +878,18 @@ namespace port
             if (ActionRow(L("Verificar archivos del juego", "Verify the game's files"), L("Verificar", "Verify"),
                     L("Revisa que los archivos del juego estén completos y sin daños.", "Checks that the game's files are complete and undamaged.")))
                 menu::StartVerify();
+            Section(L("ACTUALIZACIONES", "UPDATES"));
+            Toggle(L("Buscar actualizaciones", "Check for updates"), &P().checkUpdates,
+                L("Una vez por día como mucho, la app le pregunta a GitHub si hay una versión nueva y te avisa al abrirla. No manda "
+                  "ningún dato tuyo ni del teléfono, y nunca descarga ni instala nada sola.",
+                  "At most once a day, the app asks GitHub whether a new version is out and tells you when it opens. It sends "
+                  "nothing about you or the phone, and never downloads or installs anything by itself."));
             Section(L("REGISTRO", "LOG"));
             if (ActionRow(L("Compartir registro", "Share the log"), L("Compartir", "Share"),
-                    L("El registro de esta sesión, para un reporte de error.", "This session's log, for a bug report.")))
+                    L("El registro de esta sesión y de la anterior, con los reportes de cierres, para un reporte de error (en el Discord o "
+                      "en GitHub: sin él no se puede revisar). No lleva nada del juego ni datos tuyos.",
+                      "This session's log and the one before, with the crash reports, for a bug report (on the Discord or on GitHub: "
+                      "without it, it can't be looked into). It carries nothing of the game and no data of yours.")))
             {
                 report::FlushLog();
                 const std::string log = LatestLog();
@@ -924,21 +937,50 @@ namespace port
         void TabAbout()
         {
             Section(L("NFS CARBON PARA ANDROID", "NFS CARBON FOR ANDROID"));
-            Note(L("Port nativo para Android sobre SpeedBreaker: Carbon (recompilación estática del juego de Xbox 360). "
-                   "Se necesita tu propio disco: la app no trae nada del juego.",
-                   "A native Android port on SpeedBreaker: Carbon (a static recompilation of the Xbox 360 game). "
-                   "Your own disc is needed: the app carries nothing of the game."), kText);
+            char version[96];
+            snprintf(version, sizeof(version), "%s %s", L("Versión", "Version"), port::Version());
+            Note(version, kText);
+            Note(L("Tu propia copia de Need for Speed: Carbon, nativa en Android: el código del juego se recompila para tu teléfono a "
+                   "partir de tu disco y corre sobre SpeedBreaker: Carbon. No es un emulador. La app no trae nada del juego.",
+                   "Your own copy of Need for Speed: Carbon, native on Android: the game's code is recompiled for your phone from "
+                   "your disc and runs on SpeedBreaker: Carbon. It isn't an emulator. The app carries nothing of the game."), kText);
+            if (ActionRow(L("Descargas oficiales", "Official downloads"), "GitHub",
+                    L("Abre la página del proyecto en el navegador: las versiones nuevas, sus notas y los reportes de errores. Las "
+                      "versiones oficiales están solo ahí.",
+                      "Opens the project's page in the browser: new versions, their notes and bug reports. The official versions "
+                      "are only there.")))
+                jni::OpenUrl("https://github.com/" NFSC_REPO "/releases/latest");
+            if (ActionRow(L("Comunidad", "Community"), "Discord",
+                    L("El Discord de la comunidad: ayuda, novedades y reportes de errores (con el registro: Sistema > Compartir registro).",
+                      "The community's Discord: help, news and bug reports (with the log: System > Share the log).")))
+                jni::OpenUrl(NFSC_DISCORD);
             Section(L("CRÉDITOS", "CREDITS"));
-            Note("SpeedBreaker: Carbon / SpeedBreaker — The SpeedBreaker Project (GPL-3.0-or-later)\n"
-                 "UnleashedRecomp, XenonRecomp, XenosRecomp — hedge-dev\n"
-                 "Xenia — the Xenia project (BSD-3)\n"
-                 "FFmpeg (XMA) — LGPL-2.1, SDL3 — zlib, Dear ImGui — MIT, glslang — BSD/Apache\n"
-                 "Android port — khorne-hub; tabarong (oliveaglien), Klark231", kText);
+            Note(L("Port para Android: khorne-hub", "Android port: khorne-hub"), kText);
+            Note(L("Aportaron al desarrollo:", "Contributed to development:"));
+            Note("   tabarong\n   Klark231", kText);
+            Note(L("Basado en SpeedBreaker: Carbon, de project(u), sobre el motor de SpeedBreaker (GPL-3.0-or-later): la "
+                   "recompilación del juego, el runtime y el instalador del disco.",
+                   "Based on SpeedBreaker: Carbon, by project(u), on SpeedBreaker's engine (GPL-3.0-or-later): the game's "
+                   "recompilation, the runtime and the disc's installer."), kText);
+            Note(L("Gracias también a hedge-dev, por XenonRecomp y Unleashed Recompiled, y al proyecto Xenia, por su "
+                   "investigación de la consola.",
+                   "Thanks also to hedge-dev, for XenonRecomp and Unleashed Recompiled, and to the Xenia project, for its research "
+                   "into the console."));
+            Note(L("Armar el código del juego en el teléfono fue idea de Klark231 (github.com/klark231/mh4u-builder). El armador "
+                   "usa XenonRecomp (hedge-dev, MIT) y Zig (MIT; con LLVM, Apache-2.0 con excepciones de LLVM), que la app "
+                   "descarga la primera vez.",
+                   "Building the game's code on the phone was Klark231's idea (github.com/klark231/mh4u-builder). The builder "
+                   "uses XenonRecomp (hedge-dev, MIT) and Zig (MIT; with LLVM, Apache-2.0 with LLVM exceptions), which the app "
+                   "downloads the first time."));
+            Note(L("Usa además FFmpeg (LGPL-2.1), SDL3 (zlib), Dear ImGui (MIT), glslang y SPIRV-Tools (BSD, Apache-2.0), "
+                   "toml++, SIMDe y o1heap (MIT), libmspack (LGPL-2.1), FSR 1 (MIT) y Roboto (Apache-2.0).",
+                   "It also uses FFmpeg (LGPL-2.1), SDL3 (zlib), Dear ImGui (MIT), glslang and SPIRV-Tools (BSD, Apache-2.0), "
+                   "toml++, SIMDe and o1heap (MIT), libmspack (LGPL-2.1), FSR 1 (MIT) and Roboto (Apache-2.0)."));
             if (ActionRow(L("Licencias (GPL-3.0 y terceros)", "Licences (GPL-3.0 and third parties)"), L("Leer", "Read")))
             {
                 s_licenses = true;
                 s_licenseText.clear();
-                for (const char* name : { "COPYING", "THIRD_PARTY_NOTICES.md" })
+                for (const char* name : { "NOTICE", "COPYING", "THIRD_PARTY_NOTICES.md" })
                 {
                     size_t size = 0;
                     if (void* data = SDL_LoadFile(name, &size))  // (the APK's assets)
@@ -950,8 +992,16 @@ namespace port
                 if (s_licenseText.empty())
                     s_licenseText = L("No se encontraron los textos en la app (assets).", "The texts weren't found in the app (assets).");
             }
-            Note(L("Este programa es software libre: GPL-3.0-or-later. El código fuente acompaña a cada versión publicada.",
-                   "This program is free software: GPL-3.0-or-later. The source comes with every published version."));
+            Note(L("Este programa es software libre: GPL-3.0-or-later. Su código fuente completo está con cada versión publicada, "
+                   "en la página del proyecto.",
+                   "This program is free software: GPL-3.0-or-later. Its complete source code is with every published version, "
+                   "on the project's page."));
+            Section(L("AVISO LEGAL", "LEGAL"));
+            Note(L("Un proyecto no oficial, hecho por fans: no está afiliado ni respaldado por los dueños del juego. Se necesita tu "
+                   "propio disco; la app no trae ni descarga nada del juego. Es gratis: si pagaste por ella, no es la oficial.",
+                   "An unofficial, fan-made project: it isn't affiliated with or endorsed by the game's owners. Your own disc is "
+                   "needed; the app neither carries nor downloads anything of the game. It's free: if you paid for it, it isn't "
+                   "the official one."));
         }
     }
 

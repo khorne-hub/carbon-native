@@ -106,10 +106,16 @@ namespace install
         constexpr KnownUnsupportedXex s_unsupported[] = {
             { "standard USA edition", 4861952,
                 "947f95c7306eabf5bc72972938df57a922798bafbc02edf1a9107f0462c721e1",
+#ifdef __ANDROID__
+                // (the Android app's own words: the README this names is SpeedBreaker: Carbon's, for its PC and Mac versions)
+                "This is the standard USA edition of " SB_GAME_NAME ". The app supports only the Collector's Edition for "
+                "now (its case says Collector's Edition): make the disc image from your own disc of that edition." },
+#else
                 "This is the standard USA edition of " SB_GAME_NAME ". " SB_APP_NAME " supports the Collector's "
                 "Edition for now (its case says Collector's Edition). Support for the standard edition is being "
                 "considered: see \"Which copy do I need?\" in the README, https://github.com/" SB_GITHUB_REPO
                 "#which-copy-do-i-need" },
+#endif
         };
         static_assert(s_unsupported[0].size != XexOf(usa::s_files)->size, "the standard edition's default.xex is not the CE's");
         static_assert(s_unsupported[0].sha256 != XexOf(usa::s_files)->sha256, "the standard edition's default.xex is not the CE's");

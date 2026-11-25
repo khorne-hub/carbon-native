@@ -86,6 +86,15 @@ namespace port::jni
         });
     }
 
+    void OpenUrl(const std::string& url)
+    {
+        WithActivity("openUrl", "(Ljava/lang/String;)V", [&](JNIEnv* env, jobject a, jmethodID m) {
+            jstring u = env->NewStringUTF(url.c_str());
+            env->CallVoidMethod(a, m, u);
+            env->DeleteLocalRef(u);
+        });
+    }
+
     void OpenImportPage()
     {
         WithActivity("openImportPage", "()V", [&](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m); });
