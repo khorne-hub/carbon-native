@@ -2003,7 +2003,7 @@ namespace gpu::renderer
         // it is synced once (EnsureShadow: copied to the GPU's copy and protected, nothing in flight reads it there),
         // and from then on a CPU store into it shows. A range written since its last draw is copied again (and has to
         // stay clean 60 frames more): one the game rewrites every few frames keeps its copies (a store into one the
-        // GPU still reads would wait for the GPU). NFSMW_SNAP_STATIC=0: every small range copied; =alt: in odd
+        // GPU still reads would wait for the GPU). Off by default: on the Moto it saved no CP time (round 4). NFSMW_SNAP_STATIC=1: on; =alt: in odd
         // 120-frame [perf] windows only.
         void EnsureShadow(uint32_t base, uint32_t size, ShadowUse use);
         const int s_snapStaticMode = [] {
