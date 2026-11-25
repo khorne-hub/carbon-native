@@ -4314,8 +4314,7 @@ void main()
             }
             if (pipeStats.pipelineExecutableInfo)
                 devExts.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
-            fprintf(stderr, "[video] pipeline statistics (NFSMW_PIPE_STATS): %s
-",
+            fprintf(stderr, "[video] pipeline statistics (NFSMW_PIPE_STATS): %s\n",
                 pipeStats.pipelineExecutableInfo ? "on" : has ? "the device has the extension without the feature" : "the device hasn't the extension");
         }
         // Present timing (the guest vblank lock), where the device has it.
