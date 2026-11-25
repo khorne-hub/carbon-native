@@ -21,6 +21,7 @@
 #include "shared_memory_glsl.h"
 #include "shadow_lend.h"
 #include "split_views.h"
+#include "picture_kind.h"
 #include "xenos/registers.h"
 
 #include <kernel/vmem.h>
@@ -875,6 +876,11 @@ namespace gpu::renderer
         const int s_profileEvery = [] { const char* v = std::getenv("NFSMW_PASS_PROFILE_EVERY"); return v ? std::atoi(v) : 0; }();
         VkQueryPool s_passQueries = VK_NULL_HANDLE;
         uint64_t s_frame = 0;
+        // NFSMW_SKIP_AFTERGRADE (Resolve): the after-grade resolve last left out (its destination, its frame), and
+        // whether a draw read that texture since (it then runs again for good: LookupTexture).
+        uint32_t s_afterGradeBase = 0;
+        uint64_t s_afterGradeSkippedFrame = 0;
+        bool s_afterGradeRead = false;
         // Per profiled pass, also what was recorded in the gap before it:
         // resolves, texture uploads, submissions, guest memory synced to the
         // GPU copy (KB).
@@ -4420,24 +4426,103 @@ namespace gpu::renderer
         // to the whole target (wholeArea), 4 off.
         // In split screen (gpu/split_views.h) every untiled draw is cut, and
         // a fallback to the whole target doesn't hold.
+        // Untiled surfaces by pitch: since when untiled draws go into one, and the last frame a later tile's draw was
+        // left out there (a surface the game draws in several tiles). A handful of pitches: a small table.
+        // Also the union of the viewports its untiled draws were cut to, from 0,0 (guest pixels), this frame's and the
+        // last frame's (ClipOffWindow).
+        struct TileHistory
+        {
+            uint32_t pitch = 0;
+            uint64_t first = 0, later = 0;
+            uint64_t unionFrame = 0;          // the frame `cur` is of (+1)
+            int32_t curX1 = 0, curY1 = 0;     // this frame's union so far
+            int32_t lastX1 = 0, lastY1 = 0;   // the previous frame's (0: none)
+            uint64_t lastFrame = 0;           // the frame `last` is of (+1)
+            void NoteTile(uint64_t frame, int32_t x1, int32_t y1)
+            {
+                if (unionFrame != frame + 1)
+                {
+                    if (unionFrame)
+                    {
+                        lastX1 = curX1;
+                        lastY1 = curY1;
+                        lastFrame = unionFrame;
+                    }
+                    unionFrame = frame + 1;
+                    curX1 = curY1 = 0;
+                }
+                curX1 = std::max(curX1, x1);
+                curY1 = std::max(curY1, y1);
+            }
+        };
+        TileHistory s_tileHistory[16];
+        TileHistory& TileHistoryOf(uint32_t pitch)
+        {
+            static uint32_t last = 0;
+            if (s_tileHistory[last].pitch == pitch)
+                return s_tileHistory[last];
+            uint32_t free = 16;
+            for (uint32_t i = 0; i < 16; i++)
+            {
+                if (s_tileHistory[i].pitch == pitch)
+                    return s_tileHistory[last = i];
+                if (free == 16 && s_tileHistory[i].pitch == 0)
+                    free = i;
+            }
+            last = free < 16 ? free : uint32_t(pitch / 8 % 16);  // (full: one is forgotten, it starts over)
+            s_tileHistory[last] = TileHistory{};
+            s_tileHistory[last].pitch = pitch;
+            return s_tileHistory[last];
+        }
+        // NFSMW_UNTILED_CLIPOFF=0: with NFSMW_UNTILED_AREA, a draw with clipping off (the game's clear quad,
+        // vs_f90d2313980763d1/ps_26cfb055053653b8, the first of each view's pass) keeps the whole target, as before.
+        // Else it is cut to what the surface's draws cut to their viewports covered in the last frame (their union
+        // from 0,0): the cars' reflection cube's faces 256x256 of a 1280x896 target, the mirror 320x240 of a 1280x960
+        // one (1560x960 at the Galaxy's scale), the scene 1280x720 of a 1280x1024 one. The clear comes before the
+        // view's tiling is set up (its window scissor is D3D's 8192x8192), so it kept every such pass whole: a cube
+        // face's pass loaded and stored 17 times its pixels. Only what those draws drew is read afterwards: a resolve
+        // reading past it falls back to the whole target, as any cut (Resolve).
+        const bool s_untiledClipOff = [] { const char* v = std::getenv("NFSMW_UNTILED_CLIPOFF"); return !(v && v[0] == '0'); }();
+        bool ClipOffWindow(Rect& ws)
+        {
+            if (!s_untiledClipOff)
+                return false;
+            const TileHistory& t = TileHistoryOf(Reg<reg::RB_SURFACE_INFO>().surface_pitch);
+            if (!t.first || s_frame < t.first + 60 || t.lastFrame != s_frame || t.lastX1 <= 0 || t.lastY1 <= 0)
+                return false;
+            ws = { 0, 0, t.lastX1, t.lastY1 };
+            return true;
+        }
+
         Rect UntiledScissor(RenderTarget* const targets[5], int32_t w, int32_t h, int* why = nullptr)
         {
             Rect r{ 0, 0, w, h };
             int reason = 4;
             const bool split = SplitFrame();
+            {
+                TileHistory& t = TileHistoryOf(Reg<reg::RB_SURFACE_INFO>().surface_pitch);
+                if (!t.first)
+                    t.first = s_frame + 1;
+                t.NoteTile(s_frame, 0, 0);  // (the frame changes: the last one's union kept)
+            }
             if (gpu::split_views::CutOn(UntiledAreaOn(), split))
             {
                 float ax = std::fabs(RegF(XE_GPU_REG_PA_CL_VPORT_XSCALE)), ox = RegF(XE_GPU_REG_PA_CL_VPORT_XOFFSET);
                 float ay = std::fabs(RegF(XE_GPU_REG_PA_CL_VPORT_YSCALE)), oy = RegF(XE_GPU_REG_PA_CL_VPORT_YOFFSET);
-                if (Reg<reg::PA_CL_CLIP_CNTL>().clip_disable)
+                const bool clipOff = Reg<reg::PA_CL_CLIP_CNTL>().clip_disable;
+                Rect window{};
+                const bool clipOffCut = clipOff && !split && ClipOffWindow(window);
+                if (clipOff && !clipOffCut)
                     reason = 1;
-                else if ((Reg<reg::PA_CL_VTE_CNTL>().value & 0xF) != 0xF || !std::isfinite(ax + ox + ay + oy))
+                else if (!clipOff && ((Reg<reg::PA_CL_VTE_CNTL>().value & 0xF) != 0xF || !std::isfinite(ax + ox + ay + oy)))
                     reason = 2;
                 else if (std::any_of(targets, targets + 5, [&](RenderTarget* rt) { return rt && gpu::split_views::KeepsWholeArea(rt->wholeArea, split); }))
                     reason = 3;
                 else
                     reason = 0;
-                if (reason == 0)
+                if (reason == 0 && clipOffCut)
+                    r = window;
+                else if (reason == 0)
                 {
                     // As the host viewport: the window offset (0 for tile 0)
                     // and D3D's integer pixel centres. |scale|: y is flipped.
@@ -4451,6 +4536,7 @@ namespace gpu::renderer
                     const bool d3dCenter = Reg<reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero;
                     const gpu::split_views::GuestRect v = gpu::split_views::ViewportPixels(ax, ox, ay, oy, wx, wy, d3dCenter, w, h);
                     r = { v.x0, v.y0, v.x1, v.y1 };
+                    TileHistoryOf(Reg<reg::RB_SURFACE_INFO>().surface_pitch).NoteTile(s_frame, std::min(v.x1, w), std::min(v.y1, h));
                 }
             }
             if (why)
@@ -6001,6 +6087,16 @@ void main()
             const uint64_t usedBefore = t.usedSubmission;  // (HoistUpload: not looked up before in this submission)
             t.usedSubmission = s_submissionCounter;
             t.usedFrame = s_frame;
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+            if (s_afterGradeSkippedFrame && !s_afterGradeRead && base == s_afterGradeBase && width == 1280 && height == 720 &&
+                s_frame <= s_afterGradeSkippedFrame + 1)
+            {
+                s_afterGradeRead = true;
+                fprintf(stderr, "[renderer] frame %llu: a draw (vs_%016llx ps_%016llx) reads the texture the after-grade resolve left out "
+                    "(%08X 1280x720): it runs from now on (NFSMW_SKIP_AFTERGRADE)\n", (unsigned long long)s_frame,
+                    (unsigned long long)(s_vs ? s_vs->hash : 0), (unsigned long long)(s_ps ? s_ps->hash : 0), base);
+            }
+#endif
             {
                 // No page written anywhere since the last check: still valid
                 // (a draw binds ~7,500 textures a frame; writes are rare).
@@ -8882,10 +8978,22 @@ void main()
         // only clears (the HUD shows last time's picture). Moto g06: ~2 ms of GPU and of the command processor a
         // frame. NFSMW_MIRROR_THROTTLE=<1..4> (1: every frame).
         uint32_t s_mirrorThrottle = 0;  // 0: not decided yet
+        // Smooth Motion's in-between pictures (game/hfr.h) leave the mirror out the same way (gpu/picture_kind.h tells the
+        // command processor which picture is one): the HUD shows the real picture's, half a step (8 ms at 120 Hz) older.
+        // Galaxy S25 Ultra at 120 in the city (same-run windows): -0.25 ms of GPU a picture on average (~-0.5 ms an in-between one); every
+        // in-between picture known as it started (7858 of 7858, none taken wrongly). On by default; NFSC_HFR_LITE_MIRROR=0/1/alt (alt: odd
+        // 120-frame windows).
+        const int s_betweenMirror = [] { const char* v = std::getenv("NFSC_HFR_LITE_MIRROR"); return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0; }();
+        uint64_t s_betweenMirrorSkips = 0;
         bool MirrorSkipped(uint32_t pitch)
         {
             if (pitch != kMirrorPitch || Reg<reg::RB_SURFACE_INFO>().msaa_samples == xenos::MsaaSamples::k1X)
                 return false;
+            if ((s_betweenMirror == 1 || (s_betweenMirror == 2 && s_frame / 120 % 2 == 1)) && gpu::picture_kind::IsBetween(s_frame))
+            {
+                s_betweenMirrorSkips++;
+                return true;
+            }
             if (s_mirrorThrottle == 0)
             {
                 const char* env = std::getenv("NFSMW_MIRROR_THROTTLE");
@@ -9888,7 +9996,31 @@ void main()
             }
             // A car-reflection face this frame leaves as it was (EnvFaceSkipped), or the mirror (MirrorSkipped): no
             // copy, only its clears.
-            const bool mirrorSkipped = MirrorSkipped(pitch);
+            bool mirrorSkipped = MirrorSkipped(pitch);
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+            // NFSMW_SKIP_AFTERGRADE=1|alt (measurement only, nfsc-gpu3: a reader would get stale texels): the
+            // 1280x720 colour resolve after the grade that isn't the front buffer's (into the scene's first band's
+            // texture; no reader seen in the garage or the city, RESOLVES.md) left out as the mirror's is, so the
+            // grade's pass and the HUD's stay one. alt: in odd 120-frame windows.
+            static const int skipAfterGrade = [] {
+                const char* v = std::getenv("NFSMW_SKIP_AFTERGRADE");
+                return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+            }();
+            if (skipAfterGrade && !s_afterGradeRead && !port::P().gameMotionBlur && !depthSource && pitch == 1280 && r.x0 == 0 && r.y0 == 0 &&
+                r.x1 == 1280 && r.y1 == 720 && (skipAfterGrade == 1 || s_frame / 120 % 2 == 1) &&
+                Reg<reg::RB_COPY_CONTROL>().copy_command != xenos::CopyCommand::kNull &&
+                !FrontHostAt(s_regs[XE_GPU_REG_RB_COPY_DEST_BASE] & 0x1FFFFFFF) && !FrontDirectAt(s_regs[XE_GPU_REG_RB_COPY_DEST_BASE] & 0x1FFFFFFF))
+            {
+                static uint64_t lastFrame = ~0ull;
+                if (lastFrame != s_frame)  // (only the frame's first: the front buffer's comes after it)
+                {
+                    lastFrame = s_frame;
+                    mirrorSkipped = true;
+                    s_afterGradeBase = s_regs[XE_GPU_REG_RB_COPY_DEST_BASE] & 0x1FFFFFFF;
+                    s_afterGradeSkippedFrame = s_frame;
+                }
+            }
+#endif
             if (mirrorSkipped || (!depthSource && pitch == kEnvPitch && r.x1 - r.x0 == 256 && r.y1 - r.y0 == 256 && s_envThrottle > 1))
             {
                 bool skipped = mirrorSkipped;
@@ -12161,6 +12293,14 @@ void main()
                 const char* frontFrag = std::getenv("NFSMW_FRONT_FRAG");
                 s_frontFragMode = frontFrag ? (std::strcmp(frontFrag, "alt") == 0 ? 2 : frontFrag[0] == '0' ? 0 : 1)
                                             : DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY ? 1 : 0;
+#ifdef __ANDROID__
+                // The narrower pass-end and resolve barriers (NFSMW_PASS_BARRIER=2, Apple's default) with ARM's driver: a
+                // Mali's vertex and tiling work then overlaps the passes before it. Anbernic (Mali-G57) at the Galaxy's
+                // scale in the city, same-run windows: GPU 32.9 -> 30.6 ms a frame; the Galaxy (Adreno 830, Qualcomm's
+                // driver): no change (+0.03 ms), so not there. NFSMW_PASS_BARRIER overrides.
+                if (!std::getenv("NFSMW_PASS_BARRIER") && DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY)
+                    s_passBarrier = 2;
+#endif
                 if (s_deferCmd)
                 {
                     // (Started before anything is recorded: Initialize itself submits and waits.)
@@ -13603,6 +13743,10 @@ void main()
         if (tileShiftX != 0 || tileShiftY != 0)
         {
             s_stats.tileSkips++;
+            {
+                TileHistory& t = TileHistoryOf(pitch);  // (a surface drawn in tiles)
+                t.later = s_frame + 1;
+            }
             return;  // drawn with tile 0 (untiled rendering)
         }
         const bool untiledPass = s_untiled && surface.msaa_samples != xenos::MsaaSamples::k1X &&
@@ -16064,6 +16208,19 @@ void main()
             ScaledGuestRead(pc.base, frontBytes);
         uint32_t outW = scaled ? s_scaled.scale.x.Size(width) : width, outH = scaled ? s_scaled.scale.y.Size(height) : height;
         const bool b = between != 0.0f;
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+        // Whether this picture was known for an in-between one as it started (gpu/picture_kind.h): a check, logged.
+        if (hfr::Enabled() && !showTexture[0])
+        {
+            static uint64_t known[2][2] = {};  // [told in-between at its start][its swap says in-between]
+            known[gpu::picture_kind::IsBetween(s_frame) ? 1 : 0][b ? 1 : 0]++;
+            if ((known[0][0] + known[0][1] + known[1][0] + known[1][1]) % 3600 == 0)
+                fprintf(stderr, "[renderer] in-between pictures known as they started: %llu of %llu; real ones taken for one: %llu; the "
+                    "mirror left out of in-between pictures: %llu times%s\n", (unsigned long long)known[1][1],
+                    (unsigned long long)(known[0][1] + known[1][1]), (unsigned long long)known[1][0], (unsigned long long)s_betweenMirrorSkips,
+                    s_betweenMirror ? "" : " (NFSC_HFR_LITE_MIRROR off)");
+        }
+#endif
         // Straight from the front buffer's own image when its resolve went there (see FrontDirect); else what it
         // still owes runs first, for the untile below.
         if (!showTexture[0])
@@ -16585,7 +16742,7 @@ void main()
         // NFSMW_PASS_BARRIER: per frame of the window ending here, with the
         // level it ran at, before its [perf] line. Vertex barriers cost a
         // pass's overlap (a split: a pass too).
-        if (s_passBarrierLevel && frame % 120 == 0)
+        if ((s_passBarrierLevel || s_passBarrier) && frame % 120 == 0)
         {
             static BarrierCounts last{};
             const BarrierCounts& c = s_barrierCounts;
