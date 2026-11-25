@@ -5499,7 +5499,7 @@ void main()
                 if (chosen != fw.chosen || now - fw.since >= 10'000'000'000)
                 {
                     const double sec = fw.lastOn > fw.firstOn ? double(fw.lastOn - fw.firstOn) / 1e9 : 0.0;
-                    if (sec > 1.0 && fw.shown > 1)
+                    if (sec > 1.0 && fw.shown > 1 && (fw.chosen || s_androidHz > 100.0))  // (a 120 Hz display only)
                         fprintf(stderr, "[framegen] window %s, %.1f s: %.1f pictures shown a second (the game's %.1f, made %.1f, redrawn in-between "
                                         "%.1f); gaps of 0/1/2/3/4/5+ refreshes %llu/%llu/%llu/%llu/%llu/%llu\n",
                             fw.chosen ? "generated" : "redrawn", sec, double(fw.shown - 1) / sec, double(fw.game) / sec, double(fw.made) / sec,

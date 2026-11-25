@@ -797,7 +797,7 @@ void main()
     }
 
     bool Record(const Gpu& gpu, VkCommandBuffer cmd, uint32_t slot, VkImage real, uint32_t w, uint32_t h, bool make, float t,
-        const Hud& hud, Out& out)
+        const Hud& hud, Out& out, uint32_t components)
     {
         out = {};
         if (slot >= kSlots || !real || w < 64 || h < 64)
@@ -816,6 +816,15 @@ void main()
         vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
         vci.format = VK_FORMAT_R8G8B8A8_UNORM;
         vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+        VkImageViewUsageCreateInfo viewUsage{ VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO };
+        if (components)
+        {
+            // (A renderer image of guest words, R32_UINT made mutable: its bytes as RGBA8 with the front buffer's swizzle.)
+            vci.components = { VkComponentSwizzle(components & 0xFF), VkComponentSwizzle((components >> 8) & 0xFF),
+                VkComponentSwizzle((components >> 16) & 0xFF), VkComponentSwizzle((components >> 24) & 0xFF) };
+            viewUsage.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+            vci.pNext = &viewUsage;
+        }
         VkImageView pb = VK_NULL_HANDLE;
         if (vkCreateImageView(s.device, &vci, nullptr, &pb) != VK_SUCCESS)
             return false;

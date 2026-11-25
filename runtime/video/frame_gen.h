@@ -49,9 +49,10 @@ namespace video::framegen
     // written by earlier work in queue order) into the history; with `make`
     // and the last picture in the history, the picture `t` of the way from it
     // to `real` too. False when nothing could be recorded (the history starts
-    // over).
+    // over). `components`: 0, `real` is RGBA8; else viewed as RGBA8 with these
+    // components (video::SubmitFrontImage's: a renderer image of guest words).
     bool Record(const Gpu& gpu, VkCommandBuffer cmd, uint32_t slot, VkImage real, uint32_t w, uint32_t h, bool make, float t,
-        const Hud& hud, Out& out);
+        const Hud& hud, Out& out, uint32_t components = 0);
     // The history holds the last game picture of this size (a picture can be
     // made with the next).
     bool Paired(uint32_t w, uint32_t h);
