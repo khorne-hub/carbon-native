@@ -222,7 +222,8 @@ namespace port::touch
         //   Wider (the Moto's 20:9, the Galaxy's 19.5:9, 16:9): the tachometer (under the brake) at 75 % in the gap
         //   between the two pedals, its meters above it.
         //   Both: the minimap (under the arrows) and its heat meter up to the top left corner, clear of BACK and the
-        //   top row's buttons; the pursuit's icons (above the minimap in the game: under it now) to its right.
+        //   top row's buttons; the pursuit's icons (above the minimap in the game: under it now; the wingman's
+        //   meter shows there in races) to its right, under the top row.
         constexpr HudDefault kHudDefaults[] = {
             { 1.0f, 1.6f, hud::kTach, 64.0f, -152.0f, 0.75f },
             { 1.0f, 1.6f, hud::kNitro, -63.0f, -73.0f, 1.0f },
@@ -231,9 +232,9 @@ namespace port::touch
             { 1.0f, 1.6f, hud::kBusted, 151.0f, 12.0f, 1.0f },
             { 1.6f, 4.0f, hud::kTach, 29.0f, -30.0f, 0.75f },
             { 1.6f, 4.0f, hud::kNitro, 41.0f, -67.0f, 1.0f },
-            { 1.6f, 4.0f, hud::kMinimap, -108.0f, -347.0f, 1.0f },
-            { 1.6f, 4.0f, hud::kHeat, -108.0f, -347.0f, 1.0f },
-            { 1.6f, 4.0f, hud::kBusted, 63.0f, -28.0f, 1.0f },
+            { 1.6f, 4.0f, hud::kMinimap, -73.0f, -276.0f, 1.0f },
+            { 1.6f, 4.0f, hud::kHeat, -73.0f, -276.0f, 1.0f },
+            { 1.6f, 4.0f, hud::kBusted, 91.0f, 56.0f, 1.0f },
         };
 #endif
 
