@@ -188,6 +188,10 @@ public class BuilderService extends Service {
         if (busy() || !job.status.equals("idle"))
             return;
         String[] s = BuilderTools.readText(stateFile(c)).split("\n", 4);
+        if (s.length >= 3 && (s[0].equals("running") || s[0].equals("cancelled")) && Arrays.asList(STAGES).contains(s[2]))
+            job.stage = s[2];  // (where it stopped, for the page's stages)
+        else if (s.length >= 2 && s[0].equals("cancelled") && Arrays.asList(STAGES).contains(s[1]))
+            job.stage = s[1];
         if (s.length < 3 || !s[0].equals("failed"))
             return;
         job.status = "failed";
@@ -432,7 +436,25 @@ public class BuilderService extends Service {
                     + Build.VERSION.RELEASE + ", " + Runtime.getRuntime().availableProcessors() + " cores, " + (totalMemory() >> 20) + " MB, "
                     + (new android.os.StatFs(getFilesDir().getAbsolutePath()).getAvailableBytes() >> 20) + " MB free");
             say("heat at the start: " + heatReading());
-            BuilderTools.writeText(stateFile(this), "running\n" + System.currentTimeMillis());
+            // A run that died with the app while compiling (state.txt still says running): Android's low memory killer
+            // closes the app itself when the compilers take the memory (they are the app's children, which it doesn't
+            // know: their oom_score_adj doesn't count), so this one starts half as many at a time.
+            String[] was = BuilderTools.readText(stateFile(this)).split("\n");
+            if (was.length >= 4 && was[0].equals("running") && was[2].equals("compile")) {
+                int jobs = 0;
+                try { jobs = Integer.parseInt(was[3].trim()); } catch (NumberFormatException ignored) { }
+                if (jobs > 1 && !closedForMemory(was[1])) {
+                    say("the run before stopped while compiling with " + jobs + " compilers, not for memory (the app was closed"
+                            + " or updated): as many at a time as before");
+                    jobs = 0;
+                }
+                if (jobs > 1) {
+                    say("the run before died while compiling with " + jobs + " compilers (the app closed by Android, most likely "
+                            + "for memory): " + Math.max(1, jobs / 2) + " at a time at most");
+                    BuilderTools.writeText(new File(BuilderTools.root(this), "last_failure.txt"), "memory " + Math.max(1, jobs / 2));
+                }
+            }
+            BuilderTools.writeText(stateFile(this), "running\n" + System.currentTimeMillis() + "\ntools\n0");
             sweep();
             stage("tools");
             BuilderTools.ensure(this, new BuilderTools.Progress() {
@@ -646,6 +668,8 @@ public class BuilderService extends Service {
         say("compile: " + todo.size() + " of " + sources.size() + " files to compile" + (have > 0 ? " (" + have + " from an earlier run)" : ""));
         int cores = Runtime.getRuntime().availableProcessors();
         int maxJobs = Math.max(1, cores);
+        // left free for the app, the system and what else runs: 10 % of the memory, 256 MB at least
+        long reserve = Math.max(256L << 20, totalMemory() / 10);
         String last = BuilderTools.readText(new File(BuilderTools.root(this), "last_failure.txt"));
         if (last.startsWith("memory ")) {
             try { maxJobs = Math.max(1, Math.min(maxJobs, Integer.parseInt(last.substring(7).trim()))); } catch (NumberFormatException ignored) { }
@@ -662,9 +686,14 @@ public class BuilderService extends Service {
                 int allowed = job.status.startsWith("paused") ? 0 : job.status.equals("warm") ? Math.min(2, maxJobs) : maxJobs;
                 while (!todo.isEmpty() && now.size() < allowed) {
                     String s = todo.get(0);
-                    long need = compilerMemory(size.get(s)), free = availableMemory();
-                    if (!now.isEmpty() && free - need < (256L << 20))
-                        break;  // (one at least, whatever the memory: Android closes it first if it must, see toolrun.c)
+                    // what this one takes, and what the ones at work will still take (a compiler grows for a minute to
+                    // its peak: MemAvailable read when they have just started counts them as nothing, and 8 started at
+                    // once on a 4 GB phone took it all: Android closed the app with them)
+                    long need = compilerMemory(size.get(s)), free = availableMemory(), coming = 0;
+                    for (Compile c : now)
+                        coming += Math.max(0, compilerMemory(c.bytes) - residentBytes(c.p));
+                    if (!now.isEmpty() && free - coming - need < reserve)
+                        break;  // (one at least, whatever the memory)
                     todo.remove(0);
                     List<String> cmd = new ArrayList<>();
                     cmd.add(zigcc.getAbsolutePath());
@@ -679,7 +708,10 @@ public class BuilderService extends Service {
                     synchronized (running) { running.add(p); }
                     now.add(new Compile(s, size.get(s), p));
                 }
-                job.jobs = now.size();
+                if (job.jobs != now.size()) {
+                    job.jobs = now.size();
+                    runningState();
+                }
                 // wait for one to end
                 Thread.sleep(250);
                 for (int i = now.size() - 1; i >= 0; i--) {
@@ -852,8 +884,44 @@ public class BuilderService extends Service {
                 f.delete();
     }
 
+    /** Whether the app's process that ran the build started at `startedText` (ms) was closed by Android for memory, as
+     *  Android 11 and later say (ApplicationExitInfo); before Android 11 there's no telling: yes. A player who closes
+     *  the app (force stop, an update) doesn't get a slower build for it. */
+    private boolean closedForMemory(String startedText) {
+        if (Build.VERSION.SDK_INT < 30)
+            return true;
+        long started;
+        try { started = Long.parseLong(startedText.trim()); } catch (NumberFormatException e) { return true; }
+        try {
+            ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            for (android.app.ApplicationExitInfo e : am.getHistoricalProcessExitReasons(null, 0, 10)) {
+                if (e.getTimestamp() < started)
+                    continue;
+                say("how the run before ended: reason " + e.getReason() + " (" + e.getDescription() + ", importance "
+                        + e.getImportance() + ")");
+                if (e.getReason() == android.app.ApplicationExitInfo.REASON_LOW_MEMORY)
+                    return true;
+            }
+            return false;
+        } catch (RuntimeException e) {
+            return true;
+        }
+    }
+
+    /** state.txt while running: its stage and the compilers at work (see run()). */
+    private void runningState() {
+        try {
+            BuilderTools.writeText(stateFile(this), "running\n" + job.started + "\n" + job.stage + "\n" + job.jobs);
+        } catch (IOException ignored) {
+        }
+    }
+
     private void stage(String s) {
         job.stage = s;
+        if (log != null) {
+            job.jobs = 0;
+            runningState();
+        }
         job.detail = "";
         job.stageStarted = System.currentTimeMillis();
         job.done = job.total = 0;
@@ -896,7 +964,7 @@ public class BuilderService extends Service {
                 new File(BuilderTools.root(this), "last_failure.txt").delete();
             } else {
                 BuilderTools.writeText(stateFile(this), status.equals("failed")
-                        ? status + "\n" + job.stage + "\n" + job.errorStage + "\n" + job.errorText : status);
+                        ? status + "\n" + job.stage + "\n" + job.errorStage + "\n" + job.errorText : status + "\n" + job.stage);
             }
         } catch (IOException ignored) {
         }
@@ -916,6 +984,12 @@ public class BuilderService extends Service {
         ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
         if (am != null) am.getMemoryInfo(mi);
         return mi.totalMem;
+    }
+
+    /** A process's resident memory (VmRSS), in bytes; 0 when it can't be read. */
+    static long residentBytes(Process p) {
+        int pid = pidOf(p);
+        return pid <= 0 ? 0 : kb(BuilderTools.readText(new File("/proc/" + pid + "/status")), "VmRSS:") << 10;
     }
 
     /** MemAvailable, in bytes. */
@@ -1107,7 +1181,7 @@ public class BuilderService extends Service {
         Intent open = new Intent(this, NfscActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent pi = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
-        b.setSmallIcon(R.mipmap.ic_launcher).setContentIntent(pi).setOnlyAlertOnce(true);
+        b.setSmallIcon(R.drawable.ic_note).setContentIntent(pi).setOnlyAlertOnce(true);
         boolean importing = imp.status.equals("running");
         if (ended && (imp.status.equals("failed") || imp.status.equals("done") && job.status.equals("idle"))) {
             boolean ok = imp.status.equals("done");
