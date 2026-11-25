@@ -286,7 +286,7 @@ public class NfscActivity extends SDLActivity {
     /** No game code on the phone: our page over SDL's surface (the launcher only reports and waits). */
     void showMissingPage() {
         current = this;
-        missingPage = new MissingPage(this, this::restartApp, this::finish, this::pickImportFolder, this::pickImage,
+        missingPage = new MissingPage(this, this::restartApp, this::finish, this::pickImportFolder, this::importButton,
             () -> shareFile(newestNativeLog(), "text/plain"), this::startBuild, () -> BuilderService.stop(this), this::startOverBuild);
         addContentView(missingPage, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         boolean outdated = gameLib().isFile() && !codeReady() && BuilderService.libBuiltHere(this);
@@ -301,6 +301,7 @@ public class NfscActivity extends SDLActivity {
             missingPage.ready();
         else if (gameFilesInstalled())
             missingPage.canBuild(outdated);
+        BuilderService.lastFailure(this);
         BuilderService.listen(builderRefresh);
         builderRefresh.run();
         ticker.postDelayed(tick, 1000);
@@ -316,21 +317,71 @@ public class NfscActivity extends SDLActivity {
         jlog("missing-code page shown" + (testRuntime > 0 ? " (a test runtime is there)" : ""));
     }
 
+    boolean restarting;  // (an import that ended with the code there: the game starts once)
     /** The builder's state on the page (BuilderService's listeners, and every second while it runs: its time). */
     final Runnable builderRefresh = () -> {
         if (missingPage == null)
             return;
         BuilderService.Job j = BuilderService.job;
+        BuilderService.Import im = BuilderService.imp;
         // (the screen stays on while a build runs with the page in front, as the MH ports' builder: a phone that turns
-        // it off a few minutes in, unplugged, came back to a black page at the end, the Galaxy S25)
-        if (j.active())
+        // it off a few minutes in, unplugged, came back to a black page at the end, the Galaxy S25; the import goes on
+        // with it off, in the service, but its page is better seen)
+        if (j.active() || im.status.equals("running"))
             getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else
             getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        String[] stopped = BuilderService.importStopped(this);
+        missingPage.importing(im, stopped, gameFilesInstalled());
+        if (im.status.equals("running") || (stopped != null || !im.status.equals("idle") && !im.status.equals("done")) && !gameFilesInstalled())
+            return;  // (the import first: the build waits for the game's files)
         missingPage.builder(j, BuilderService.interrupted(this));
         if (j.status.equals("done") && codeReady() && gameFilesInstalled())
             missingPage.ready();
+        // an import that ended with the code already there: the game starts (a new process loads it), as before
+        if (im.status.equals("done") && j.status.equals("idle") && codeReady() && gameFilesInstalled() && !restarting) {
+            restarting = true;
+            jlog("import: the game is ready; starting it");
+            missingPage.ready();
+            missingPage.progress(false, -1, Look.L("¡Listo! Arrancando el juego…", "Done! Starting the game…"), false);
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(this::restartApp, 1500);
+        }
     };
+
+    /** IMPORTAR JUEGO (.iso): an import cut short (the app closed, cancelled) goes on with what it was importing, while
+     *  the app may still read it; else the picker. */
+    void importButton() {
+        String[] r = BuilderService.importStopped(this);
+        if (r != null && !r[0].equals("failed")) {
+            Uri uri = Uri.parse(r[2]);
+            boolean readable = false;
+            for (android.content.UriPermission u : getContentResolver().getPersistedUriPermissions())
+                readable |= u.getUri().equals(uri) && u.isReadPermission();
+            if (readable) {
+                jlog("import: going on with " + r[4] + " (" + r[0] + " before)");
+                startImport(r[1].equals("image") ? uri : null, r[1].equals("tree") ? uri : null, r[3], r[4]);
+                return;
+            }
+            jlog("import: " + r[4] + " can't be read again (no lasting permission): the picker");
+            if (r[1].equals("tree")) {
+                pickImportFolder();
+                return;
+            }
+        }
+        pickImage();
+    }
+
+    /** The import, in BuilderService (a foreground service: it goes on with the screen off or in another app). */
+    void startImport(Uri image, Uri tree, String discRoot, String name) {
+        runOnUiThread(() -> {
+            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED)
+                requestPermissions(new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, 0x4E90);
+        });
+        restarting = false;
+        BuilderService.importGame(this, image, tree, discRoot, name != null && !name.isEmpty() ? name : "?");
+        ui(() -> missingPage.progress(true, 0, Look.L("Abriendo el juego…", "Opening the game…"), false));
+    }
     final android.os.Handler ticker = new android.os.Handler(android.os.Looper.getMainLooper());
     final Runnable tick = new Runnable() {
         @Override public void run() {
@@ -349,9 +400,7 @@ public class NfscActivity extends SDLActivity {
             return;
         }
         long free = new android.os.StatFs(getFilesDir().getAbsolutePath()).getAvailableBytes();
-        // (the work folder's peak, the link: the kit, the objects, their archive and the library; the C++ goes as it is
-        // compiled) and Zig, downloaded and unpacked, the first time
-        long need = (600L << 20) + (BuilderTools.zigInstalled(this) ? 0 : BuilderTools.ZIG_INSTALLED + BuilderTools.toDownload(this));
+        long need = BuilderService.buildNeed(this);
         if (free < need) {
             jlog("builder: " + (free >> 20) + " MB free, " + (need >> 20) + " needed");
             missingPage.progress(false, -1, Look.L("No hay lugar suficiente: hacen falta unos " + (need >> 20) + " MB libres (hay "
@@ -857,33 +906,25 @@ public class NfscActivity extends SDLActivity {
                         "The code is ready. The game (.iso) is missing: import the folder it is in."), true));
                     return;
                 }
-                loggedTenth = -1;
-                String error;
+                // Room for it all before it starts: the game's files and, without the code, its build.
                 GameInstaller installer = new GameInstaller(this);
                 File gameDir = new File(getExternalFilesDir(null), "game/files");
-                if (image != null) {
-                    try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(image, "r")) {
-                        jlog("image " + imageName + ": " + pfd.getStatSize() + " bytes");
-                        error = installer.installImage(pfd, imageName, gameDir, NfscActivity::installProgress);
-                    }
-                } else {
-                    java.util.Map<String, Uri> docs = new java.util.HashMap<>();
-                    java.util.Map<String, Long> sizes = new java.util.HashMap<>();
-                    for (String[] f : discFiles) {
-                        String rel = f[1].substring(discRoot.length());
-                        docs.put(rel, DocumentsContract.buildDocumentUriUsingTree(tree, f[0]));
-                        sizes.put(rel, Long.parseLong(f[2]));
-                    }
-                    error = installer.installFolder(getContentResolver(), docs, sizes, gameDir, NfscActivity::installProgress);
-                }
-                jlog("import result: " + (error == null ? "ok" : error));
-                if (error != null && !error.isEmpty()) {
-                    final String err = error;
-                    ui(() -> missingPage.filesStatus(-1, Look.L("Archivos del juego: no se pudieron importar", "The game's files: couldn't be imported")));
-                    fail(err);
+                long need = installer.need(gameDir) + (codeReady() ? 0 : BuilderService.buildNeed(this));
+                long free = new android.os.StatFs(getExternalFilesDir(null).getAbsolutePath()).getAvailableBytes();
+                jlog("import: " + (free >> 20) + " MB free, " + (need >> 20) + " MB needed (the game's files"
+                    + (codeReady() ? "" : " and the build") + ")");
+                if (free < need) {
+                    java.util.Locale at = Look.es() ? new java.util.Locale("es") : Locale.US;
+                    fail(String.format(at, Look.L("No hay lugar en el teléfono: para importar el juego y armar su código hacen falta "
+                        + "%.1f GB libres y hay %.1f GB. Borrá lo que no uses (fotos, videos, apps) y volvé a intentar.",
+                        "Not enough space on the phone: importing the game and building its code needs %.1f GB free and there are "
+                        + "%.1f GB. Delete what you don't use (photos, videos, apps) and try again."), need / 1e9, free / 1e9));
                     return;
                 }
-                done();
+                if (image != null)
+                    startImport(image, null, "", imageName);
+                else
+                    startImport(null, tree, discRoot, displayName(tree));
             } catch (Throwable t) {
                 jlog("import: " + android.util.Log.getStackTraceString(t));
                 fail(Look.L("No se pudo leer la carpeta. Probá de nuevo; si vuelve a pasar, compartí el registro.",
@@ -973,6 +1014,14 @@ public class NfscActivity extends SDLActivity {
         if (request == REQ_GAME_LIB || request == REQ_FOLDER || request == REQ_IMAGE) {
             Uri uri = data != null ? data.getData() : null;
             jlog("picked (" + Integer.toHexString(request) + "): " + (result == RESULT_OK && uri != null ? uri.toString() : "cancelled"));
+            if (result == RESULT_OK && uri != null && request != REQ_GAME_LIB) {
+                // (an import cut short goes on later, after the app was closed: the permission to read it, kept)
+                try {
+                    getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                } catch (Exception e) {
+                    jlog("picked: no lasting permission (" + e + ")");
+                }
+            }
             if (result == RESULT_OK && uri != null && missingPage != null)
                 runImport(request == REQ_FOLDER ? uri : null, request == REQ_GAME_LIB ? uri : null, request == REQ_IMAGE ? uri : null);
             return;
@@ -1056,21 +1105,7 @@ public class NfscActivity extends SDLActivity {
     }
 
     void list(Uri tree, String parent, String rel, List<String[]> out, int depth) {
-        if (depth > 8)
-            return;
-        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
-        try (Cursor c = getContentResolver().query(children, new String[] {DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE,
-                DocumentsContract.Document.COLUMN_SIZE}, null, null, null)) {
-            while (c != null && c.moveToNext()) {
-                String id = c.getString(0), name = c.getString(1), mime = c.getString(2);
-                String path = rel.isEmpty() ? name : rel + "/" + name;
-                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime))
-                    list(tree, id, path, out, depth + 1);
-                else
-                    out.add(new String[] {id, path, Long.toString(c.getLong(3))});
-            }
-        }
+        GameInstaller.listTree(getContentResolver(), tree, parent, rel, out, depth);
     }
 
     /** The display's refresh rate for this window: the mode closest to `hz` at the current size (0: the system's). */

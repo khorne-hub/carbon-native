@@ -173,20 +173,23 @@ final class MissingPage extends FrameLayout {
         body.addView(scroll, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.35f));
         String[][] s = {
             {"01", Look.L("Copiá tu juego", "Copy your game"), Look.L("El .iso de tu disco de Need for Speed: Carbon Collector's Edition "
-                + "(USA), a la memoria del teléfono. Hacen falta unos 7 GB libres.",
-                "The .iso of your own Need for Speed: Carbon Collector's Edition (USA) disc, onto the phone's storage. About 7 GB of "
-                + "free space is needed.")},
+                + "(USA), a la memoria del teléfono. Hacen falta unos 15 GB libres: el .iso pesa 7,8 GB, el juego importado "
+                + "5,7 GB y armar el código ~1 GB. Al final podés borrar el .iso.",
+                "The .iso of your own Need for Speed: Carbon Collector's Edition (USA) disc, onto the phone's storage. About 15 GB "
+                + "of free space is needed: the .iso is 7.8 GB, the imported game 5.7 GB and building the code ~1 GB. In the end "
+                + "you can delete the .iso.")},
             {"02", Look.L("Importalo", "Import it"), Look.L("Tocá IMPORTAR JUEGO y elegí el .iso. La app copia y revisa cada archivo: "
-                + "tarda unos minutos.",
-                "Tap IMPORT GAME and pick the .iso. The app copies and checks every file: it takes a few minutes.")},
+                + "tarda unos minutos y sigue aunque apagues la pantalla.",
+                "Tap IMPORT GAME and pick the .iso. The app copies and checks every file: it takes a few minutes and goes on "
+                + "with the screen off.")},
             {"03", Look.L("Armá el código", "Build the code"), Look.L("La app traduce y compila el código del juego en este teléfono, "
                 + "desde tu disco. La primera vez baja el compilador (Zig, 78 MB). Tarda de 20 minutos a un par de horas según el "
                 + "teléfono; podés dejarlo en segundo plano.",
                 "The app translates and compiles the game's code on this phone, from your disc. The first time it downloads the "
                 + "compiler (Zig, 78 MB). It takes from 20 minutes to a couple of hours depending on the phone; it can run in the "
                 + "background.")},
-            {"04", Look.L("A correr", "Race"), Look.L("Al terminar, tocá JUGAR. Después podés borrar el .iso.",
-                "When it's done, tap PLAY. Then you can delete the .iso.")},
+            {"04", Look.L("A correr", "Race"), Look.L("Al terminar, tocá JUGAR. Ya podés borrar el .iso (libera 7,8 GB).",
+                "When it's done, tap PLAY. Now you can delete the .iso (it frees 7.8 GB).")},
         };
         for (String[] st : s) {
             LinearLayout r = row(a);
@@ -324,6 +327,53 @@ final class MissingPage extends FrameLayout {
                 .toUpperCase(java.util.Locale.ROOT));
         build.setVisibility(View.VISIBLE);
         build.requestFocus();
+    }
+
+    /** The import (BuilderService.imp) on the page: its bar and line while it runs (with CANCELAR), how it ended, or how
+     *  an earlier run of the app left it (`stopped`: import.txt's lines): SEGUIR IMPORTANDO goes on from where it was. */
+    void importing(BuilderService.Import im, String[] stopped, boolean filesThere) {
+        String status = !im.status.equals("idle") ? im.status
+                : stopped == null ? "idle" : stopped[0].equals("running") ? "cut" : stopped[0];
+        boolean goOn = status.equals("cut") || status.equals("cancelled");
+        importIso.setText((goOn ? Look.L("Seguir importando", "Go on importing") : Look.L("Importar juego (.iso)", "Import game (.iso)"))
+                .toUpperCase(java.util.Locale.ROOT));
+        if (status.equals("idle"))
+            return;
+        stages.setVisibility(View.GONE);
+        cancel.setVisibility(status.equals("running") ? View.VISIBLE : View.GONE);
+        if (status.equals("running")) {
+            progress(true, im.fraction, im.line, false);
+            filesStatus(0, Look.L("Archivos del juego: importando…", "The game's files: importing…"));
+            build.setVisibility(View.GONE);
+            again.setVisibility(View.GONE);
+            eta.setText(Look.L("Podés apagar la pantalla o usar otra app: sigue en segundo plano (mirá la notificación).",
+                    "You can turn the screen off or use another app: it goes on in the background (see the notification)."));
+            cancel.requestFocus();
+        } else if (status.equals("done")) {
+            filesStatus(1, Look.L("Archivos del juego: listos", "The game's files: ready"));
+            progress(false, -1, Look.L("Juego importado. Ahora se arma el código del juego en este teléfono.",
+                    "Game imported. Now the game's code is built on this phone."), false);
+            eta.setText("");
+        } else if (status.equals("failed")) {
+            String why = im.status.equals("failed") ? im.error : stopped.length > 5 ? stopped[5] : "";
+            progress(false, -1, why.isEmpty() ? Look.L("No se pudo importar el juego. Probá de nuevo.", "The game couldn't be imported. Try again.")
+                    : why, true);
+            if (!filesThere)
+                filesStatus(-1, Look.L("Archivos del juego: no se pudieron importar", "The game's files: couldn't be imported"));
+            eta.setText("");
+            importIso.requestFocus();
+        } else {
+            progress(false, -1, status.equals("cut")
+                    ? Look.L("La importación quedó a medias (se cerró la app). Tocá SEGUIR IMPORTANDO: sigue desde donde quedó.",
+                             "The import stopped halfway (the app was closed). Tap GO ON IMPORTING: it goes on from where it stopped.")
+                    : Look.L("Cancelaste la importación. SEGUIR IMPORTANDO sigue desde donde quedó.",
+                             "You cancelled the import. GO ON IMPORTING goes on from where it stopped."), false);
+            line.setTextColor(Look.AMBER);
+            if (!filesThere)
+                filesStatus(0, Look.L("Archivos del juego: a medias", "The game's files: halfway"));
+            eta.setText("");
+            importIso.requestFocus();
+        }
     }
 
     /** The builder's run (BuilderService.job) on the page: the stages, the bar, the time, and its buttons. */

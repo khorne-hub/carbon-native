@@ -11,12 +11,16 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
+import android.net.Uri;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
+import android.os.StatFs;
+import android.provider.DocumentsContract;
 import android.util.Log;
 
 import org.json.JSONObject;
@@ -52,6 +56,12 @@ import java.util.regex.Pattern;
  * front. Heat and battery as the MH ports' builder: warm, two compilers; too hot or the battery low, it waits (SIGSTOP).
  * A compiler Android closes for memory is started again later, with one compiler fewer at a time.
  *
+ * The import of the player's game (ACTION_IMPORT: the .iso, or an extracted disc's folder) runs here too, in the same
+ * foreground service with its notification and wake lock (GameInstaller copies and checks the files): the screen may
+ * go off or another app come to the front. When it ends without the game's code there, the build follows in the same
+ * run (one service: Android lets a service in the background go on, not start another in the foreground). Cut short,
+ * it goes on later from the files it already verified (import.txt says what it was importing; imported.txt, which).
+ *
  * Resuming: work/ stays. The C++ is written again only when its inputs change (the disc, XenonRecomp, its config:
  * translate.txt), an object only when it is missing (each one is written beside its place and renamed when whole);
  * compile.txt says what the objects were made with (the C++ and the kit's compile id): a new APK whose runtime changed
@@ -61,6 +71,7 @@ import java.util.regex.Pattern;
 public class BuilderService extends Service {
     static final String TAG = "NFSC";
     static final String ACTION_CANCEL = "cancel";
+    static final String ACTION_IMPORT = "import";
     private static final String CHANNEL = "builder";
     private static final int NOTE = 47;
 
@@ -80,6 +91,15 @@ public class BuilderService extends Service {
     }
 
     static final Job job = new Job();
+
+    /** The import of the game, for the page and the notification. */
+    static final class Import {
+        volatile String status = "idle";  // idle, running, done, failed, cancelled
+        volatile float fraction = -1;
+        volatile String line = "", error = "";
+    }
+
+    static final Import imp = new Import();
     private static final List<Runnable> listeners = new ArrayList<>();
     private static final Handler main = new Handler(Looper.getMainLooper());
 
@@ -110,15 +130,70 @@ public class BuilderService extends Service {
         return new File(dir, "builder.txt");
     }
     static File libId(Context c) { return new File(c.getFilesDir(), "libspeedbreaker.id"); }
+    /** What is being imported: "status\nimage|tree\nuri\ndisc root\nname[\nerror]" (status running, cancelled, failed). */
+    static File importFile(Context c) { return new File(BuilderTools.root(c), "import.txt"); }
+    /** The game's files an import cut short already copied and verified (GameInstaller.record). */
+    static File importRecord(Context c) { return new File(BuilderTools.root(c), "imported.txt"); }
 
     static boolean busy() {
         Thread w = worker;
-        return job.active() || (w != null && w.isAlive());
+        return job.active() || imp.status.equals("running") || (w != null && w.isAlive());
     }
 
-    /** A run that was going on when the app was closed (state.txt says running), with no run now. */
+    /** The game's code there is the real one, and if built here, with this APK's kit (NfscActivity.codeReady). */
+    static boolean codeReady(Context c) {
+        File lib = new File(c.getFilesDir(), NfscActivity.GAME_LIB);
+        return lib.isFile() && lib.length() >= NfscActivity.MIN_GAME_LIB && (!libBuiltHere(c) || libCurrent(c));
+    }
+
+    /** The room a build needs: the work folder's peak (the link: the kit, the objects, their archive and the library;
+     *  the C++ goes as it is compiled) and Zig, downloaded and unpacked, the first time. */
+    static long buildNeed(Context c) {
+        return (600L << 20) + (BuilderTools.zigInstalled(c) ? 0 : BuilderTools.ZIG_INSTALLED + BuilderTools.toDownload(c));
+    }
+
+    /** An import that stopped halfway with none running now (the app closed or was closed, cancelled, or failed): its
+     *  import.txt lines (status, kind, uri, disc root, name, error), else null. */
+    static String[] importStopped(Context c) {
+        if (busy())
+            return null;
+        String[] s = BuilderTools.readText(importFile(c)).split("\n", 6);
+        return s.length >= 5 && (s[0].equals("running") || s[0].equals("cancelled") || s[0].equals("failed")) ? s : null;
+    }
+
+    /** The game's files from the .iso (`image`) or an extracted disc (`tree` with the disc's root folder in it), in this
+     *  service. */
+    static void importGame(Context c, Uri image, Uri tree, String discRoot, String name) {
+        Intent i = new Intent(c, BuilderService.class).setAction(ACTION_IMPORT)
+                .putExtra("image", image != null ? image.toString() : null).putExtra("tree", tree != null ? tree.toString() : null)
+                .putExtra("root", discRoot != null ? discRoot : "").putExtra("name", name != null ? name : "");
+        if (Build.VERSION.SDK_INT >= 26)
+            c.startForegroundService(i);
+        else
+            c.startService(i);
+    }
+
+    /** A run that stopped halfway, with no run now: state.txt says running (the app was closed or Android closed it),
+     *  cancelled or failed (and the app was opened again since: the page offers to go on or start over all the same). */
     static boolean interrupted(Context c) {
-        return !busy() && BuilderTools.readText(stateFile(c)).startsWith("running");
+        if (busy())
+            return false;
+        String s = BuilderTools.readText(stateFile(c));
+        return s.startsWith("running") || s.startsWith("cancelled") || s.startsWith("failed");
+    }
+
+    /** A failure of an earlier run of the app (state.txt: "failed", its stage, its text) on a page opened since: the
+     *  page says why it stopped, as it did when it failed. */
+    static void lastFailure(Context c) {
+        if (busy() || !job.status.equals("idle"))
+            return;
+        String[] s = BuilderTools.readText(stateFile(c)).split("\n", 4);
+        if (s.length < 3 || !s[0].equals("failed"))
+            return;
+        job.status = "failed";
+        job.stage = Arrays.asList(STAGES).contains(s[1]) ? s[1] : job.stage;
+        job.errorStage = s[2];
+        job.errorText = s.length > 3 ? s[3] : "";
     }
 
     /** The library there was built here, with this APK's kit (its id file says so). */
@@ -164,6 +239,13 @@ public class BuilderService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        boolean importing = intent != null && ACTION_IMPORT.equals(intent.getAction()) && !busy();
+        if (importing) {
+            imp.status = "running";
+            imp.fraction = 0;
+            imp.line = Look.L("Abriendo el juego…", "Opening the game…");
+            imp.error = "";
+        }
         startForegroundNote();
         if (intent != null && ACTION_CANCEL.equals(intent.getAction())) {
             cancel();
@@ -171,8 +253,37 @@ public class BuilderService extends Service {
                 stopSelf();
             return START_NOT_STICKY;
         }
+        if (importing) {
+            String image = intent.getStringExtra("image"), tree = intent.getStringExtra("tree");
+            String root = intent.getStringExtra("root"), name = intent.getStringExtra("name");
+            job.status = "idle";  // (the page shows the import, not an earlier build)
+            cancel = false;
+            changed();
+            wakeUp();
+            worker = new Thread(() -> importRun(image, tree, root, name), "import");
+            worker.start();
+            return START_NOT_STICKY;
+        }
         if (busy())
             return START_NOT_STICKY;
+        beginBuild();
+        imp.status = "idle";  // (an import of before isn't this run's)
+        cancel = false;
+        changed();
+        wakeUp();
+        worker = new Thread(this::run, "builder");
+        worker.start();
+        return START_NOT_STICKY;
+    }
+
+    private void wakeUp() {
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "nfsc:builder");
+        wake.acquire(8 * 3600 * 1000L);
+    }
+
+    /** A new build's state (from the start, or after an import). */
+    private static void beginBuild() {
         synchronized (job.tail) { job.tail.clear(); }
         job.status = "running";
         job.stage = "tools";
@@ -181,14 +292,122 @@ public class BuilderService extends Service {
         job.jobs = 0;
         job.errorStage = job.errorText = "";
         job.started = job.stageStarted = System.currentTimeMillis();
-        cancel = false;
+    }
+
+    // ---- the import
+
+    private void importRun(String image, String tree, String root, String name) {
+        String error;
+        Uri uri = Uri.parse(image != null ? image : tree);
+        long t0 = System.currentTimeMillis();
+        try {
+            BuilderTools.writeText(importFile(this), "running\n" + (image != null ? "image" : "tree") + "\n" + uri + "\n" + root
+                    + "\n" + name);
+            NfscActivity.jlog("import: " + (image != null ? "image " : "extracted disc in ") + name + " (" + uri + "), in the service"
+                    + (importRecord(this).isFile() ? ", going on from the files a cut run verified" : ""));
+            error = importFiles(image != null ? uri : null, image != null ? null : uri, root, name);
+        } catch (Throwable t) {
+            NfscActivity.jlog("import: " + Log.getStackTraceString(t));
+            error = t instanceof SecurityException
+                    ? Look.L("La app ya no puede leer tu juego: elegilo de nuevo (sigue desde donde quedó).",
+                             "The app can't read your game any more: pick it again (it goes on from where it stopped).")
+                    : Look.L("No se pudo leer el juego. Probá de nuevo; si vuelve a pasar, compartí el registro.",
+                             "The game couldn't be read. Try again; if it happens again, share the log.");
+        }
+        boolean cancelled = cancel || GameInstaller.CANCELLED.equals(error);
+        NfscActivity.jlog("import result: " + (cancelled ? "cancelled" : error == null ? "ok" : error) + ", "
+                + BuilderText.minutes(System.currentTimeMillis() - t0));
+        if (error == null && !cancelled) {
+            importFile(this).delete();
+            importRecord(this).delete();
+            try {
+                getContentResolver().releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception ignored) {
+            }
+            imp.status = "done";
+            imp.fraction = 1;
+            imp.line = Look.L("Listo: el juego está copiado y revisado", "Done: the game is copied and checked");
+            changed();
+            if (!codeReady(this)) {
+                // the code next, in this same run: the screen may be off, the page closed
+                NfscActivity.jlog("import: the game's files are in; the code isn't: the builder, in the same service");
+                beginBuild();
+                changed();
+                long free = new StatFs(getFilesDir().getAbsolutePath()).getAvailableBytes(), need = buildNeed(this);
+                if (free < need) {
+                    finish("failed", "space", (free >> 20) + " MB free, " + (need >> 20) + " MB needed");
+                    return;
+                }
+                run();
+                return;
+            }
+            importEnded();
+            return;
+        }
+        imp.status = cancelled ? "cancelled" : "failed";
+        imp.error = cancelled ? "" : error;
+        imp.fraction = -1;
+        try {
+            BuilderTools.writeText(importFile(this), imp.status + "\n" + (image != null ? "image" : "tree") + "\n" + uri + "\n"
+                    + root + "\n" + name + (cancelled ? "" : "\n" + error));
+        } catch (IOException ignored) {
+        }
+        importEnded();
+    }
+
+    /** The copy (GameInstaller), its progress on the page, in the notification and (each tenth) in the log; null when it
+     *  worked, else what to tell the player (GameInstaller.CANCELLED when cancelled). */
+    private String importFiles(Uri image, Uri tree, String root, String name) throws Exception {
+        GameInstaller installer = new GameInstaller(this);
+        installer.record = importRecord(this);
+        File gameDir = new File(getExternalFilesDir(null), "game/files");
+        int[] tenth = {-1};
+        GameInstaller.Progress progress = new GameInstaller.Progress() {
+            @Override public void step(float fraction, String line) {
+                imp.fraction = fraction;
+                imp.line = line;
+                if ((int) (fraction * 10) != tenth[0]) {
+                    tenth[0] = (int) (fraction * 10);
+                    NfscActivity.jlog("import: " + line);
+                }
+                note();
+                changed();
+            }
+            @Override public boolean cancelled() { return cancel; }
+        };
+        if (image != null) {
+            try (ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(image, "r")) {
+                NfscActivity.jlog("image " + name + ": " + pfd.getStatSize() + " bytes");
+                return installer.installImage(pfd, name, gameDir, progress);
+            }
+        }
+        List<String[]> files = new ArrayList<>();
+        GameInstaller.listTree(getContentResolver(), tree, DocumentsContract.getTreeDocumentId(tree), "", files, 0);
+        Map<String, Uri> docs = new HashMap<>();
+        Map<String, Long> sizes = new HashMap<>();
+        String low = root.toLowerCase(Locale.US);
+        for (String[] f : files) {
+            String l = f[1].toLowerCase(Locale.US);
+            if (!f[1].startsWith(root) || l.endsWith(".so") || l.endsWith(".iso") || l.endsWith(".xiso"))
+                continue;
+            String rel = f[1].substring(root.length());
+            docs.put(rel, DocumentsContract.buildDocumentUriUsingTree(tree, f[0]));
+            sizes.put(rel, Long.parseLong(f[2]));
+        }
+        NfscActivity.jlog("extracted disc '" + low + "': " + docs.size() + " files");
+        return installer.installFolder(getContentResolver(), docs, sizes, gameDir, progress);
+    }
+
+    /** The import over (and no build after it): the notification says how it went, the service ends. */
+    private void importEnded() {
+        if (wake != null && wake.isHeld()) wake.release();
         changed();
-        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-        wake = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "nfsc:builder");
-        wake.acquire(8 * 3600 * 1000L);
-        worker = new Thread(this::run, "builder");
-        worker.start();
-        return START_NOT_STICKY;
+        main.post(() -> {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            stopForeground(STOP_FOREGROUND_REMOVE);
+            if (nm != null && !imp.status.equals("cancelled")) nm.notify(NOTE + 1, notification(true));
+            stopSelf();
+        });
     }
 
     @Override
@@ -676,7 +895,8 @@ public class BuilderService extends Service {
                 stateFile(this).delete();
                 new File(BuilderTools.root(this), "last_failure.txt").delete();
             } else {
-                BuilderTools.writeText(stateFile(this), status);
+                BuilderTools.writeText(stateFile(this), status.equals("failed")
+                        ? status + "\n" + job.stage + "\n" + job.errorStage + "\n" + job.errorText : status);
             }
         } catch (IOException ignored) {
         }
@@ -880,7 +1100,7 @@ public class BuilderService extends Service {
         if (now - lastNote < 1000) return;
         lastNote = now;
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        if (nm != null && job.active()) nm.notify(NOTE, notification(false));
+        if (nm != null && (job.active() || imp.status.equals("running"))) nm.notify(NOTE, notification(false));
     }
 
     private Notification notification(boolean ended) {
@@ -888,6 +1108,15 @@ public class BuilderService extends Service {
         PendingIntent pi = PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
         b.setSmallIcon(R.mipmap.ic_launcher).setContentIntent(pi).setOnlyAlertOnce(true);
+        boolean importing = imp.status.equals("running");
+        if (ended && (imp.status.equals("failed") || imp.status.equals("done") && job.status.equals("idle"))) {
+            boolean ok = imp.status.equals("done");
+            b.setContentTitle(ok ? Look.L("Tu juego está listo", "Your game is ready")
+                                 : Look.L("No se pudo importar el juego", "The game couldn't be imported"))
+             .setContentText(ok ? Look.L("Tocá para jugar.", "Tap to play.") : Look.L("Tocá para ver por qué.", "Tap to see why."))
+             .setAutoCancel(true);
+            return b.build();
+        }
         if (ended) {
             boolean ok = job.status.equals("done");
             b.setContentTitle(ok ? Look.L("El código del juego está listo", "The game's code is ready")
@@ -896,9 +1125,9 @@ public class BuilderService extends Service {
              .setAutoCancel(true);
             return b.build();
         }
-        int percent = BuilderText.percent(job);
-        b.setContentTitle(Look.L("Armando el código del juego", "Building the game's code"))
-         .setContentText(BuilderText.status(job))
+        int percent = importing ? (int) (Math.max(0, imp.fraction) * 100) : BuilderText.percent(job);
+        b.setContentTitle(importing ? Look.L("Importando tu juego", "Importing your game") : Look.L("Armando el código del juego", "Building the game's code"))
+         .setContentText(importing ? imp.line : BuilderText.status(job))
          .setOngoing(true)
          .setProgress(100, Math.max(0, percent), percent < 0);
         Intent stop = new Intent(this, BuilderService.class).setAction(ACTION_CANCEL);
