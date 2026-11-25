@@ -260,13 +260,20 @@ namespace video
         int64_t s_lastRealAt = 0;
 #endif
 #ifdef __ANDROID__
-        // Generated in-between pictures (video/frame_gen.h; RunFrame): the game's picture put back as pending after
-        // its made picture was presented, from the history's copy, to follow it a refresh later (under
-        // s_pendingMutex; a new picture from the renderer replaces it). Main thread: the made picture's present time
-        // (VblankLock::PresentAt, moved for the display's deadline as a game picture's) and the last game picture's;
-        // the HUD's boxes of the last picture (a part's box this picture and the last, both never warped); the counts
-        // for the [framegen] line.
-        bool s_pendingFollow = false;
+        // Generated in-between pictures (video/frame_gen.h; RunFrame): the game's picture after its made picture was
+        // presented, from the history's copy, to follow it a refresh later (under s_pendingMutex). It is shown before
+        // a newer picture from the renderer, which waits for it (measured on the Galaxy S25 Ultra at 342 MHz: while
+        // a newer picture replaced it, 29 % of the game's pictures were never shown, 38 a second of 54). Main thread:
+        // the made picture's present time (VblankLock::PresentAt, moved for the display's deadline as a game
+        // picture's) and the last game picture's; the HUD's boxes of the last picture (a part's box this picture and
+        // the last, both never warped); the counts for the [framegen] line.
+        struct FollowPicture
+        {
+            VkImage image = VK_NULL_HANDLE;
+            uint32_t width = 0, height = 0, aspectW = 0, aspectH = 0;
+            int64_t vblank = 0, target = 0;
+            float shift = 0.0f;
+        } s_follow;
         int64_t s_fgMadeAt = 0, s_fgRealAt = 0;
         framegen::Hud s_fgLastHud;
         struct FrameGenCounts
@@ -4786,7 +4793,6 @@ void main()
             return;
         std::lock_guard lock(s_pendingMutex);
         s_pendingSeq = ++s_submitSeq;
-        s_pendingFollow = false;
         s_pending = std::move(bgra);
         s_pendingWidth = width;
         s_pendingHeight = height;
@@ -4881,9 +4887,6 @@ void main()
         if (s_pendingNew)
             s_dropped++;
         s_pendingSeq = ++s_submitSeq;
-#ifdef __ANDROID__
-        s_pendingFollow = false;
-#endif
         s_pending = std::move(pixels);
         s_pendingWidth = width;
         s_pendingHeight = height;
@@ -5523,7 +5526,7 @@ void main()
             FrameGenCounts& c = s_fgCounts;
             if (c.pictures && (c.made || FrameGenChosen()))
                 fprintf(stderr, "[framegen] last %.0f s: %llu pictures made between %llu of the game's (%.1f a second; made %.1f a second, %llu "
-                                "game pictures after them, %llu replaced by a newer one first), t %.2f on average; not made: %llu warming up, "
+                                "game pictures after them, %llu with a newer one already waiting), t %.2f on average; not made: %llu warming up, "
                                 "%llu the HUD not up, %llu a menu of ours, %llu not chosen or not 120 Hz, %llu too far apart, %llu HDR; GPU "
                                 "%.2f ms a made picture (max %.2f, %u measured)\n",
                     sec, (unsigned long long)c.made, (unsigned long long)c.pictures, double(c.pictures) / sec, double(c.made) / sec,
@@ -5661,6 +5664,23 @@ void main()
 #else
             const bool realFirst = s_pendingNew && s_pendingSeq < s_betweenSeq;
 #endif
+#ifdef __ANDROID__
+            if (s_follow.image)
+            {
+                // Frame generation: the game's picture a refresh after its made one, before any newer.
+                gpuImage = s_follow.image;
+                w = s_follow.width;
+                h = s_follow.height;
+                aspectW = s_follow.aspectW;
+                aspectH = s_follow.aspectH;
+                frameVblank = s_follow.vblank;
+                frameShift = s_follow.shift;
+                frameTarget = s_follow.target;
+                frameMade = 2;
+                s_follow = {};
+            }
+            else
+#endif
             if (s_betweenNew && !realFirst)
             {
                 gpuImage = s_betweenImage;
@@ -5691,10 +5711,6 @@ void main()
                 frameVblank = s_pendingVblank;
                 frameShift = s_pendingShift;
                 frameTarget = s_pendingTarget;
-#ifdef __ANDROID__
-                frameMade = s_pendingFollow ? 2 : 0;
-                s_pendingFollow = false;
-#endif
             }
         }
         const bool upload = !pixels.empty();
@@ -6716,24 +6732,8 @@ void main()
         if (frameMade == 1 && fgKept)
         {
             std::lock_guard lock(s_pendingMutex);
-            if (!s_pendingNew)
-            {
-                s_pendingSeq = ++s_submitSeq;
-                s_pending.clear();
-                s_pendingImage = fgKept;
-                s_pendingFloat = {};
-                s_pendingWidth = w;
-                s_pendingHeight = h;
-                s_pendingAspectW = aspectW;
-                s_pendingAspectH = aspectH;
-                s_pendingNew = true;
-                s_pendingVblank = frameVblank;
-                s_pendingShift = frameShift;
-                s_pendingTarget = frameTarget;
-                s_pendingFollow = true;
-            }
-            else
-                s_fgCounts.replaced++;  // (a newer game picture came meanwhile: it is shown instead)
+            s_follow = { fgKept, w, h, aspectW, aspectH, frameVblank, frameTarget, frameShift };
+            s_fgCounts.replaced += s_pendingNew;  // (a newer game picture already waits: it follows this one)
         }
         s_fgCounts.followed += frameMade == 2;
         FrameGenLog();
@@ -6904,17 +6904,9 @@ void main()
         if (!s_window)
             return;
         std::lock_guard lock(s_pendingMutex);
-#ifdef __ANDROID__
-        if (s_pendingNew && s_pendingFollow)
-            s_fgCounts.replaced++;  // (a game picture after its made picture, not shown: this one is newer)
-        else
-#endif
         if (s_pendingNew)
             s_dropped++;
         s_pendingSeq = ++s_submitSeq;
-#ifdef __ANDROID__
-        s_pendingFollow = false;
-#endif
         s_pending.clear();
         s_pendingImage = image;
         s_pendingFloat = floatFrame;
