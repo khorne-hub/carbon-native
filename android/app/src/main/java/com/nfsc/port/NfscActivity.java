@@ -38,9 +38,10 @@ import java.util.Locale;
 
 /**
  * The game's activity. The APK carries no game code: the runtime with the code recompiled from the player's own
- * default.xex (libspeedbreaker.so) is built on a PC and copied to the phone, into
- * Android/data/com.nfsc.native/files/ (adb push); it is moved to the app's private folder (where code may be loaded)
- * and SDL runs its SDL_main. Without it, the launcher (libnfsc_launcher.so) says the game is missing.
+ * default.xex (libspeedbreaker.so) is built on the phone by the app (BuilderService, from the imported game's files),
+ * into the app's private folder (where code may be loaded), and SDL runs its SDL_main. A library built elsewhere may
+ * still be copied into Android/data/com.nfsc.native/files/ (adb push) or imported from a folder. Without it, the
+ * launcher (libnfsc_launcher.so) waits behind our page (MissingPage), which says what is missing.
  *
  * Folders (environment variables the runtime reads, user/paths.h):
  *   NFSMW_GAME_DIR  Android/data/com.nfsc.native/files/game/files   the extracted disc (78 files)
@@ -188,6 +189,9 @@ public class NfscActivity extends SDLActivity {
             jlog("the game's files aren't in the game folder yet: the import page");
         } else if (lib.isFile() && importAsked(ext)) {
             jlog("the import page, asked from Settings > System (to update the game's code or files)");
+        } else if (lib.isFile() && !codeReady()) {
+            jlog("game's code: built on this phone with another version of the app (" + BuilderTools.readText(BuilderService.libId(this))
+                + ", this app's kit " + BuilderTools.apkKitId(this) + "): the page, to update it");
         } else if (lib.isFile()) {
             try {
                 startMarker(ext);
@@ -282,19 +286,107 @@ public class NfscActivity extends SDLActivity {
     /** No game code on the phone: our page over SDL's surface (the launcher only reports and waits). */
     void showMissingPage() {
         current = this;
-        missingPage = new MissingPage(this, this::restartApp, this::finish, this::pickImportFolder, this::pickGameLib, this::pickImage,
-            () -> shareFile(newestNativeLog(), "text/plain"));
+        missingPage = new MissingPage(this, this::restartApp, this::finish, this::pickImportFolder, this::pickImage,
+            () -> shareFile(newestNativeLog(), "text/plain"), this::startBuild, () -> BuilderService.stop(this), this::startOverBuild);
         addContentView(missingPage, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        boolean outdated = gameLib().isFile() && !codeReady() && BuilderService.libBuiltHere(this);
         if (codeReady())
             missingPage.codeStatus(1, Look.L("Código del juego: listo", "The game's code: ready"));
+        else if (outdated)
+            missingPage.codeStatus(-1, Look.L("Código del juego: de otra versión de la app (hay que actualizarlo)",
+                "The game's code: from another version of the app (it has to be updated)"));
         if (gameFilesInstalled())
             missingPage.filesStatus(1, Look.L("Archivos del juego: listos", "The game's files: ready"));
         if (codeReady() && gameFilesInstalled())
             missingPage.ready();
+        else if (gameFilesInstalled())
+            missingPage.canBuild(outdated);
+        BuilderService.listen(builderRefresh);
+        builderRefresh.run();
+        ticker.postDelayed(tick, 1000);
+        // An update of the app: the library built here goes with its old kit; built again with this one (a link, as a
+        // rule: the objects stay), by itself.
+        if (outdated && gameFilesInstalled() && !BuilderService.busy() && BuilderTools.zigInstalled(this)) {
+            jlog("game's code: updating it for this version of the app");
+            startBuild();
+        }
         if (testRuntime > 0)
             missingPage.codeStatus(-1, Look.L("El código del juego que hay no sirve: importá el libspeedbreaker.so que vino con la app",
                 "The game's code that is there is no good: import the libspeedbreaker.so that came with the app"));
         jlog("missing-code page shown" + (testRuntime > 0 ? " (a test runtime is there)" : ""));
+    }
+
+    /** The builder's state on the page (BuilderService's listeners, and every second while it runs: its time). */
+    final Runnable builderRefresh = () -> {
+        if (missingPage == null)
+            return;
+        BuilderService.Job j = BuilderService.job;
+        // (the screen stays on while a build runs with the page in front, as the MH ports' builder: a phone that turns
+        // it off a few minutes in, unplugged, came back to a black page at the end, the Galaxy S25)
+        if (j.active())
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else
+            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        missingPage.builder(j, BuilderService.interrupted(this));
+        if (j.status.equals("done") && codeReady() && gameFilesInstalled())
+            missingPage.ready();
+    };
+    final android.os.Handler ticker = new android.os.Handler(android.os.Looper.getMainLooper());
+    final Runnable tick = new Runnable() {
+        @Override public void run() {
+            if (BuilderService.job.active())
+                builderRefresh.run();
+            ticker.postDelayed(this, 1000);
+        }
+    };
+
+    /** ARMAR EL CÓDIGO (or after an import, or an update of the app): the builder, in its foreground service. */
+    void startBuild() {
+        if (BuilderService.busy())
+            return;
+        if (!gameFilesInstalled()) {
+            missingPage.progress(false, -1, Look.L("Primero importá tu juego (.iso).", "Import your game (.iso) first."), true);
+            return;
+        }
+        long free = new android.os.StatFs(getFilesDir().getAbsolutePath()).getAvailableBytes();
+        // (the work folder's peak, the link: the kit, the objects, their archive and the library; the C++ goes as it is
+        // compiled) and Zig, downloaded and unpacked, the first time
+        long need = (600L << 20) + (BuilderTools.zigInstalled(this) ? 0 : BuilderTools.ZIG_INSTALLED + BuilderTools.toDownload(this));
+        if (free < need) {
+            jlog("builder: " + (free >> 20) + " MB free, " + (need >> 20) + " needed");
+            missingPage.progress(false, -1, Look.L("No hay lugar suficiente: hacen falta unos " + (need >> 20) + " MB libres (hay "
+                + (free >> 20) + "). Liberá espacio y volvé a intentar.", "There isn't enough space: about " + (need >> 20)
+                + " MB of free space is needed (there is " + (free >> 20) + "). Free some and try again."), true);
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED)
+            requestPermissions(new String[] {android.Manifest.permission.POST_NOTIFICATIONS}, 0x4E90);
+        jlog("builder: started (" + (free >> 20) + " MB free)");
+        BuilderService.start(this);
+        missingPage.progress(true, 0, Look.L("Arrancando…", "Starting…"), false);
+        builderRefresh.run();
+    }
+
+    /** EMPEZAR DE CERO: what a stopped build left is deleted (the compiler downloaded stays), then it starts again. */
+    void startOverBuild() {
+        if (BuilderService.busy())
+            return;
+        Look.notice(this, Look.L("Empezar de cero", "Start over"), Look.L("Se borra lo que el armado ya hizo (el compilador "
+            + "descargado queda) y vuelve a empezar desde el principio.", "What the build has done so far is deleted (the "
+            + "downloaded compiler stays) and it starts again from the beginning."), false,
+            new Look.Choice(Look.L("Empezar de cero", "Start over"), true, () -> new Thread(() -> {
+                BuilderService.startOver(this);
+                runOnUiThread(this::startBuild);
+            }, "builder-clear").start()),
+            new Look.Choice(Look.L("Volver", "Back"), false, () -> { }));
+    }
+
+    @Override
+    protected void onDestroy() {
+        BuilderService.unlisten(builderRefresh);
+        ticker.removeCallbacks(tick);
+        super.onDestroy();
     }
 
     /** The newest native session log (data/speedbreaker-carbon/logs/*.log), or null. */
@@ -475,6 +567,15 @@ public class NfscActivity extends SDLActivity {
                     for (int n; (n = in.read(buf)) > 0; )
                         out.write(buf, 0, n);
                 }
+            File builderLog = BuilderService.logFile(this);
+            if (builderLog.isFile()) {
+                out.write(("\n==== builder.txt (the game's code built on the phone) ====\n").getBytes("UTF-8"));
+                try (java.io.RandomAccessFile in = new java.io.RandomAccessFile(builderLog, "r")) {
+                    in.seek(Math.max(0, in.length() - (1L << 20)));
+                    for (int k; (k = in.read(buf)) > 0; )
+                        out.write(buf, 0, k);
+                }
+            }
             if (jlogFile != null && jlogFile.isFile()) {
                 out.write(("\n==== java.txt (the app's side) ====\n").getBytes("UTF-8"));
                 try (InputStream in = new FileInputStream(jlogFile)) {
@@ -542,10 +643,48 @@ public class NfscActivity extends SDLActivity {
         return ext != null && new File(ext, "game/files/default.xex").length() == XEX_SIZE;
     }
 
-    /** The game's code in the private folder (the real one, not the test runtime). */
+    /** The game's code in the private folder (the real one, not the test runtime); one built on this phone only with
+     *  this version of the app's kit (BuilderService.libCurrent: else it is built again, see showMissingPage). */
     boolean codeReady() {
         File lib = gameLib();
-        return lib.isFile() && lib.length() >= MIN_GAME_LIB;
+        return lib.isFile() && lib.length() >= MIN_GAME_LIB && (!BuilderService.libBuiltHere(this) || BuilderService.libCurrent(this));
+    }
+
+    /** A library this app can load: an ELF for arm64 of the game's size carrying this APK's version marker
+     *  (NFSC_PORT_ABI=<n>). Null when it is, else why not (for the builder's check of what it linked). */
+    static String checkGameLib(File f) {
+        try (InputStream in = new FileInputStream(f)) {
+            byte[] buf = new byte[1 << 20], head = new byte[20];
+            int got = 0, match = 0, abi = -1;
+            long n = 0;
+            for (int k; (k = in.read(buf)) > 0; ) {
+                if (got < 20) {
+                    int c = Math.min(20 - got, k);
+                    System.arraycopy(buf, 0, head, got, c);
+                    got += c;
+                }
+                for (int i = 0; i < k && abi < 0; i++) {
+                    if (match == ABI_MARK.length) {
+                        if (buf[i] >= '0' && buf[i] <= '9')
+                            abi = buf[i] - '0';
+                        match = 0;
+                    } else if (buf[i] == ABI_MARK[match])
+                        match++;
+                    else
+                        match = buf[i] == ABI_MARK[0] ? 1 : 0;
+                }
+                n += k;
+            }
+            boolean elf = got >= 20 && head[0] == 0x7F && head[1] == 'E' && head[2] == 'L' && head[3] == 'F';
+            int machine = (head[18] & 0xFF) | ((head[19] & 0xFF) << 8);
+            if (!elf || head[4] != 2 || head[5] != 1 || machine != 183 || n < MIN_GAME_LIB)
+                return "not an arm64 library of the game's size (" + n + " bytes)";
+            if (abi != PORT_ABI)
+                return "version marker " + abi + ", this app's " + PORT_ABI;
+            return null;
+        } catch (Exception e) {
+            return String.valueOf(e);
+        }
     }
 
     void pickWith(Intent i, int request) {
@@ -635,6 +774,8 @@ public class NfscActivity extends SDLActivity {
         if (error == null && !tmp.renameTo(dst))
             error = Look.L("No se pudo guardar el código del juego en el teléfono (¿hay lugar?).",
                 "The game's code couldn't be saved on the phone (is there room?).");
+        if (error == null)
+            BuilderService.libId(this).delete();
         if (error != null)
             tmp.delete();
         final long bytes = copied;
@@ -702,14 +843,14 @@ public class NfscActivity extends SDLActivity {
                         return;
                     }
                 }
-                if (!codeReady()) {
-                    fail(Look.L("Falta libspeedbreaker.so: copialo a la misma carpeta que el juego y volvé a importarla.",
-                        "libspeedbreaker.so is missing: copy it to the same folder as the game and import it again."));
-                    return;
-                }
                 if (image == null && discRoot == null) {
                     if (gameFilesInstalled()) {
                         done();
+                        return;
+                    }
+                    if (!codeReady()) {
+                        fail(Look.L("En esa carpeta no está tu juego (.iso). Elegí la carpeta donde lo copiaste.",
+                            "Your game (.iso) isn't in that folder. Pick the folder you copied it to."));
                         return;
                     }
                     ui(() -> missingPage.progress(false, -1, Look.L("Código listo. Falta el juego (.iso): importá la carpeta donde está.",
@@ -756,8 +897,20 @@ public class NfscActivity extends SDLActivity {
         ui(() -> missingPage.progress(false, -1, message, true));
     }
 
-    /** Both there: the page says so and the game starts (a new process loads the code as the game). */
+    /** Both there: the page says so and the game starts (a new process loads the code as the game). The game's files
+     *  without the code: the builder makes it now, from them. */
     void done() {
+        if (!codeReady()) {
+            jlog("import: the game's files are in; the code isn't: the builder");
+            ui(() -> {
+                missingPage.filesStatus(1, Look.L("Archivos del juego: listos", "The game's files: ready"));
+                missingPage.progress(false, -1, Look.L("Juego importado. Ahora se arma el código del juego en este teléfono.",
+                    "Game imported. Now the game's code is built on this phone."), false);
+                missingPage.canBuild(false);
+                startBuild();
+            });
+            return;
+        }
         jlog("import: the game is ready; starting it");
         ui(() -> {
             missingPage.filesStatus(1, Look.L("Archivos del juego: listos", "The game's files: ready"));
@@ -1049,6 +1202,7 @@ public class NfscActivity extends SDLActivity {
         }
         if (tmp.renameTo(dst)) {
             pushed.delete();
+            BuilderService.libId(this).delete();
             jlog("imported " + dst + " (" + dst.length() + " bytes)");
         } else
             tmp.delete();

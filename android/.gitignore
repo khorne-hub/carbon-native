@@ -4,3 +4,5 @@ local.properties
 app/src/main/jniLibs/
 *.keystore
 keystore.properties
+# the builder's kit (scripts/android_builder/make_kit.py): made for each APK, never committed
+app/src/main/assets/builder/
