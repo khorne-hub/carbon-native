@@ -910,7 +910,25 @@ public class NfscActivity extends SDLActivity {
             }
             lp.preferredRefreshRate = hz > 0 ? Math.min(hz, 1000f) : 0;
             getWindow().setAttributes(lp);
-            jlog("refresh rate asked: " + hz + " Hz (mode " + best + ")");
+            // The game's surface too (Android 11+): the compositor keeps the display at this rate while it shows
+            // the game, and a phone with a variable refresh (LTPO) doesn't drop it under a steady picture.
+            boolean surfaceAsked = false;
+            if (Build.VERSION.SDK_INT >= 30 && mSurface != null) {
+                try {
+                    Surface s = mSurface.getHolder().getSurface();
+                    if (s != null && s.isValid()) {
+                        float rate = hz > 0 && hz < 1000f ? hz : 0f;
+                        if (Build.VERSION.SDK_INT >= 31)
+                            s.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE, Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+                        else
+                            s.setFrameRate(rate, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+                        surfaceAsked = true;
+                    }
+                } catch (Exception e) {
+                    jlog("surface frame rate: " + e);
+                }
+            }
+            jlog("refresh rate asked: " + hz + " Hz (mode " + best + (surfaceAsked ? ", the surface too" : "") + ")");
         });
     }
 

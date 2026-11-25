@@ -27,6 +27,9 @@
         android:hasFragileUserData="true">
 
         <meta-data android:name="SDL_ENV.SDL_ANDROID_TRAP_BACK_BUTTON" android:value="1" />
+        <!-- Android game modes (Samsung Game Booster lists the game and its profiles; as the MH ports): the system may not
+             downscale the picture or override the frame rate behind our back -->
+        <meta-data android:name="android.game_mode_config" android:resource="@xml/game_mode_config" />
 
         <!-- The log the player shares (Settings > System > Share the log): one read-only file. -->
         <provider android:name=".LogProvider"
