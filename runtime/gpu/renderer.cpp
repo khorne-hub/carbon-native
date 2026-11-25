@@ -10220,7 +10220,15 @@ void main()
             const ScaledCopyConstants cc{ x0, y0, uint32_t(x1 - x0), uint32_t(y1 - y0), source.width, source.height, dstWidth, dstHeight,
                 rc.format, rc.endian, rc.flags & 3u, rc.expScale, hostEndian, hostConvert };
             if (attachable && !verify && LeanFragOn() && LeanFragDraw(source, storeView, dstWidth, dstHeight, cc))
+            {
+                // NFSMW_LEAN_FRAG_VERIFY=1: the dispatch's words compared with what the draw stored (the [renderer] lean
+                // scaled resolves: verify line).
+                static const bool fragVerify = [] { const char* v = std::getenv("NFSMW_LEAN_FRAG_VERIFY"); return v && v[0] == '1'; }();
+                if (fragVerify)
+                    ScaledCopyDispatch(source, storeView, dstWidth, dstHeight, guestWidth, guestHeight, hostEndian, hostConvert, rc, r, shiftX,
+                        shiftY, true, false);
                 return;
+            }
             VkDescriptorImageInfo ii{ VK_NULL_HANDLE, source.sampleView, VK_IMAGE_LAYOUT_GENERAL };
             VkDescriptorImageInfo hi{ VK_NULL_HANDLE, storeView, VK_IMAGE_LAYOUT_GENERAL };
             VkDescriptorBufferInfo bi{ s_leanVerifyBuffer, 0, 16 };
