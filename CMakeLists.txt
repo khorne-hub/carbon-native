@@ -159,13 +159,17 @@ endif()
 # (scripts/pgo/pgo.sh). SB_PGO=generate: an instrumented build that writes
 # its profile while it runs (runtime/cpu/pgo.cpp). SB_PGO=<file>.profdata
 # (llvm-profdata merge of those runs): built with it, so each function's hot
-# blocks are laid out together, its never-run blocks split off into a section
-# of their own (SB_PGO_SPLIT), the never-run functions in another and the hot
-# ones in a third, ordered by their calls (lld's call graph sort): the game's
-# threads wait on instruction fetch (40 MB of code). Empty (the default): no
-# profile, the build as before.
+# blocks are laid out together, the never-run functions in a section of their
+# own and the hot ones in another, ordered by their calls (lld's call graph
+# sort): the game's threads wait on instruction fetch (40 MB of code). Empty
+# (the default): no profile, the build as before.
+# Splitting each function's never-run blocks off (-fsplit-machine-functions,
+# SB_PGO_SPLIT_UNSAFE) is off: clang 18 gives the split-off parts unwind info
+# that makes the unwinder authenticate return addresses wrongly, and on CPUs
+# with pointer authentication that traps (FPAC: SIGILL at the first backtrace,
+# the start of the game, on the Snapdragon 8 Elite). It gained nothing anyway.
 set(SB_PGO "" CACHE STRING "Profile-guided optimization: empty (off), generate, or a .profdata profile")
-option(SB_PGO_SPLIT "With a profile: each function's never-run blocks in a section of their own" ON)
+option(SB_PGO_SPLIT_UNSAFE "With a profile: each function's never-run blocks split off (crashes on CPUs with pointer authentication)" OFF)
 set(SB_PGO_COMPILE "")
 set(SB_PGO_LINK "")
 set(SB_PGO_DEPENDS "")
@@ -198,7 +202,7 @@ elseif(SB_PGO)
     set(SB_PGO_COMPILE "-fprofile-use=${_sb_pgo_file}" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date
         -Wno-profile-instr-missing -Wno-backend-plugin)
     set(SB_PGO_DEPENDS ${_sb_pgo_file})
-    if(SB_PGO_SPLIT)
+    if(SB_PGO_SPLIT_UNSAFE)
         list(APPEND SB_PGO_COMPILE -fsplit-machine-functions)
     endif()
     # .text.split.* (the split-off blocks), .text.unlikely.* and .text.hot.* each in an output section of
