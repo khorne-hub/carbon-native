@@ -8,8 +8,10 @@ Each PATH is a folder, a .zip or an .apk (opened as a zip). It reports, and exit
     (ppc_recomp.*, ppc_func_mapping.cpp, ppc_recomp_shared.h);
   - text with the recompiler's generated code in it (its function bodies: PPC_FUNC_IMPL(__imp__sub_..., ctx.r3.u64 = ...);
   - any 32 bytes in a row of the game's code or data: every 4-byte-aligned 32-byte window of the files given (the
-    decrypted image, default.xex, and with --game-files each file of the disc up to --max-mb) that isn't a run of
-    a few byte values is looked for at every 4-byte offset of every file scanned.
+    decrypted image, default.xex, and with --game-files each file of the disc up to --max-mb) is looked for at every
+    byte offset of every file scanned; windows of a few byte values, counting sequences (0, 1, 2...; alphabets) or
+    small-number tables (a codec's zigzag scan, base64's map: every C library and codec has them) don't count,
+    and text the game also has is listed as a note for a person.
 Runs on the release's kit and APK before they are published (ARMADOR.md).
 """
 from __future__ import annotations
@@ -50,8 +52,35 @@ def expand(name: str, data: bytes):
         yield name, data
 
 
+def _deltas(vals):
+    return len({(b - a) & 0xFFFFFFFF for a, b in zip(vals, vals[1:])})
+
+
 def interesting(w: bytes) -> bool:
-    return len(set(w)) >= 10  # (not zeros, not a fill pattern, not a short repeated value)
+    """Not zeros, a fill pattern or a short repeated value, and not a table anyone's code has: a counting sequence in
+    bytes, 16-bit or 32-bit values of either order (0, 1, 2...; the alphabet; UTF-16 'abcd...'), which C libraries,
+    codecs and fonts carry as much as the game's runtime does."""
+    if len(set(w)) < 10:
+        return False
+    # small-number tables (index and permutation maps: a codec's zigzag scan, base64's decoding map, digit tables):
+    # every byte under 64 or 255, or every 16-bit value under 64
+    if all(b < 0x40 or b == 0xFF for b in w):
+        return False
+    for order in ("little", "big"):
+        if all(int.from_bytes(w[i:i + 2], order) < 0x40 for i in range(0, len(w), 2)):
+            return False
+    if _deltas(list(w)) <= 3:
+        return False
+    for size in (2, 4):
+        for order in ("little", "big"):
+            vals = [int.from_bytes(w[i:i + size], order) for i in range(0, len(w), size)]
+            if _deltas(vals) <= 2:
+                return False
+    return True
+
+
+def is_text(w: bytes) -> bool:
+    return sum(32 <= b < 127 for b in w) >= 28
 
 
 def windows(data: bytes, step: int = 4):
@@ -95,6 +124,7 @@ def main() -> int:
         print(f"game: {os.path.basename(src)}: {len(data) >> 10} KB, {len(game) - n0} windows", file=sys.stderr)
 
     problems = []
+    notes = []
     scanned = 0
     for path in a.paths:
         for name, data in files_in(path):
@@ -111,15 +141,23 @@ def main() -> int:
             if game:
                 hits = 0
                 first = None
+                texts = set()
                 for step_from in range(4):  # (every byte offset: a copy needn't be aligned as in the game)
                     for i in range(step_from, len(data) - WIN + 1, 4):
                         w = data[i:i + WIN]
                         if hashlib.blake2b(w, digest_size=8).digest() in game and interesting(w):
+                            if is_text(w):  # (text the game has too: listed, for a person to judge)
+                                texts.add(w.decode("latin-1"))
+                                continue
                             hits += 1
                             first = first if first is not None else i
                 if hits:
                     problems.append(f"game bytes: {name}: {hits} windows of {WIN} bytes, the first at {first}")
+                for t in sorted(texts)[:20]:
+                    notes.append(f"text also in the game: {name}: {t!r}")
     print(f"scanned {scanned} files in {', '.join(a.paths)}; {len(game)} windows of the game looked for")
+    for n in notes:
+        print("note " + n)
     for p in problems:
         print("PROBLEM " + p)
     print("clean" if not problems else f"{len(problems)} problems")

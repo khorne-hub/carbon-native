@@ -6,7 +6,9 @@ game's code library (libspeedbreaker.so) on the player's phone from their own de
                         [--deps DEPS_DIR] [--zip kit.zip]
 
 BUILD is a CMake build of this checkout for Android arm64 (SB_GAME=carbon, the release's options and profile: the one
-whose libspeedbreaker.so we would ship), with its runtime built. From it the kit takes:
+whose libspeedbreaker.so we would ship), with its runtime built. No game is needed for it: --stub-ppc DIR writes an
+empty ppc_recomp.0.cpp into DIR, to configure with -DSB_PPC_DIR=DIR, and --build-inputs builds just what the kit takes
+(the runtime's objects and libraries; the game's code and the library itself never are). From it the kit takes:
   rt/       the runtime's objects and static libraries (ours, and the third parties' in THIRD_PARTY_NOTICES.md), in the
             link's order, their debug info stripped (their code unchanged)
   lib/      the NDK's pieces of the link: crtbegin_so.o/crtend_so.o, the system libraries' stubs (libc, libm, libdl,
@@ -78,14 +80,25 @@ def copy(src: str, dst: str) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--build", required=True)
-    ap.add_argument("--ndk", required=True)
-    ap.add_argument("--checkout", required=True)
-    ap.add_argument("--xenonrecomp", required=True)
+    ap.add_argument("--build")
+    ap.add_argument("--ndk")
+    ap.add_argument("--checkout")
+    ap.add_argument("--xenonrecomp")
     ap.add_argument("--deps", help="folder with the .d files of a compile of every recompiled source")
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--out")
     ap.add_argument("--zip")
+    ap.add_argument("--stub-ppc", help="only write an empty ppc_recomp.0.cpp into this folder (to configure without the game)")
+    ap.add_argument("--build-inputs", action="store_true", help="build the runtime's objects and libraries first")
+    ap.add_argument("--cmake", default="cmake")
     a = ap.parse_args()
+    if a.stub_ppc:
+        os.makedirs(a.stub_ppc, exist_ok=True)
+        with open(os.path.join(a.stub_ppc, "ppc_recomp.0.cpp"), "w", newline="\n") as f:
+            f.write("// empty: configures the build for the builder's kit (scripts/android_builder/make_kit.py)\n")
+        print(f"configure with -DSB_PPC_DIR={os.path.abspath(a.stub_ppc)}")
+        return
+    if not (a.build and a.ndk and a.checkout and a.xenonrecomp and a.out):
+        ap.error("--build, --ndk, --checkout, --xenonrecomp and --out are needed")
     build, ndk, sb, xr, out = (os.path.abspath(p) for p in (a.build, a.ndk, a.checkout, a.xenonrecomp, a.out))
     prebuilt = os.path.join(ndk, "toolchains", "llvm", "prebuilt")
     llvm = os.path.join(prebuilt, sorted(os.listdir(prebuilt))[0])
@@ -98,6 +111,10 @@ def main() -> None:
 
     # ---- the runtime: objects and libraries in the link's order
     inputs, link_flags, link_libs = ninja_link(build)
+    if a.build_inputs:
+        targets = inputs + [l for l in link_libs if l.endswith(".a") and not os.path.isabs(l)
+                            and not l.replace("\\", "/").endswith("recomp/libNfsmwRecompLib.a")]
+        subprocess.run([a.cmake, "--build", build, "--target"] + targets, check=True)
     link: list[str] = ["-EL", "--fix-cortex-a53-843419", "-z", "now", "-z", "relro", "-z", "max-page-size=4096",
                        "--hash-style=gnu", "--eh-frame-hdr", "-m", "aarch64linux", "-shared", "-o", "@OUT@",
                        "@KIT@/lib/crtbegin_so.o"]

@@ -326,7 +326,9 @@ public class NfscActivity extends SDLActivity {
             return;
         }
         long free = new android.os.StatFs(getFilesDir().getAbsolutePath()).getAvailableBytes();
-        long need = (900L << 20) + (BuilderTools.zigInstalled(this) ? 0 : BuilderTools.ZIG_INSTALLED + BuilderTools.toDownload(this));
+        // (the work folder's peak, the link: the kit, the objects, their archive and the library; the C++ goes as it is
+        // compiled) and Zig, downloaded and unpacked, the first time
+        long need = (600L << 20) + (BuilderTools.zigInstalled(this) ? 0 : BuilderTools.ZIG_INSTALLED + BuilderTools.toDownload(this));
         if (free < need) {
             jlog("builder: " + (free >> 20) + " MB free, " + (need >> 20) + " needed");
             missingPage.progress(false, -1, Look.L("No hay lugar suficiente: hacen falta unos " + (need >> 20) + " MB libres (hay "
