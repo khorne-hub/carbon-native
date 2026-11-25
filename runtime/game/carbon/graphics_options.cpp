@@ -89,6 +89,8 @@ namespace
     // NFSC_POKE=1 (env.txt): read poke.txt.
     const bool s_pokeDev = [] { const char* v = std::getenv("NFSC_POKE"); return v && v[0] == '1'; }();
     float s_carLodPoke = 0.0f;  // "set carlod N" (tenths: 25 = x2.5), measuring; 0: the world detail's (ApplyCarLod)
+    float s_copLodPoke = 0.0f;  // "set coplod N" (tenths), measuring; 0: the world detail's (CopLodFactor)
+    bool s_flaresOff = false;   // "set flares 0": the cars' lights not drawn (measuring only)
     // The rear-view mirror is off in this port, always (the owner's call, 2026-11-25: the look-back button covers it):
     // "set mirror 1" (measuring only) gives the game its own way again.
     bool s_mirrorGame = false;
@@ -141,6 +143,8 @@ namespace
                 else if (!std::strcmp(key, "tone")) video::SetPresentDev(iv, -2);
                 else if (!std::strcmp(key, "ui")) video::SetPresentDev(-2, iv);
                 else if (!std::strcmp(key, "carlod")) s_carLodPoke = float(iv) / 10.0f;
+                else if (!std::strcmp(key, "coplod")) s_copLodPoke = float(iv) / 10.0f;
+                else if (!std::strcmp(key, "flares")) s_flaresOff = iv == 0;
                 fprintf(stderr, "[detail] set %s %d\n", key, iv);
                 continue;
             }
@@ -225,11 +229,13 @@ namespace
     // sooner, with fewer draws. The racing cars' first one stays: the player's car (~300 px behind it) keeps its
     // whole model. Checked against the game's values first; anything else: left alone.
     constexpr uint32_t kCarLod = 0x8205DBF0, kTrafficLod = 0x8205DC08;
+    const float kCarLodGame[2][4] = { { 120.0f, 25.0f, 20.0f, 10.0f }, { 80.0f, 40.0f, 20.0f, 10.0f } };
+    int s_carLodState = 0;  // 0 unchecked, 1 the game's values, -1 not them (off)
     void ApplyCarLod(uint8_t* base, int world)
     {
-        static const float kGame[2][4] = { { 120.0f, 25.0f, 20.0f, 10.0f }, { 80.0f, 40.0f, 20.0f, 10.0f } };
+        const auto& kGame = kCarLodGame;
         static const float envFactor = [] { const char* v = std::getenv("NFSC_CAR_LOD"); return v ? float(std::atof(v)) : 0.0f; }();
-        static int state = 0;  // 0 unchecked, 1 the game's values, -1 not them (off)
+        int& state = s_carLodState;
         static float applied = 1.0f;
         auto load = [&](uint32_t a) { const uint32_t w = PPC_LOAD_U32(a); float f; std::memcpy(&f, &w, 4); return f; };
         auto store = [&](uint32_t a, float f) { uint32_t w; std::memcpy(&w, &f, 4); PPC_STORE_U32(a, w); };
@@ -331,24 +337,84 @@ namespace
     const bool s_carsGamePixelMin = [] { const char* v = std::getenv("NFSC_CAR_PIXELMIN"); return !(v && v[0] == '0'); }();
     const bool s_carStats = [] { const char* v = std::getenv("NFSC_CAR_STATS"); return v && v[0] == '1'; }();
 
-    void NoteCarDraw(uint8_t* base, uint32_t view, bool drawn)
+    void NoteCarDraw(uint8_t* base, uint32_t view, bool drawn, int usage)
     {
         if (!s_carStats || view != View(kPlayer1))
             return;
-        static uint64_t calls = 0, shown = 0;
+        static uint64_t calls = 0, shown = 0, byUsage[4] = {}, shownByUsage[4] = {};
         static auto last = std::chrono::steady_clock::now();
         calls++;
         shown += drawn;
+        const int u = std::clamp(usage, 0, 3);
+        byUsage[u]++;
+        shownByUsage[u] += drawn;
         const auto now = std::chrono::steady_clock::now();
         if (now - last >= std::chrono::seconds(5))
         {
             fprintf(stderr, "[detail] cars on PLAYER1: %llu draws, %llu drawn (%llu not: too small or out of view) in 5 s; PixelMinSize the game's %u, "
-                "world detail's %u, the cars' %s\n", (unsigned long long)calls, (unsigned long long)shown,
+                "world detail's %u, the cars' %s; by usage (racing/cop/traffic/other) drawn %llu/%llu/%llu/%llu of %llu/%llu/%llu/%llu\n",
+                (unsigned long long)calls, (unsigned long long)shown,
                 (unsigned long long)(calls - shown), s_pmsGame[kPlayer1], s_pmsWritten[kPlayer1],
-                s_carsGamePixelMin ? "the game's" : "the world detail's (NFSC_CAR_PIXELMIN=0)");
+                s_carsGamePixelMin ? "the game's" : "the world detail's (NFSC_CAR_PIXELMIN=0)",
+                (unsigned long long)shownByUsage[0], (unsigned long long)shownByUsage[1], (unsigned long long)shownByUsage[2],
+                (unsigned long long)shownByUsage[3], (unsigned long long)byUsage[0], (unsigned long long)byUsage[1],
+                (unsigned long long)byUsage[2], (unsigned long long)byUsage[3]);
             calls = shown = 0;
+            for (int i = 0; i < 4; i++)
+                byUsage[i] = shownByUsage[i] = 0;
             last = now;
         }
+    }
+
+    // A car's usage, as the car draw has it (sub_825A4278: the car's render info +1016, its type info, +148; Most
+    // Wanted's CarUsageType): 0 racing (the player's car, rivals), 1 cop (the draw counts these on its view at +84),
+    // 2 traffic (its own LOD table), else other; -1 none.
+    int CarUsage(uint8_t* base, uint32_t info)
+    {
+        if (info < 0x40000000u)
+            return -1;
+        const uint32_t type = PPC_LOAD_U32(info + 1016);
+        if (type < 0x40000000u)
+            return -1;
+        const uint32_t u = PPC_LOAD_U32(type + 148);
+        return u < 3 ? int(u) : 3;
+    }
+
+    // The cops' models in a pursuit (a car draw with usage 1): all of the racing table's thresholds, its first one
+    // too (the whole model at 120 px and over), times this factor while a cop is drawn. Through the 3D resolution's
+    // scale a cop takes its next model where it would show no more of it; the player's car and the rivals keep theirs.
+    float CopLodFactor()
+    {
+        static const float env = [] { const char* v = std::getenv("NFSC_COP_LOD"); return v ? float(std::atof(v)) : 0.0f; }();
+        if (s_copLodPoke > 0.0f)
+            return s_copLodPoke;
+        if (env > 0.0f)
+            return env;
+        return 1.0f;
+    }
+
+    // Returns whether the racing table was scaled (put back with CopLodDone).
+    bool CopLod(uint8_t* base, float factor, uint32_t (&saved)[4])
+    {
+        if (s_carLodState <= 0 || factor <= 1.0f)
+            return false;
+        for (int i = 0; i < 4; i++)
+        {
+            saved[i] = PPC_LOAD_U32(kCarLod + i * 4);
+            float cur;
+            std::memcpy(&cur, &saved[i], 4);
+            const float want = std::max(cur, kCarLodGame[0][i] * factor);
+            uint32_t w;
+            std::memcpy(&w, &want, 4);
+            PPC_STORE_U32(kCarLod + i * 4, w);
+        }
+        return true;
+    }
+
+    void CopLodDone(uint8_t* base, const uint32_t (&saved)[4])
+    {
+        for (int i = 0; i < 4; i++)
+            PPC_STORE_U32(kCarLod + i * 4, saved[i]);
     }
 
     uint32_t CarsWithGamePixelMin(uint8_t* base, uint32_t view)
@@ -428,6 +494,9 @@ PPC_FUNC(sub_825A4278)
 {
 #ifdef __ANDROID__
     const uint32_t drawView = ctx.r4.u32;
+    const int usage = CarUsage(base, ctx.r3.u32);
+    uint32_t saved[4];
+    const bool copLod = usage == 1 && CopLod(base, CopLodFactor(), saved);
     if (const uint32_t view = CarsWithGamePixelMin(base, drawView))
     {
         __imp__sub_825A4278(ctx, base);
@@ -435,7 +504,9 @@ PPC_FUNC(sub_825A4278)
     }
     else
         __imp__sub_825A4278(ctx, base);
-    NoteCarDraw(base, drawView, ctx.r3.u32 != 0);  // 0: culled (0x825A7270)
+    if (copLod)
+        CopLodDone(base, saved);
+    NoteCarDraw(base, drawView, ctx.r3.u32 != 0, usage);  // 0: culled (0x825A7270)
 #else
     __imp__sub_825A4278(ctx, base);
 #endif
@@ -493,6 +564,8 @@ namespace game::hud
 PPC_FUNC(sub_825AA5E0)
 {
 #ifdef __ANDROID__
+    if (s_flaresOff)
+        return;
     if (const uint32_t view = CarsWithGamePixelMin(base, ctx.r3.u32))
     {
         __imp__sub_825AA5E0(ctx, base);
