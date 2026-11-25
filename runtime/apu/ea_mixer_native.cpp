@@ -56,6 +56,7 @@ extern "C" PPC_FUNC(__imp__sub_826A7EA0);
 extern "C" PPC_FUNC(__imp__sub_822B6910);
 extern "C" PPC_FUNC(__imp__sub_826D0F90);
 extern "C" PPC_FUNC(__imp__sub_826D14B0);
+extern "C" PPC_FUNC(__imp__sub_826B54E0);
 namespace
 {
     // ---- guest memory (big-endian), plain accesses ----
@@ -998,6 +999,7 @@ namespace
     // loop around them (it ran ~6% of the sound thread recompiled), with the
     // registers the ops see set as the game's loop has them.
     constexpr uint32_t kOpTable = 0x82B69EC8;
+    std::atomic<uint64_t> s_opCalls[256];
     bool Interp(PPCContext& ctx, uint8_t* base)
     {
         uint64_t pc = ctx.r3.u64;
@@ -1012,6 +1014,8 @@ namespace
         while (true)
         {
             const uint32_t op = base[uint32_t(pc)];
+            if (s_stats)
+                s_opCalls[op].fetch_add(1, std::memory_order_relaxed);
             const uint32_t target = LdU32(base, kOpTable + op * 4);
             ctx.r3.u64 = frame;
             ctx.r30.u64 = frame;
@@ -1268,6 +1272,116 @@ namespace
         return 1;
     }
 
+    // sub_826B54E0: 16-bit PCM (a ring buffer) to float planes, x 2^-15.
+    // r4 out (left), r5 the right plane (stereo), r6 the ring, r7 a byte
+    // offset into it (even), r8 the channels (1: mono, else interleaved
+    // stereo), r9 samples (frames) from ring + offset, r10 then from the ring's
+    // start. VMX for blocks of 16 samples (32 frames in stereo), vcfsx exact;
+    // the rest a sample at a time (x the global 2^-15). Before writing, the
+    // game zeroes 32 bytes every 128 of the left plane with dcbz when it's on
+    // a 128-byte line (in stereo further than the left plane reaches): done
+    // the same. The ring's start must be on 16 bytes (aligned loads there).
+    constexpr uint32_t kPcmScale = 0x820C7F24;
+    struct PlanesArgs
+    {
+        uint32_t outL, outR, ring, src, n1, n2, total, zeroCount, zeroSpan;
+        bool stereo;
+    };
+    bool PlanesSetup(PPCContext& ctx, PlanesArgs& a)
+    {
+        a.outL = ctx.r4.u32;
+        a.outR = ctx.r5.u32;
+        a.ring = ctx.r6.u32;
+        a.src = a.ring + uint32_t((ctx.r7.s32 >> 1) << 1);
+        a.stereo = ctx.r8.s32 != 1;
+        if (ctx.r9.s32 < 0 || ctx.r10.s32 < 0 || ctx.r9.s32 > (1 << 16) || ctx.r10.s32 > (1 << 16))
+            return false;
+        a.n1 = ctx.r9.u32;
+        a.n2 = ctx.r10.u32;
+        a.total = a.n1 + a.n2;
+        const uint32_t per = a.stereo ? 16 : 32;
+        a.zeroCount = (a.outL & 127) == 0 && a.total >= per ? a.total / per : 0;
+        a.zeroSpan = a.zeroCount ? 128 * (a.zeroCount - 1) + 32 : 0;
+        return true;
+    }
+    bool Planes(PPCContext& ctx, uint8_t* base)
+    {
+        PlanesArgs a;
+        if (!PlanesSetup(ctx, a))
+            return false;
+        const uint32_t ch = a.stereo ? 2 : 1;
+        const uint32_t blk = a.stereo ? 32 : 16;
+        if (a.n2 >= blk && (a.ring & 15) != 0)
+            return false;
+        const uint32_t outBytes = std::max(a.total * 4, a.zeroSpan);
+        if (Overlap(a.outL, outBytes, a.src, a.n1 * 2 * ch) || Overlap(a.outL, outBytes, a.ring, a.n2 * 2 * ch) ||
+            (a.stereo && (Overlap(a.outR, a.total * 4, a.src, a.n1 * 4) || Overlap(a.outR, a.total * 4, a.ring, a.n2 * 4) ||
+                Overlap(a.outR, a.total * 4, a.outL, a.total * 4))))
+            return false;
+        for (uint32_t k = 0; k < a.zeroCount; k++)
+            memset(base + ((a.outL + 128 * k) & ~31u), 0, 32);
+        ctx.fpscr.disableFlushMode();
+        const float scale = LdF(base, kPcmScale);
+        uint32_t oL = a.outL, oR = a.outR;
+        auto segment = [&](uint32_t src, uint32_t n) {
+            uint32_t i = 0;
+            const uint32_t vec = (n / blk) * blk;
+#ifdef EA_NEON
+            if (!a.stereo)
+                for (; i < vec; i += 8, oL += 32)
+                {
+                    const int16x8_t s = vreinterpretq_s16_u8(vrev16q_u8(vld1q_u8(base + src + i * 2)));
+                    StF4(base, oL, vcvtq_n_f32_s32(vmovl_s16(vget_low_s16(s)), 15));
+                    StF4(base, oL + 16, vcvtq_n_f32_s32(vmovl_s16(vget_high_s16(s)), 15));
+                }
+            else
+                for (; i < vec; i += 8, oL += 32, oR += 32)
+                {
+                    const int16x8x2_t s = vld2q_s16((const int16_t*)(base + src + i * 4));
+                    const int16x8_t l = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(s.val[0])));
+                    const int16x8_t r = vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(s.val[1])));
+                    StF4(base, oL, vcvtq_n_f32_s32(vmovl_s16(vget_low_s16(l)), 15));
+                    StF4(base, oL + 16, vcvtq_n_f32_s32(vmovl_s16(vget_high_s16(l)), 15));
+                    StF4(base, oR, vcvtq_n_f32_s32(vmovl_s16(vget_low_s16(r)), 15));
+                    StF4(base, oR + 16, vcvtq_n_f32_s32(vmovl_s16(vget_high_s16(r)), 15));
+                }
+#else
+            for (; i < vec; i++, oL += 4)
+            {
+                StF(base, oL, float(int16_t(LdU16(base, src + i * 2 * ch))) * (1.0f / 32768.0f));
+                if (a.stereo)
+                {
+                    StF(base, oR, float(int16_t(LdU16(base, src + i * 4 + 2))) * (1.0f / 32768.0f));
+                    oR += 4;
+                }
+            }
+#endif
+            for (; i < n; i++, oL += 4)
+            {
+                StF(base, oL, float(int16_t(LdU16(base, src + i * 2 * ch))) * scale);
+                if (a.stereo)
+                {
+                    StF(base, oR, float(int16_t(LdU16(base, src + i * 4 + 2))) * scale);
+                    oR += 4;
+                }
+            }
+        };
+        segment(a.src, a.n1);
+        segment(a.ring, a.n2);
+        return true;
+    }
+    int PlanesRanges(PPCContext& ctx, uint8_t*, Range* r)
+    {
+        PlanesArgs a;
+        if (!PlanesSetup(ctx, a))
+            return -1;
+        r[0] = { a.outL, std::max(a.total * 4, a.zeroSpan) };
+        if (!a.stereo)
+            return 1;
+        r[1] = { a.outR, a.total * 4 };
+        return 2;
+    }
+
     // ---- the table ----
     Kernel s_kernels[] = {
         { "mixadd", 0x826CD708, __imp__sub_826CD708, MixAdd, MixAddRanges, 0 },
@@ -1287,6 +1401,7 @@ namespace
         { "xas", 0x822B6910, __imp__sub_822B6910, XasBlock, XasBlockRanges, 0 },
         { "xa", 0x826D0F90, __imp__sub_826D0F90, XaFrames, XaFramesRanges, 0 },
         { "ramp", 0x826D14B0, __imp__sub_826D14B0, RampGain, RampGainRanges, 0 },
+        { "planes", 0x826B54E0, __imp__sub_826B54E0, Planes, PlanesRanges, 0 },
     };
     enum KernelId
     {
@@ -1307,6 +1422,7 @@ namespace
         kXas,
         kXa,
         kRamp,
+        kPlanes,
         kKernelCount
     };
     static_assert(std::size(s_kernels) == kKernelCount);
@@ -1378,6 +1494,19 @@ namespace
         else
             fprintf(stderr, "[mixer] %.1f s: native %.2f ms/s, recompiled %.2f ms/s:%s\n", secs, totalNative, totalOriginal,
                 line.c_str());
+        // The program runner's ops, the busiest first.
+        std::vector<std::pair<uint64_t, uint32_t>> ops;
+        for (uint32_t i = 0; i < 256; i++)
+            if (const uint64_t c = s_opCalls[i].exchange(0))
+                ops.push_back({ c, i });
+        if (!ops.empty())
+        {
+            std::sort(ops.rbegin(), ops.rend());
+            std::string o;
+            for (size_t i = 0; i < ops.size() && i < 12; i++)
+                o += std::format(" {}:{:.0f}/s", ops[i].second, ops[i].first / secs);
+            fprintf(stderr, "[mixer] program ops:%s\n", o.c_str());
+        }
     }
 }
 
@@ -1402,4 +1531,5 @@ EA_HOOK(826A7EA0, kInterp)
 EA_HOOK(822B6910, kXas)
 EA_HOOK(826D0F90, kXa)
 EA_HOOK(826D14B0, kRamp)
+EA_HOOK(826B54E0, kPlanes)
 #endif
