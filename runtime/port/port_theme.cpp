@@ -1008,7 +1008,7 @@ namespace port::theme
         const float dt = std::min(io.DeltaTime, 0.1f), dp = Dp();
         if (!enabled)
             s_glide = 0.0f;  // (a question came up over the list)
-        if (s_glide != 0.0f && ui::FingersDown() > 0)
+        if (s_glide != 0.0f && (ui::FingersDown() > 0 || (p.on && p.fresh)))
         {
             fprintf(stderr, "[menu] list: a finger stopped its glide (%.0f dp/s)\n", std::fabs(s_glide) / dp);
             s_glide = 0.0f;
@@ -1018,7 +1018,11 @@ namespace port::theme
                 s_catchNext = true;  // (its press comes later: ui.cpp holds it a moment)
         }
         if (p.fresh)
+        {
             owned = enabled && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+            if (!owned)
+                p.caught = false;  // (a tab or a button outside the list: a tap there still acts)
+        }
         if (enabled && owned && p.on && io.MouseDown[0] && p.axis == 2)
         {
             if (!dragging)
