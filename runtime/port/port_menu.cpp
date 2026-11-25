@@ -469,15 +469,26 @@ namespace port
             Section(L("PRESENTACIÓN", "PRESENTATION"));
             {
                 // Above 60 only with Smooth Motion (in-between pictures): without it the game still draws 60.
+                // 90 and 120 where the display has them (144 isn't offered: Smooth Motion doesn't pace it evenly).
                 const bool high = fps::HighRateReady();
-                static const int valuesHigh[] = { -1, 30, 60, 90, 120, 144, 0 }, values60[] = { -1, 30, 60, 0 };
-                static const char* namesHigh[] = { "Auto (30 si calienta)", "30", "60", "90", "120", "144", "Sin tope" };
-                static const char* namesHighEn[] = { "Auto (30 when hot)", "30", "60", "90", "120", "144", "No cap" };
-                static const char* names60[] = { "Auto (30 si calienta)", "30", "60", "Sin tope" };
-                static const char* names60En[] = { "Auto (30 when hot)", "30", "60", "No cap" };
-                const int* values = high ? valuesHigh : values60;
-                const int count = high ? 7 : 4;
-                if (!high && P().fps > 60)
+                int values[6], count = 0;
+                const char* names[6];
+                auto add = [&](int v, const char* es, const char* en) {
+                    values[count] = v;
+                    names[count++] = P().lang == Lang::Es ? es : en;
+                };
+                add(-1, "Auto (30 si calienta)", "Auto (30 when hot)");
+                add(30, "30", "30");
+                add(60, "60", "60");
+                if (high && fps::DisplayHas(90))
+                    add(90, "90", "90");
+                if (high && fps::DisplayHas(120))
+                    add(120, "120", "120");
+                add(0, "Sin tope", "No cap");
+                bool offered = false;
+                for (int i = 0; i < count; i++)
+                    offered |= values[i] == P().fps;
+                if (!offered && P().fps > 60)
                 {
                     P().fps = 60;
                     fps::Apply();
@@ -487,11 +498,13 @@ namespace port
                     if (values[i] == P().fps)
                         cur = i;
                 static std::string help;
-                help = std::string(L("Cuántos cuadros por segundo dibuja el juego. Auto: 60, o 30 si el teléfono se calienta. Sin tope: sin "
-                                     "sincronía vertical. Pantalla: ",
-                                     "How many pictures a second the game draws. Auto: 60, or 30 when the phone gets hot. No cap: no "
-                                     "V-Sync. Display: ")) + jni::RefreshRates() + " Hz.";
-                const char* const* names = high ? (P().lang == Lang::Es ? namesHigh : namesHighEn) : (P().lang == Lang::Es ? names60 : names60En);
+                help = std::string(L("Cuántos cuadros por segundo muestra el juego. Auto: 60, o 30 si el teléfono se calienta. 90/120: el "
+                                     "juego sigue en 60 pasos por segundo (misma física y tiempos) y dibuja un cuadro intermedio entre cada "
+                                     "dos; vuelve solo a 60 si el teléfono no llega o se calienta. Sin tope: sin sincronía vertical. Pantalla: ",
+                                     "How many pictures a second the game shows. Auto: 60, or 30 when the phone gets hot. 90/120: the game "
+                                     "still runs 60 steps a second (the same physics and timing) and draws a picture between each two; it "
+                                     "goes back to 60 by itself when the phone can't keep up or gets hot. No cap: no V-Sync. Display: ")) +
+                    jni::RefreshRates() + " Hz.";
                 if (Choice(L("FPS objetivo", "Target FPS"), &cur, names, count, help.c_str()))
                 {
                     P().fps = values[cur];

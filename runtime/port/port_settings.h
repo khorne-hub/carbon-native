@@ -106,6 +106,8 @@ namespace port
     // The 3D resolution in effect (Prefs::sceneScale, Auto resolved), 50..100 %, and what Auto picks on this GPU.
     int SceneScalePercent();
     int SceneScaleAuto();
+    // Auto's 3D resolution while Smooth Motion draws in-between pictures (port_settings.cpp SceneScaleAuto).
+    inline constexpr int kSmoothSceneScale = 80;
     const char* GpuName();
     void LoadPrefs();
     bool SavePrefs();

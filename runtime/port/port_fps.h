@@ -9,4 +9,6 @@ namespace port::fps
     // Whether the game can draw more than 60 pictures a second (Smooth Motion
     // for Carbon, phase 2). False: above 60 only the display runs faster.
     bool HighRateReady();
+    // Whether the display has a mode within 1 Hz of `hz` (Display.getSupportedModes, at the current size).
+    bool DisplayHas(int hz);
 }

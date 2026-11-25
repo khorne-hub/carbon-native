@@ -19,6 +19,7 @@
 //     by sub_824F00E0 (main thread): what we change, we change at its start.
 #include <stdafx.h>
 #include <kernel/function.h>
+#include <game/hfr.h>
 
 #ifdef __ANDROID__
 #include <port/port_settings.h>
@@ -64,6 +65,8 @@ namespace
     std::filesystem::file_time_type s_pokeTime{};
     bool s_pokeFile = false;
     uint64_t s_frame = 0;
+    // Real pictures only (Smooth Motion's in-between ones leave the cube alone): the cube's faces in turn.
+    uint64_t s_realFrame = 0;
     // NFSC_POKE=1 (env.txt): read poke.txt.
     const bool s_pokeDev = [] { const char* v = std::getenv("NFSC_POKE"); return v && v[0] == '1'; }();
 
@@ -177,9 +180,9 @@ namespace
     {
         switch (level)
         {
-        case 0: return s_frame % 12 == face * 2;      // a face every 2 frames: the cube in 12
-        case 1: return s_frame % 6 == face;           // a face a frame: in 6
-        case 2: return s_frame % 3 == face / 2;       // two a frame: in 3
+        case 0: return s_realFrame % 12 == face * 2;      // a face every 2 frames: the cube in 12
+        case 1: return s_realFrame % 6 == face;           // a face a frame: in 6
+        case 2: return s_realFrame % 3 == face / 2;       // two a frame: in 3
         default: return true;                         // the game's: all six
         }
     }
@@ -210,8 +213,27 @@ namespace
             envWhole = 3;
         envWas = envOn;
         const int env = std::clamp(p.gameCarReflections, 0, 3);
+        // Smooth Motion's in-between pictures (game/carbon/hfr.cpp) draw the scene, its shadows and the HUD again
+        // from the blended poses; what only feeds them keeps the real picture's, as the cube's faces left out
+        // below do: the cars' reflection cube and the road's reflection (NFSC_HFR_LITE_VIEWS: a mask of view ids).
+        // Half a step (8 ms) old, they can't be told apart; an in-between picture draws ~25 % fewer draws and
+        // takes the GPU ~1 ms less (Galaxy S25 Ultra, Main Street).
+        static const uint32_t lite = [] {
+            const char* v = std::getenv("NFSC_HFR_LITE_VIEWS");
+            return v ? uint32_t(std::strtoul(v, nullptr, 0)) : uint32_t((0x3Fu << kEnvFirst) | (1u << kReflection));
+        }();
+        const bool between = hfr::InBetween();
+        if (between && lite)
+        {
+            for (uint32_t v = 0; v < kViewCount; v++)
+                if (lite & (1u << v))
+                    leaveOut(v);
+        }
         if (envWhole > 0)
-            envWhole--;
+        {
+            if (!between)
+                envWhole--;
+        }
         else if (env < 3)
             for (uint32_t f = 0; f < 6; f++)
                 if (!EnvFaceThisFrame(f, env))
@@ -220,6 +242,8 @@ namespace
             leaveOut(kReflection);
         if (!p.gameMirror)
             leaveOut(kRvm);
+        if (!between)
+            s_realFrame++;
         return mask;
     }
 

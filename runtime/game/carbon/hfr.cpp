@@ -51,6 +51,7 @@
 #include <video/vblank_lock.h>
 #ifdef __ANDROID__
 #include <kernel/heap.h>
+#include <port/port_adpf.h>
 #include <port/port_touch.h>
 #endif
 
@@ -277,6 +278,23 @@ namespace
         const bool grid = video::HfrGrid(gp, gg);
         if (settings || settings != settingsWere || resumed != resumeSeen || (grid && !gridWas))
             s_load.RequestSixty(kCutHoldNs, 2);
+#ifdef __ANDROID__
+        // A hot phone (Android's thermal status severe or worse, or the 10 s forecast past the throttling point):
+        // an even 60 for 30 s at a time, so the in-between pictures don't keep it hot.
+        const int thermal = port::adpf::ThermalStatus();
+        const float headroom = port::adpf::ThermalHeadroom();
+        if (thermal >= 3 || headroom >= 1.0f)
+        {
+            static int64_t logged = 0;
+            const int64_t now = SteadyNs();
+            if (now - logged > 30'000'000'000)
+            {
+                logged = now;
+                fprintf(stderr, "[hfr] the phone is hot (thermal status %d, headroom %.2f): 60 for now\n", thermal, double(headroom));
+            }
+            s_load.RequestSixty(30'000'000'000, 2);
+        }
+#endif
         settingsWere = settings;
         resumeSeen = resumed;
         gridWas = grid;
@@ -371,12 +389,44 @@ namespace
     // The frame's render entry (hc: RENDER_ENTRY), after the world's steps
     // and the cameras' and cars' updates: the step's in-between pictures, then
     // its own (game/hfr.cpp's hook of sub_823AFC68, line for line).
+    // NFSMW_HFR_TRACE=1: every 5 s, what the render entry saw (calls, renders, world steps, the render thread's flag).
+    const bool s_trace = [] { const char* v = std::getenv("NFSMW_HFR_TRACE"); return v && v[0] == '1'; }();
+    void Trace(uint8_t* base, bool renders, int pictures)
+    {
+        static uint64_t calls = 0, rendered = 0, pics[5] = {};
+        static uint32_t stepsAt = 0;
+        static int64_t last = 0;
+        calls++;
+        rendered += renders;
+        pics[std::clamp(pictures, 0, 4)]++;
+        const int64_t now = SteadyNs();
+        if (!last)
+        {
+            last = now;
+            stepsAt = hc::WorldSteps();
+        }
+        if (now - last < 5'000'000'000)
+            return;
+        const uint32_t steps = hc::WorldSteps();
+        fprintf(stderr, "[hfr] trace: %llu render entries (%llu render), %u world steps, pictures 0/1/2/3/4 %llu/%llu/%llu/%llu/%llu; threaded %u, "
+                        "playing %u, skip %u, enabled %d, overloaded %d level %d, per step %d\n",
+            (unsigned long long)calls, (unsigned long long)rendered, steps - stepsAt, (unsigned long long)pics[0], (unsigned long long)pics[1],
+            (unsigned long long)pics[2], (unsigned long long)pics[3], (unsigned long long)pics[4], PPC_LOAD_U32(kAddr.renderThreaded),
+            PPC_LOAD_U32(kAddr.framePlaying), PPC_LOAD_U32(kAddr.renderSkip), s_enabled, s_load.Overloaded(), s_load.Level(),
+            video::HfrPicturesPerStep());
+        calls = rendered = 0;
+        std::fill(std::begin(pics), std::end(pics), 0);
+        stepsAt = steps;
+        last = now;
+    }
+
     [[maybe_unused]] void RenderEntry(PPCContext& ctx, uint8_t* base, Original original)
     {
         float ownFraction = 1.0f;  // < 1: this step's own picture drawn between (no real picture)
         bool drew = false;
         int64_t lastTarget = 0;
         const bool renders = !kAddr.renderSkip || PPC_LOAD_U32(kAddr.renderSkip) == 0;
+        int tracedPictures = 0;
         if (s_render2 && renders)
         {
             s_step = hc::WorldSteps();
@@ -399,6 +449,7 @@ namespace
             const int pictures = StepFractions(fractions, s_step - s_lastRealStep);
             s_activeSkip.store(s_enabled ? s_forcedSkip | (s_load.Level() >= 1 ? s_liteSkip : 0u) : 0u, std::memory_order_relaxed);
             const bool ownBetween = fractions[pictures - 1] < 0.999f;
+            tracedPictures = pictures;
             if (s_enabled && pictures == 1 && !ownBetween)
             {
                 s_stats.frames++;
@@ -471,6 +522,8 @@ namespace
             ForEachListedCar(base, [&](uint32_t object) { s_poses.CarBefore(M(base), object); });
 #endif
         LogLine();
+        if (s_trace)
+            Trace(base, renders, tracedPictures);
     }
 
     // A car's render update (hc: CAR_UPDATE): its matrix as drawn before and after.
@@ -695,9 +748,12 @@ namespace hfr
 {
     void Init()
     {
-        // Not verified with the game yet: only with NFSMW_HFR_CARBON=1 (port/port_fps.cpp says the same).
+#ifdef __ANDROID__
+        port::adpf::Start();
+#endif
+        // Verified on the Galaxy S25 Ultra (port/port_fps.cpp HighRateReady): NFSMW_HFR_CARBON=0 turns it off.
         const char* verified = std::getenv("NFSMW_HFR_CARBON");
-        const bool asked = settings::GetBool(settings::Id::SmoothMotion) && verified && verified[0] == '1' && !std::getenv("NFSC_SAFE_MODE");
+        const bool asked = settings::GetBool(settings::Id::SmoothMotion) && !(verified && verified[0] == '0') && !std::getenv("NFSC_SAFE_MODE");
         s_enabled = hc::kHooksReady && asked;
         if (asked && !hc::kHooksReady)
             fprintf(stderr, "[hfr] Smooth Motion asked for, but NFS: Carbon's hooks aren't connected yet (game/carbon/hfr_carbon.h, "
@@ -723,8 +779,24 @@ namespace hfr
     void NoteSwap(float) {}
     void NoteFrameCost(double cpMs, double gpuMs, bool hadBetween)
     {
+#ifdef __ANDROID__
+        // Android's performance hints: the step's work against a share of its period (port/port_adpf.cpp).
+        const double stepNs = video::GuestVblank().PeriodNs() * double(video::GuestVblankDivider());
+        port::adpf::ReportStep(int64_t(cpMs * 1e6), int64_t(gpuMs * 1e6), int64_t(stepNs > 0 ? stepNs : 1e9 / 60.0));
+#endif
         if (!s_enabled)
             return;
+#ifdef __ANDROID__
+        // A phone's clocks follow the load (DVFS): the same work takes twice as long at half the clock, and the
+        // governors keep the GPU ~80 % busy whatever the frame rate. The costs are judged as at kRefShare of the top
+        // clocks (the command processor's core's, the GPU's): two pictures a step that fit there are affordable,
+        // the clocks will rise to them; ones that need more than that are not (and the phone would run hot).
+        constexpr double kRefShare = 0.8;
+        if (const double c = port::adpf::CpuClockShare(); c > 0.05)
+            cpMs *= c / kRefShare;
+        if (const double g = port::adpf::GpuClockShare(); g > 0.05 && gpuMs > 0)
+            gpuMs *= g / kRefShare;
+#endif
         s_load.Note(cpMs, gpuMs, hadBetween, SteadyNs(), [](const std::string& line) { fprintf(stderr, "[hfr] %s\n", line.c_str()); });
     }
     void NotePictureCost(bool between, double cpMs, uint64_t draws, uint64_t passes)
