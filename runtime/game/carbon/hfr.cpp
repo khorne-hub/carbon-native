@@ -317,7 +317,10 @@ namespace
             CheckCuts();
         core::FractionInput in;
         in.enabled = s_enabled;
-        in.overloaded = s_load.Overloaded();
+        // Generated in-between pictures (video/frame_gen.h): while the presenter makes them from the game's own, none
+        // is drawn here (as the load check's even 60). Where it makes none (the HUD down: the free roam's idle
+        // camera, a race's end, the menus) Smooth Motion draws them as before.
+        in.overloaded = s_load.Overloaded() || video::FrameGenMaking();
         in.settleOn = !kApple;
         in.forcedPictures = s_forcedPictures;
         in.forced = &s_forcedFractions;

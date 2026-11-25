@@ -514,6 +514,30 @@ namespace port
                     P().fps = values[cur];
                     fps::Apply();
                 }
+                // 90/120: how the in-between pictures are made (video/frame_gen.h or Smooth Motion). Live.
+                if (P().fps > 60)
+                {
+                    const char* kinds[2] = { L("Generados (más rápido)", "Generated (faster)"), L("Recalculados (más nítido)", "Redrawn (sharper)") };
+                    int k = P().frameGen == 1 || (P().frameGen == 0 && FrameGenAutoWanted()) ? 0 : 1;
+                    if (Choice(L("Cuadros intermedios", "In-between pictures"), &k, kinds, 2,
+                            L("Cómo se hace el cuadro que va entre cada dos del juego a 90/120. Generados: el juego dibuja solo sus "
+                              "cuadros y cada intermedio se arma de los dos que lo rodean, siguiendo el movimiento, sin dibujar la "
+                              "escena otra vez: cuesta poco, así que con el teléfono limitado se ven muchos más cuadros por segundo. "
+                              "En objetos finos que pasan muy rápido (postes, palmeras) y en los brillos de la ciudad puede verse un "
+                              "defecto breve, y suma 8 ms de retraso. El HUD, los controles táctiles y los menús no se deforman; "
+                              "solo se generan con el HUD del juego a la vista (en menús, películas, pausa y la cámara de espera se "
+                              "recalculan). Solo a 120 Hz (a 90 se recalculan). Recalculados: el juego vuelve a dibujar la escena "
+                              "entera a mitad de camino: más nítido, pero cuesta casi un cuadro más cada uno.",
+                                "How the picture between each two of the game's is made at 90/120. Generated: the game draws only its "
+                                "own pictures and each in-between one is built from the two around it, following the motion, without "
+                                "drawing the scene again: cheap, so a limited phone shows many more pictures a second. Thin things passing "
+                                "very fast (poles, palms) and the city's glows may show a brief flaw, and it adds 8 ms of delay. The "
+                                "HUD, the touch controls and the menus are never warped; they are made only with the game's HUD up "
+                                "(in menus, movies, the pause and the idle camera they are redrawn). 120 Hz only (at 90 they are "
+                                "redrawn). Redrawn: the game draws the whole scene again halfway: sharper, but each costs nearly one "
+                                "more frame.")))
+                        P().frameGen = k == 0 ? 1 : 2;
+                }
             }
             SbRow(Id::VSync);
 

@@ -73,6 +73,15 @@ namespace video
     // their vblank's time on a 120 Hz display (video/present_schedule.h), else
     // 1 (game/hfr.h draws no in-between pictures).
     int HfrPicturesPerStep();
+    // Any thread (Android, Carbon): generated in-between pictures chosen
+    // (Settings > Graphics > In-between pictures, port::FrameGenWanted) and
+    // the display shows them (120 Hz, the guest vblank locked to every 2nd
+    // refresh, timed presents): the presenter makes them (video/frame_gen.h),
+    // so Smooth Motion draws none (game/carbon/hfr.cpp).
+    bool FrameGenChosen();
+    // Any thread: chosen, and the presenter made pictures in the last half
+    // second (the HUD up): Smooth Motion draws none meanwhile.
+    bool FrameGenMaking();
 #ifdef __ANDROID__
     // Android port, main thread: the display's rate now (the app's report:
     // SDL's mode stays the one the surface was made at), for the guest
