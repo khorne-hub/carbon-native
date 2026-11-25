@@ -2298,6 +2298,65 @@ namespace gpu::renderer
             return out;
         }
 
+        // Android port (measurement, NFSMW_HAND_VS=1): vertex shaders written by hand by hash, their runVertex()
+        // in place of the translated one (same arithmetic in the same order: the image is the same).
+        // vs_b268c910a5aae6a2 is the world while driving in Main Street (IDI_WORLD_FX).
+        std::string HandVertex(uint64_t hash, const std::string& g)
+        {
+            static const bool on = [] { const char* v = std::getenv("NFSMW_HAND_VS"); return v && v[0] == '1'; }();
+            if (!on || hash != 0xb268c910a5aae6a2ull)
+                return g;
+            static const char* const kB268 = R"(void runVertex(uint logicalIndex)
+{
+    // Hand-written (vs_b268c910a5aae6a2: the world while driving, IDI_WORLD_FX's vs_3_0): the translated body's
+    // arithmetic in its order, its four fetches from one base, each word swapped with the fetch constant's endian.
+    for (int i = 0; i < 16; i++) o_interpT[i] = vec4(0.0);
+    o_position = vec4(0.0, 0.0, 0.0, 1.0);
+    int ivindex = int(floor(float(fetchIndex(logicalIndex) + pc.indexOffset)));
+    uint vf0 = fetchDword(31u, 4u), vf1 = fetchDword(31u, 5u);
+    uint vbase = (vf0 & 0xFFFFFFFCu) + uint(ivindex * 8) * 4u;
+    uint e = vf1 & 3u;
+    // position (32_32_32_FLOAT), colour (8_8_8_8 at dword 3), uv (32_32_FLOAT at 4), normal (16_16_16_16 at 6)
+    vec4 pos = vec4(uintBitsToFloat(gpuSwap(vmem(vbase + 0u), e)), uintBitsToFloat(gpuSwap(vmem(vbase + 4u), e)),
+        uintBitsToFloat(gpuSwap(vmem(vbase + 8u), e)), 1.0);
+    uint wc = gpuSwap(vmem(vbase + 12u), e);
+    vec4 col = vec4(float(bitfieldExtract(wc, 16, 8)) / 255, float(bitfieldExtract(wc, 8, 8)) / 255,
+        float(bitfieldExtract(wc, 0, 8)) / 255, float(bitfieldExtract(wc, 24, 8)) / 255);  // r1 = .zyxw
+    vec2 uv = vec2(uintBitsToFloat(gpuSwap(vmem(vbase + 16u), e)), uintBitsToFloat(gpuSwap(vmem(vbase + 20u), e)));
+    uint wn0 = gpuSwap(vmem(vbase + 24u), e), wn1 = gpuSwap(vmem(vbase + 28u), e);
+    vec3 nrm = vec3(max(float(bitfieldExtract(int(wn0), 16, 16)) / 32767, -1.0), max(float(bitfieldExtract(int(wn0), 0, 16)) / 32767, -1.0),
+        max(float(bitfieldExtract(int(wn1), 16, 16)) / 32767, -1.0));  // r3 = .yxw
+    vec4 p = pos.wzxy;
+    vec4 cp;
+    cp.y = dp4(p, u.c[pc.vsConstBase + 1u].wzxy);
+    cp.x = dp4(p, u.c[pc.vsConstBase + 0u].wzxy);
+    cp.w = dp4(p, u.c[pc.vsConstBase + 3u].wzxy);
+    vec2 xy = xmul(cp.wwww, u.c[pc.vsConstBase + 9u].xyyy).xy + cp.xy;
+    cp.z = dp4(p, u.c[pc.vsConstBase + 2u].wzxy);
+    o_position = vec4(xy, cp.z, cp.w);
+    vec3 lg = vec3(log2(abs(col.z)), log2(abs(col.y)), log2(abs(col.x)));
+    lg = xmul(lg.xyzz, u.c[pc.vsConstBase + 13u].xxxx).xyz;
+    float fog = clamp(xmul((-cp.z + u.c[pc.vsConstBase + 11u].x), u.c[pc.vsConstBase + 11u].y), 0.0, 1.0);
+    vec3 bright = vec3(exp2(lg.z), exp2(lg.y), exp2(lg.x));
+    float f = log2(abs(-fog + u.c[pc.vsConstBase + 14u].x));
+    o_interpT[2] = vec4(dp4(p, u.c[pc.vsConstBase + 4u].wzxy), dp4(p, u.c[pc.vsConstBase + 5u].wzxy),
+        dp4(p, u.c[pc.vsConstBase + 6u].wzxy), dp4(p, u.c[pc.vsConstBase + 7u].wzxy));
+    o_interpT[1].xyz = nrm;
+    o_interpT[3] = vec4(xmul(bright.xyzz, u.c[pc.vsConstBase + 13u].yyyy).xyz, col.w);
+    o_interpT[0] = vec4(vec3(uv, 0.0) + u.c[pc.vsConstBase + 10u].xyz, u.c[pc.vsConstBase + 8u].x);
+    float g = exp2(xmul(u.c[pc.vsConstBase + 11u].w, f));
+    float h = xmul(u.c[pc.vsConstBase + 12u].x, u.c[pc.vsConstBase + 11u].z);
+    o_interpT[4].x = xmul(-h, g) + u.c[pc.vsConstBase + 14u].x;
+}
+)";
+            const size_t begin = g.find("void runVertex(uint logicalIndex)\n{");
+            const size_t end = g.find("\n}\n\nvoid main()", begin == std::string::npos ? 0 : begin);
+            if (begin == std::string::npos || end == std::string::npos)
+                return g;
+            fprintf(stderr, "[renderer] vs_%016llx: written by hand (NFSMW_HAND_VS)\n", (unsigned long long)hash);
+            return g.substr(0, begin) + kB268 + g.substr(end + 3);
+        }
+
         // Two variants: rectangle lists (RECT_LIST) run the body up to three times in a loop for their 4th
         // corner, every other draw runs it once with no loop (shader_translator.cpp: Adreno hung the GPU on the
         // loop form). NFSMW_VS_LOOP=1: the loop form for every draw, as before (A/B).
@@ -2323,7 +2382,7 @@ namespace gpu::renderer
                 // NFSMW_DEBUG_VS_EXPR=<hex hash>=<GLSL statements>[;;<hash>=...]: run in that vertex shader just
                 // before gl_Position is written (`pos` is the position; a probe: {pos = vec4(0.0, 0.0, 0.0, 1.0);}
                 // draws nothing, the vertex shader still runs).
-                std::string glsl = vs.info.glsl;
+                std::string glsl = rect ? vs.info.glsl : HandVertex(vs.hash, vs.info.glsl);
                 if (const char* v = std::getenv("NFSMW_DEBUG_VS_EXPR"))
                 {
                     const std::string all = v;
@@ -2333,7 +2392,7 @@ namespace gpu::renderer
                         const std::string one = all.substr(at, end == std::string::npos ? std::string::npos : end - at);
                         at = end == std::string::npos ? all.size() : end + 2;
                         const size_t eq = one.find('=');
-                        if (eq == std::string::npos || std::strtoull(one.c_str(), nullptr, 16) != vs.hash)
+                        if (eq == std::string::npos || (one.compare(0, 4, "all=") != 0 && std::strtoull(one.c_str(), nullptr, 16) != vs.hash))
                             continue;
                         if (size_t p = glsl.find("    gl_Position = pos;"); p != std::string::npos)
                         {
@@ -11656,12 +11715,21 @@ void main()
         }
         if (useIndices)
             vertexCount = directIndices ? count : uint32_t(indices.size());
+        // (NFSMW_DEBUG_TRUNC_VS=all: every triangle-list draw while racing, so the menus stay usable.)
+        auto TruncRacing = [] {
+#ifdef __ANDROID__
+            return port::touch::RacingScene();
+#else
+            return true;
+#endif
+        };
         // NFSMW_DEBUG_TRUNC_VS=<hex hash>[,...] (measurement): those vertex shaders' draws keep their first
         // triangle only (the GPU's cost per draw apart from its cost per vertex).
         {
+            static const bool truncAll = [] { const char* v = std::getenv("NFSMW_DEBUG_TRUNC_VS"); return v && std::strcmp(v, "all") == 0; }();
             static const std::vector<uint64_t> trunc = [] {
                 std::vector<uint64_t> out;
-                if (const char* v = std::getenv("NFSMW_DEBUG_TRUNC_VS"))
+                if (const char* v = std::getenv("NFSMW_DEBUG_TRUNC_VS"); v && std::strcmp(v, "all") != 0)
                     for (const char* p = v; *p;)
                     {
                         char* end = nullptr;
@@ -11670,7 +11738,8 @@ void main()
                     }
                 return out;
             }();
-            if (!trunc.empty() && vertexCount > 3 && std::find(trunc.begin(), trunc.end(), s_vs->hash) != trunc.end())
+            if ((truncAll || (!trunc.empty() && std::find(trunc.begin(), trunc.end(), s_vs->hash) != trunc.end())) && vertexCount > 3 &&
+                topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && polygonal && (!truncAll || TruncRacing()))
                 vertexCount = 3;
         }
         // 16-bit indices when 0xFFFF means what the pipeline says: restart
