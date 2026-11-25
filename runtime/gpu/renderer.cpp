@@ -9575,6 +9575,23 @@ void main()
                     const bool scaledMemoryReady = scaledMemoryNeeded && EnsureScaledMemory() && source->scale == s_scaled.scale;
                     bool scaledWrite = !source->scale.IsOne() && wholeBlocks && bl == 2 && !destInfo.copy_dest_array &&
                         scaledMemoryReady && (shadowFallbackWanted || scaledTextureWanted);
+                    // A front buffer's at host resolution into its own image (see FrontHost): decided now, as it
+                    // takes no slots of the scaled memory (they'd be filled from guest memory it owes, every frame) and
+                    // no texture (one holding this memory loads again when used).
+                    FrontHost* frontHost = nullptr;
+#ifdef __ANDROID__
+                    if (scaledWrite && ScaledLeanOn() && !depthSource && (format == 6 || format == 14) && shiftX == 0 && shiftY == 0 &&
+                        r.x0 == 0 && r.y0 == 0 && source->scale == s_scaled.scale && !LeanGuestReadLately(destBase & 0x1FFFFFFF)
+#ifdef SB_GAME_CARBON
+                        && !s_hdrScene
+#endif
+                        )
+                        if (FrontHost* f = FrontHostAt(destBase & 0x1FFFFFFF))
+                            if (f->pitch == rc.destPitch && f->endian == rc.endian && rc.width >= f->guestWidth && rc.height >= f->guestHeight)
+                                frontHost = f;
+                    if (frontHost)
+                        scaledWrite = false;
+#endif
                     bool freshSlots = false;  // a page here had no current scaled copy before this
                     // Pages whose samples only a scaled texture holds (see
                     // below): their slots are filled from the 1x data too
@@ -9831,6 +9848,11 @@ void main()
                                 fused->width, fused->height, fused->cube ? " cube" : "", rc.destBase, texX, texY);
                     }
 
+                    if (frontHost)
+                    {
+                        fused = direct = nullptr;
+                        unfused = "front buffer at host resolution";
+                    }
                     // At the 3D resolution (see LowLend): into the fused texture's low
                     // image, one to one from the target, and guest memory owed.
                     bool lowThis = false;
@@ -9881,19 +9903,7 @@ void main()
                         !depthSource && !destInfo.copy_dest_array && (format == 6 || format == 14) && r.x0 + shiftX >= 0 && r.y0 + shiftY >= 0 &&
                         shiftX == int32_t(hostX) && shiftY == int32_t(hostY) && source->scale == s_scaled.scale;
                     const bool lean = leanCandidate && !s_leanVerify;
-                    // A front buffer's: at host resolution into its own image (see FrontHost), or the pool as before
-                    // with the 1x part owed (see s_leanFronts).
-                    FrontHost* frontHost = nullptr;
-                    if (!lean && ScaledLeanOn() && scaledWrite && !hosted && !fused && !lowThis && !depthSource && !destInfo.copy_dest_array &&
-                        (format == 6 || format == 14) && shiftX == 0 && shiftY == 0 && r.x0 == 0 && r.y0 == 0 && source->scale == s_scaled.scale &&
-                        !LeanGuestReadLately(rc.destBase)
-#ifdef SB_GAME_CARBON
-                        && !s_hdrScene
-#endif
-                        )
-                        if (FrontHost* f = FrontHostAt(rc.destBase))
-                            if (f->pitch == rc.destPitch && f->endian == rc.endian && rc.width >= f->guestWidth && rc.height >= f->guestHeight)
-                                frontHost = f;
+                    // A front buffer's not at host resolution: the pool as before with the 1x part owed (see s_leanFronts).
                     const bool leanFront = !lean && !frontHost && ScaledLeanOn() && scaledWrite && !hosted && !fused && !lowThis && !depthSource &&
                         !destInfo.copy_dest_array && (format == 6 || format == 14) && shiftX == 0 && shiftY == 0 && r.x0 >= 0 && r.y0 >= 0 &&
                         source->scale == s_scaled.scale && LeanFrontAt(rc.destBase) && !LeanGuestReadLately(rc.destBase);
@@ -9908,7 +9918,6 @@ void main()
                             rc.destBase, shiftX, shiftY, hostX, hostY);
 #else
                     const bool lean = false, leanCandidate = false, leanFront = false, leanFusedGuest = false;
-                    FrontHost* frontHost = nullptr;
 #endif
                     ScaledResolveOverlap(writes, rangeBase, rangeBytes, lean ? hosted : nullptr);
                     // An owed front buffer there (see FrontDirect): superseded, or run first. Then whether this one is
@@ -10265,11 +10274,11 @@ void main()
                             ResolveConstants fc = rc;
                             fc.scaledWrite = 0;
                             fc.hostWrite = 0;
-                            fc.flags |= 4u;
+                            fc.flags |= 4u | ((rc.originX & 3) == 0 ? 8u : 0u);  // (four pixels a thread: mainQuad)
                             vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ResolvePipeline(false, source->scale));
                             s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_resolveLayout, 0, AddSharedParts(w, 6), w);
                             vkCmdPushConstants(s_cmd, s_resolveLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, uint32_t(sizeof(ResolveConstants)), &fc);
-                            vkCmdDispatch(s_cmd, (rc.width + 7) / 8, (rc.height + 7) / 8, 1);
+                            vkCmdDispatch(s_cmd, (fc.flags & 8u) ? (rc.width + 31) / 32 : (rc.width + 7) / 8, (rc.height + 7) / 8, 1);
                         }
                         ResolveBarrier(0, 0, fused ? fused->guestStart : hosted->guestStart);
                         if (fused)
@@ -10470,7 +10479,7 @@ void main()
                     }
                     // CPU writes must fault to move the sequence on (and so
                     // retire the scaled copy), whatever else protects the pages.
-                    if (scaledWrite)
+                    if (scaledWrite || frontHost)
                         writewatch::Watch(rangeBase, rangeBytes);
                     if (s_scaled.enabled)
                     {
