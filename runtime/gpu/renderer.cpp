@@ -7756,6 +7756,7 @@ void main()
             uint32_t base = 0, width = 0, height = 0;
             Image image;
             VkImageView storeView = VK_NULL_HANDLE;  // R32_UINT: the resolve stores into it
+            VkImageView rtView = VK_NULL_HANDLE;     // R8G8B8A8_UNORM as a colour attachment (see s_frontFragMode)
             uint64_t written = 0;  // the direct resolve's write sequence (0: the image isn't this memory's)
             uint64_t frame = 0;    // when it was last resolved into or presented
             bool owed = false;     // guest memory not written yet
@@ -7868,9 +7869,169 @@ void main()
             if (d.storeView)
                 DestroyView(s_dev, d.storeView, nullptr);
             d.storeView = VK_NULL_HANDLE;
+            if (d.rtView)
+                DestroyView(s_dev, d.rtView, nullptr);
+            d.rtView = VK_NULL_HANDLE;
             if (d.image.image)
                 DestroyImage(d.image);
             d = FrontDirect{};
+        }
+
+        // The front buffer's resolve into its own image as a draw (Android port): on a Mali-G52 a compute pass
+        // storing 1280x720 texels through an R32_UINT view took ~2.5 ms; a full-screen triangle into the image as a
+        // colour attachment writes the same values (the resolve's 1x pixel: the target's texel, times the exponent
+        // scale, red and blue swapped as the image holds them; the attachment's conversion to 8 bits is
+        // packUnorm4x8's). 32-bit colour from a 1x target. NFSMW_FRONT_FRAG=0/1/alt.
+        const int s_frontFragMode = [] {
+            const char* v = std::getenv("NFSMW_FRONT_FRAG");
+            return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
+        }();
+        bool FrontFragOn() { return s_frontFragMode == 1 || (s_frontFragMode == 2 && s_frame / 120 % 2 == 1); }
+        VkPipeline s_frontFragPipeline = VK_NULL_HANDLE;
+        VkPipelineLayout s_frontFragLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout s_frontFragSetLayout = VK_NULL_HANDLE;
+        bool s_frontFragFailed = false;
+        const char* kFrontFragVs = R"(#version 460
+void main()
+{
+    vec2 p = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+)";
+        const char* kFrontFragFs = R"(#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+layout(set = 0, binding = 0) uniform texture2D src;
+layout(push_constant) uniform P { ivec2 origin; ivec2 maxCoord; float expScale; uint swap; } p;
+layout(location = 0) out vec4 o;
+void main()
+{
+    vec4 v = texelFetch(src, clamp(p.origin + ivec2(gl_FragCoord.xy), ivec2(0), p.maxCoord), 0) * p.expScale;
+    o = p.swap != 0u ? v.bgra : v;
+}
+)";
+        bool EnsureFrontFragPipeline()
+        {
+            if (s_frontFragPipeline || s_frontFragFailed)
+                return s_frontFragPipeline != VK_NULL_HANDLE;
+            s_frontFragFailed = true;
+            std::string log;
+            auto vs = CompileGlsl(kFrontFragVs, GLSLANG_STAGE_VERTEX, log, "");
+            auto fs = CompileGlsl(kFrontFragFs, GLSLANG_STAGE_FRAGMENT, log, "");
+            if (vs.empty() || fs.empty())
+            {
+                fprintf(stderr, "[renderer] front buffer as a draw: shaders failed (off):\n%s\n", log.c_str());
+                return false;
+            }
+            VkDescriptorSetLayoutBinding b{ 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+            VkDescriptorSetLayoutCreateInfo dslci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+            dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+            dslci.bindingCount = 1;
+            dslci.pBindings = &b;
+            Check(pushfb::CreateDescriptorSetLayout(s_dev, &dslci, nullptr, &s_frontFragSetLayout), "front frag set layout");
+            VkPushConstantRange range{ VK_SHADER_STAGE_FRAGMENT_BIT, 0, 24 };
+            VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+            plci.setLayoutCount = 1;
+            plci.pSetLayouts = &s_frontFragSetLayout;
+            plci.pushConstantRangeCount = 1;
+            plci.pPushConstantRanges = &range;
+            Check(pushfb::CreatePipelineLayout(s_dev, &plci, nullptr, &s_frontFragLayout), "front frag pipeline layout");
+            VkShaderModule vm = CreateModule(vs), fm = CreateModule(fs);
+            VkPipelineShaderStageCreateInfo stages[2] = {
+                { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vm, "main", nullptr },
+                { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fm, "main", nullptr },
+            };
+            VkPipelineVertexInputStateCreateInfo vi{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+            VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+            ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            VkPipelineViewportStateCreateInfo vp{ VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+            vp.viewportCount = 1;
+            vp.scissorCount = 1;
+            VkPipelineRasterizationStateCreateInfo rs{ VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+            rs.polygonMode = VK_POLYGON_MODE_FILL;
+            rs.cullMode = VK_CULL_MODE_NONE;
+            rs.lineWidth = 1.0f;
+            VkPipelineMultisampleStateCreateInfo ms{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+            ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+            VkPipelineDepthStencilStateCreateInfo dss{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+            VkPipelineColorBlendAttachmentState att{};
+            att.colorWriteMask = 0xF;
+            VkPipelineColorBlendStateCreateInfo cb{ VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+            cb.attachmentCount = 1;
+            cb.pAttachments = &att;
+            VkDynamicState dyn[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+            VkPipelineDynamicStateCreateInfo ds{ VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+            ds.dynamicStateCount = 2;
+            ds.pDynamicStates = dyn;
+            const VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+            VkPipelineRenderingCreateInfoKHR rci{ VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
+            rci.colorAttachmentCount = 1;
+            rci.pColorAttachmentFormats = &format;
+            VkGraphicsPipelineCreateInfo gpci{ VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+            gpci.pNext = &rci;
+            gpci.stageCount = 2;
+            gpci.pStages = stages;
+            gpci.pVertexInputState = &vi;
+            gpci.pInputAssemblyState = &ia;
+            gpci.pViewportState = &vp;
+            gpci.pRasterizationState = &rs;
+            gpci.pMultisampleState = &ms;
+            gpci.pDepthStencilState = &dss;
+            gpci.pColorBlendState = &cb;
+            gpci.pDynamicState = &ds;
+            gpci.layout = s_frontFragLayout;
+            VkResult r;
+            {
+                DriverLock driver;
+                r = vkCreateGraphicsPipelines(s_dev, s_pipelineCache, 1, &gpci, nullptr, &s_frontFragPipeline);
+            }
+            vkDestroyShaderModule(s_dev, vm, nullptr);
+            vkDestroyShaderModule(s_dev, fm, nullptr);
+            if (r != VK_SUCCESS)
+            {
+                s_frontFragPipeline = VK_NULL_HANDLE;
+                fprintf(stderr, "[renderer] front buffer as a draw: no pipeline (%d, off)\n", int(r));
+                return false;
+            }
+            s_frontFragFailed = false;
+            fprintf(stderr, "[renderer] front buffer as a draw: on%s\n", s_frontFragMode == 2 ? " (NFSMW_FRONT_FRAG=alt)" : "");
+            return true;
+        }
+
+        // Draws the resolve of `source` (1x, from origin) into `d`'s image whole; false when it can't.
+        bool FrontFragDraw(FrontDirect& d, const RenderTarget& source, const ResolveConstants& rc, bool swap)
+        {
+            if (!d.rtView || !EnsureFrontFragPipeline())
+                return false;
+            EndPass();
+            Begin();
+            VkRenderingAttachmentInfoKHR ca{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
+            ca.imageView = d.rtView;
+            ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ca.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // (all of it drawn)
+            ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingInfoKHR ri{ VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
+            ri.renderArea = { { 0, 0 }, { d.width, d.height } };
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &ca;
+            dcr::BeginRendering(s_vk->cmdBeginRendering, s_cmd, &ri);
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_frontFragPipeline);
+            const VkViewport viewport{ 0.0f, 0.0f, float(d.width), float(d.height), 0.0f, 1.0f };
+            const VkRect2D scissor{ { 0, 0 }, { d.width, d.height } };
+            vkCmdSetViewport(s_cmd, 0, 1, &viewport);
+            vkCmdSetScissor(s_cmd, 0, 1, &scissor);
+            VkDescriptorImageInfo ii{ VK_NULL_HANDLE, source.sampleView, VK_IMAGE_LAYOUT_GENERAL };
+            VkWriteDescriptorSet w{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii,
+                nullptr, nullptr };
+            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_frontFragLayout, 0, 1, &w);
+            struct { int32_t ox, oy, mx, my; float expScale; uint32_t swap; } pc{ rc.srcOriginX, rc.srcOriginY, int32_t(source.width) - 1,
+                int32_t(source.height) - 1, rc.expScale, swap ? 1u : 0u };
+            vkCmdPushConstants(s_cmd, s_frontFragLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+            vkCmdDraw(s_cmd, 3, 1, 0, 0);
+            dcr::EndRendering(s_vk->cmdEndRendering, s_cmd);
+            s_stateEpoch++;  // (the graphics state bound here isn't the draws')
+            FullBarrier();
+            return true;
         }
 
         // At each present: the front buffer's layout, and an image of its own
@@ -7913,7 +8074,8 @@ void main()
             VkImageFormatListCreateInfo list{ VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, nullptr, 2, formats };
             VkImageViewUsageCreateInfo sampled{ VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr, VK_IMAGE_USAGE_SAMPLED_BIT };
             d->image = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, { width, height, 1 }, 1,
-                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_VIEW_TYPE_2D,
+                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                    (s_frontFragMode ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0), VK_IMAGE_VIEW_TYPE_2D,
                 VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 1, &list, &sampled, true);
             if (!d->image.image)
             {
@@ -7933,6 +8095,15 @@ void main()
                 *d = FrontDirect{};
                 LogOnce(0x3D01, "front buffer straight to the presenter: no R32_UINT view (off)");
                 return;
+            }
+            if (s_frontFragMode)
+            {
+                VkImageViewUsageCreateInfo rtUsage{ VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT };
+                VkImageViewCreateInfo rvci = vci;
+                rvci.pNext = &rtUsage;
+                rvci.format = VK_FORMAT_R8G8B8A8_UNORM;
+                if (vkCreateImageView(s_dev, &rvci, nullptr, &d->rtView) != VK_SUCCESS)
+                    d->rtView = VK_NULL_HANDLE;
             }
             Begin();
             ToGeneral(d->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
@@ -10290,13 +10461,17 @@ void main()
                         VkDescriptorImageInfo fti{ VK_NULL_HANDLE, d.storeView, VK_IMAGE_LAYOUT_GENERAL };
                         w[4] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1,
                             VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &fti, nullptr, nullptr };
-                        const bool timed = s_profiling && ProfileWorkBegin(std::format("resolve {}x{} src f{} p{} -> {:08X} f{} straight to the presenter",
-                            rc.width, rc.height, source->format, pitch, rc.destBase, format));
-                        vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ResolvePipeline(false, gpu::RenderScale{}));
-                        s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_resolveLayout, 0, AddSharedParts(w, 6), w);
-                        vkCmdPushConstants(s_cmd, s_resolveLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, s_resolvePush, &fc);
-                        vkCmdDispatch(s_cmd, (rc.width + 31) / 32, (rc.height + 7) / 8, 1);
-                        ResolveBarrier(0, 0, 0);
+                        const bool frag = FrontFragOn() && !depthSource && d.rtView;
+                        const bool timed = s_profiling && ProfileWorkBegin(std::format("resolve {}x{} src f{} p{} -> {:08X} f{} straight to the presenter{}",
+                            rc.width, rc.height, source->format, pitch, rc.destBase, format, frag ? " (a draw)" : ""));
+                        if (!frag || !FrontFragDraw(d, *source, rc, (fc.flags & 1u) != 0))
+                        {
+                            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ResolvePipeline(false, gpu::RenderScale{}));
+                            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_resolveLayout, 0, AddSharedParts(w, 6), w);
+                            vkCmdPushConstants(s_cmd, s_resolveLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, s_resolvePush, &fc);
+                            vkCmdDispatch(s_cmd, (rc.width + 31) / 32, (rc.height + 7) / 8, 1);
+                            ResolveBarrier(0, 0, 0);
+                        }
                         ProfileWorkEnd(timed);
                         // The guest part, owed: from the image, its words as they are (red/blue and the exponent are in them).
                         d.rc = rc;
