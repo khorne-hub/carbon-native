@@ -5726,6 +5726,9 @@ void main()
                 if (!t.uploaded || (scan && (writewatch::WrittenSince(base, size, t.loadedSequence) ||
                         (mipSize && writewatch::WrittenSince(mipBase, mipSize, t.loadedSequence)))))
                 {
+                    if (s_logDrawsNow)
+                        fprintf(stderr, "[draws] LOAD %08X+%u mip %08X+%u %ux%u fmt %u %s%s\n", base, size, mipBase, mipSize, width, height, format,
+                            t.scaled ? "scaled" : t.storeView ? "direct" : "staging", t.uploaded ? " again" : " first");
                     // Guest memory a deferred shadow resolve still owes, first;
                     // and the load rewrites the texture's own image whole.
                     LendGuestRead(base, size);
@@ -6553,7 +6556,7 @@ void main()
 #ifdef COALESCED
                     g_samples[lb * s + j * sX + i] = word32;
 #elif defined(SCALED_FUSE)
-                    if (p.hostWrite != 2u)  // (2: into the texture alone)
+                    if (p.hostWrite != 2u && (p.flags & 128u) == 0u)  // (2: into the texture alone; flags 128: NFSMW_RES_EXP 8)
                         s_pool[o + j * sX + i] = word32;
 #else
                     s_pool[o + j * sX + i] = word32;
@@ -6583,7 +6586,7 @@ void main()
 #ifdef COALESCED
 #ifdef SCALED_FUSE
         if (subX == 0u && subY == 0u)  // (every pixel at a whole scale; hostWrite 2: into the texture alone)
-            g_offsets[lb] = slot != 0u && p.hostWrite != 2u ? o : ~0u;
+            g_offsets[lb] = slot != 0u && p.hostWrite != 2u && (p.flags & 128u) == 0u ? o : ~0u;
 #else
         if (subX == 0u && subY == 0u)  // (every pixel at a whole scale)
             g_offsets[lb] = slot != 0u ? o : ~0u;
@@ -6612,12 +6615,13 @@ void main()
         memStore(word + 1u, w1);
         return;
     }
+    if (bl == 2u && (p.flags & 48u) == 48u) return;  // (NFSMW_RES_EXP 1 + 2: no 1x part at all)
     if (bl == 2u) w = pack32(px(gx, gy));
     else if (bl == 1u) w = pack16(px(gx, gy)) | (pack16(px(gx + 1u, gy)) << 16);
     else w = unorm(px(gx, gy).r, 255.0) | (unorm(px(gx + 1u, gy).r, 255.0) << 8) |
         (unorm(px(gx + 2u, gy).r, 255.0) << 16) | (unorm(px(gx + 3u, gy).r, 255.0) << 24);
     uint m = swapWord(w, p.endian);
-    if ((p.flags & 4u) == 0u)  // (4: into the cached texture alone)
+    if ((p.flags & 20u) == 0u)  // (4: into the cached texture alone; 16: NFSMW_RES_EXP 1)
         memStore(word, m);
     // A cached direct 1x texture of this surface: its texel as the untile
     // would read the word (its endianness, D24 -> float). Or (TEX_OFFSET) one
@@ -7168,9 +7172,11 @@ void main()
         }
 
         void LowGuestRead(uint32_t base, uint32_t size);
+        void ScaledGuestRead(uint32_t base, uint32_t size);
         void LendGuestRead(uint32_t base, uint32_t size)
         {
             LowGuestRead(base, size);
+            ScaledGuestRead(base, size);
             if (s_lends.empty() || size == 0)
                 return;
             base &= 0x1FFFFFFF;
@@ -7186,8 +7192,10 @@ void main()
         }
 
         void LowDeactivate(Texture& t, bool up);
+        void ScaledTextureWrite(Texture& t);
         void LendTextureWrite(Texture& t, bool whole)
         {
+            ScaledTextureWrite(t);
             LowDeactivate(t, !whole);
             if (!t.lend)
                 return;
@@ -7203,9 +7211,11 @@ void main()
         }
 
         void LowTextureGone(Texture& t);
+        void ScaledTextureGone(Texture& t);
         void LendTextureGone(Texture& t)
         {
             LowTextureGone(t);
+            ScaledTextureGone(t);
             for (ShadowLend& L : s_lends)
                 if (L.texture == &t)
                     L.texture = nullptr;
@@ -8175,6 +8185,636 @@ void main()
         bool MirrorSkipped(uint32_t) { return false; }
 #endif
 
+        // ---------------------------------------------------------------
+        // Lean scaled resolves (Android port). A resolve from a target above
+        // 1x (the Galaxy's 1560-column picture: 39/32 across) stored each
+        // host sample into its cached scaled texture, into the scaled memory's
+        // pool (unless held), and the 1x average into guest memory and a
+        // cached 1x texture: on an Adreno 830 1.0-1.1 ms for a 1280x720 one,
+        // on a Mali-G52 ~19 ms. When its scaled texture takes it and holds its
+        // pages (no other scaled reader asked: no pool, see `hold`) and no 1x
+        // texture of that surface is cached, the copy is now host pixel for
+        // host pixel (the destination's texel is the source's own pixel when
+        // the tile shift is the texture's texel offset: the samples the untile
+        // gives a texel are the ones its pixel owns, at the same host
+        // coordinates), and guest memory is owed (a ScaledLend, as LowLend):
+        // written from the scaled texture (the box filter of its stored
+        // texels: an 8-bit colour, so +-1 in the last bit from the float one)
+        // only if something reads that memory (a texture load, an overlapping
+        // resolve) before the same resolve again supersedes it. 32-bit colour
+        // (k_8_8_8_8) only. The scaled texture's texels are the old path's
+        // exactly. NFSMW_SCALED_LEAN=0: as before; =alt: in odd 120-frame
+        // windows only. Not covered: the CPU reading that memory (never seen).
+        struct ScaledLend
+        {
+            Texture* texture = nullptr;  // the scaled texture holding the samples
+            gpu::shadow_lend::WriteSet writes;
+            uint32_t rangeBase = 0, rangeBytes = 0;
+            uint64_t written = 0;
+            int32_t originX = 0, originY = 0;  // the 1x part: the rectangle in the destination
+            uint32_t width = 0, height = 0, destBase = 0, destPitch = 0, endian = 0;
+            uint32_t hostX = 0, hostY = 0;     // the destination's texel 0,0 in the texture
+            gpu::RenderScale scale;
+            // A cached 1x texture of the surface that took the 1x part too: the
+            // guest part is then its words exactly (null: from the scaled one).
+            Texture* fused = nullptr;
+            uint32_t texX = 0, texY = 0;
+            // A front buffer's (see s_leanFronts): its samples in the scaled
+            // memory's pool, the guest part their box filter from there.
+            bool pool = false;
+            bool guestOwed = true;
+        };
+        std::vector<ScaledLend> s_scaledLends;
+        // Front buffers presented from the scaled memory lately (PresentFrontBuffer): their scaled resolves keep
+        // writing the pool (the present's untile reads it) but not the 1x average into guest memory, which only
+        // a 1x reader of the front buffer would read (none seen): owed, as the lean ones (from the pool).
+        struct LeanFront { uint32_t base = 0; uint64_t frame = 0; };
+        LeanFront s_leanFronts[4];
+        bool LeanFrontAt(uint32_t base)
+        {
+            for (const LeanFront& f : s_leanFronts)
+                if (f.frame && f.base == base && s_frame < f.frame + 120)
+                    return true;
+            return false;
+        }
+        void LeanFrontNote(uint32_t base)
+        {
+            LeanFront* slot = &s_leanFronts[0];
+            for (LeanFront& f : s_leanFronts)
+            {
+                if (f.base == base)
+                {
+                    slot = &f;
+                    break;
+                }
+                if (f.frame < slot->frame)
+                    slot = &f;
+            }
+            *slot = { base, s_frame + 1 };
+        }
+
+        // The owed 1x part of a front buffer's scaled resolve, from the pool: each guest pixel the box filter of the
+        // host samples it covers (the resolve's px(), on the stored 8-bit samples), each found as the front
+        // buffer's untile finds it (the texel owning it, its sample there).
+        const char* kPoolGuestGlsl = R"(#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, set = 0, binding = 0) buffer SharedMemory { uint g_mem[]; };)" GLSL_SHARED_MEMORY_WRITE R"(
+layout(std430, set = 0, binding = 1) readonly buffer ScaledPool { uint s_pool[]; };
+layout(std430, set = 0, binding = 2) readonly buffer ScaledTable { uint s_table[]; };
+layout(push_constant) uniform P
+{
+    ivec2 origin;   // the rectangle, guest pixels (the source's own: no tile shift)
+    uvec2 size;
+    uint destBase, destPitch, endian, slotWords;
+    uvec2 hostEnd;  // the rectangle's last host pixel + 1
+    uvec2 num, den;
+} p;
+)" GLSL_SCALE_CODE R"(
+)" GLSL_SWAP_WORD_RESOLVE R"(
+uint tiled2D(uint x, uint y, uint pitch, uint bppLog2)
+{
+    uint outer = (((y >> 5) * (pitch >> 5)) + (x >> 5)) << 6;
+    uint inner = (((y >> 1) & 7u) << 3) | (x & 7u);
+    uint oi = (outer | inner) << bppLog2;
+    uint bank = (y >> 4) & 1u;
+    uint pipe = ((x >> 3) & 3u) ^ (((y >> 3) & 1u) << 1);
+    return ((y & 1u) << 4) | (pipe << 6) | (bank << 11) | (oi & 0xFu) | (((oi >> 4) & 1u) << 5) |
+        (((oi >> 5) & 7u) << 8) | ((oi >> 8) << 12);
+}
+void main()
+{
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= p.size.x || id.y >= p.size.y) return;
+    uint x = uint(p.origin.x) + id.x, y = uint(p.origin.y) + id.y;
+    vec4 v = vec4(0.0);
+    uint x1 = sbHostSize(x + 1u, p.num.x, p.den.x), y1 = sbHostSize(y + 1u, p.num.y, p.den.y);
+    for (uint j = y * p.num.y / p.den.y; j < y1; j++)
+        for (uint i = x * p.num.x / p.den.x; i < x1; i++)
+        {
+            uint hx = min(i, p.hostEnd.x - 1u), hy = min(j, p.hostEnd.y - 1u);
+            uint tx = sbBlockTexel(hx, p.num.x, p.den.x), ty = sbBlockTexel(hy, p.num.y, p.den.y);
+            uint a = (p.destBase + tiled2D(tx, ty, p.destPitch, 2u)) & 0x1FFFFFFFu;
+            uint slot = s_table[a >> 12];
+            uint w = slot != 0u ? s_pool[(slot - 1u) * p.slotWords + sbSampleWord((a & 4095u) >> 2, sbBlockSample(hx, p.num.x, p.den.x),
+                sbBlockSample(hy, p.num.y, p.den.y), p.num.x, p.num.y, p.den.x, p.den.y)] : 0u;
+            v += float(sbOverlap(x, i, p.num.x, p.den.x) * sbOverlap(y, j, p.num.y, p.den.y)) * unpackUnorm4x8(swapWord(w, p.endian));
+        }
+    v /= float(p.num.x * p.num.y);
+    uint word = ((p.destBase + tiled2D(x, y, p.destPitch, 2u)) & 0x1FFFFFFFu) >> 2;
+    memStore(word, swapWord(packUnorm4x8(v), p.endian));
+}
+)";
+        struct PoolGuestConstants
+        {
+            int32_t originX, originY;
+            uint32_t width, height, destBase, destPitch, endian, slotWords;
+            uint32_t hostEndX, hostEndY, numX, numY, denX, denY;
+        };
+        VkPipeline s_poolGuestPipeline = VK_NULL_HANDLE;
+        VkPipelineLayout s_poolGuestLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout s_poolGuestSetLayout = VK_NULL_HANDLE;
+        struct ScaledLeanCounts { uint64_t lean, guestRuns, superseded, cpuDropped, lost; } s_leanCounts{};
+        const int s_scaledLeanMode = [] {
+            const char* v = std::getenv("NFSMW_SCALED_LEAN");
+#ifdef __ANDROID__
+            return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
+#else
+            return 0;
+#endif
+        }();
+        bool ScaledLeanOn() { return s_scaledLeanMode == 1 || (s_scaledLeanMode == 2 && s_frame / 120 % 2 == 1); }
+
+        const char* kScaledCopyGlsl = R"(#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D src;
+#ifdef VERIFY
+layout(set = 0, binding = 1, r32ui) readonly uniform uimage2D h_image;
+layout(std430, set = 0, binding = 2) buffer Counts { uint compared, differ, lastStored, lastLean; } c;
+#else
+layout(set = 0, binding = 1, r32ui) writeonly uniform uimage2D h_image;
+#endif
+layout(push_constant) uniform P
+{
+    ivec2 origin;   // the first host pixel, the same in the target and the texture
+    uvec2 size;
+    uvec2 srcSize, dstSize;
+    uint format, endian, flags;
+    float expScale;
+    uint hostEndian, hostConvert;
+} p;
+)" GLSL_SWAP_WORD_RESOLVE R"(
+uint unorm(float v, float m) { return uint(clamp(v, 0.0, 1.0) * m + 0.5); }
+)" GLSL_DEPTH24_PACK R"(
+uint pack32(vec4 c)
+{
+    switch (p.format)
+    {
+    case 6u: case 14u: return packUnorm4x8(c);
+    case 7u: return unorm(c.r, 1023.0) | (unorm(c.g, 1023.0) << 10) | (unorm(c.b, 1023.0) << 20) | (unorm(c.a, 3.0) << 30);
+    case 22u: case 23u: return packDepth24(c.r) << 8;
+    case 25u: return packSnorm2x16(c.rg);
+    case 31u: return packHalf2x16(c.rg);
+    case 33u: case 36u: return floatBitsToUint(c.r);
+    default: return packUnorm4x8(c);
+    }
+}
+// As the resolve shader's scaled path stores a sample into a cached scaled
+// texture (its pack, the destination's then the texture's endianness).
+void main()
+{
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= p.size.x || id.y >= p.size.y) return;
+    ivec2 h = p.origin + ivec2(id);
+    if (uint(h.x) >= p.dstSize.x || uint(h.y) >= p.dstSize.y) return;
+    vec4 v = texelFetch(src, clamp(h, ivec2(0), ivec2(p.srcSize) - 1), 0);
+    if ((p.flags & 2u) == 0u)
+    {
+        v *= p.expScale;
+        if ((p.flags & 1u) != 0u) v = v.bgra;
+    }
+    uint w = swapWord(swapWord(pack32(v), p.endian), p.hostEndian);
+    if (p.hostConvert == 4u)
+        w = floatBitsToUint(float(w >> 8) / 16777215.0);
+#ifdef VERIFY
+    // (NFSMW_SCALED_LEAN_VERIFY: what the resolve shader stored there, against what the lean copy would.)
+    uint s = imageLoad(h_image, h).r;
+    atomicAdd(c.compared, 1u);
+    if (s != w)
+    {
+        atomicAdd(c.differ, 1u);
+        c.lastStored = s;
+        c.lastLean = w;
+    }
+#else
+    imageStore(h_image, h, uvec4(w, 0u, 0u, 0u));
+#endif
+}
+)";
+        // NFSMW_SCALED_LEAN_VERIFY=1: every resolve that would go lean runs as before, then a pass compares each
+        // texel its scaled texture got with the lean copy's ([renderer] lean scaled resolves: verify ...).
+        const bool s_leanVerify = [] { const char* v = std::getenv("NFSMW_SCALED_LEAN_VERIFY"); return v && v[0] == '1'; }();
+        VkPipeline s_leanVerifyPipeline = VK_NULL_HANDLE;
+        VkPipelineLayout s_leanVerifyLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout s_leanVerifySetLayout = VK_NULL_HANDLE;
+        VkBuffer s_leanVerifyBuffer = VK_NULL_HANDLE;
+        VkDeviceMemory s_leanVerifyMemory = VK_NULL_HANDLE;
+        volatile uint32_t* s_leanVerifyCounts = nullptr;
+        uint64_t s_leanVerifyRuns = 0;
+        struct ScaledCopyConstants
+        {
+            int32_t originX, originY;
+            uint32_t width, height, srcWidth, srcHeight, dstWidth, dstHeight;
+            uint32_t format, endian, flags;
+            float expScale;
+            uint32_t hostEndian, hostConvert;
+        };
+        VkPipeline s_scaledCopyPipeline = VK_NULL_HANDLE;
+        VkPipelineLayout s_scaledCopyLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout s_scaledCopySetLayout = VK_NULL_HANDLE;
+
+        // The owed 1x part, from the scaled texture: each guest pixel the box
+        // filter of the host texels it covers (the resolve's px(), on the
+        // stored 8-bit texels), packed and stored as the resolve would.
+        const char* kScaledGuestGlsl = R"(#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, set = 0, binding = 0) buffer SharedMemory { uint g_mem[]; };)" GLSL_SHARED_MEMORY_WRITE R"(
+layout(set = 0, binding = 1, r32ui) readonly uniform uimage2D h_image;
+layout(push_constant) uniform P
+{
+    ivec2 origin;   // the rectangle in the destination, guest pixels
+    uvec2 size;
+    uint destBase, destPitch, endian, hostEndian;
+    ivec2 tex;      // the destination's texel 0,0 in the texture
+    uvec2 texSize;  // the texture's host size
+    uvec2 num, den; // its scale
+} p;
+)" GLSL_SCALE_CODE R"(
+)" GLSL_SWAP_WORD_RESOLVE R"(
+uint tiled2D(uint x, uint y, uint pitch, uint bppLog2)
+{
+    uint outer = (((y >> 5) * (pitch >> 5)) + (x >> 5)) << 6;
+    uint inner = (((y >> 1) & 7u) << 3) | (x & 7u);
+    uint oi = (outer | inner) << bppLog2;
+    uint bank = (y >> 4) & 1u;
+    uint pipe = ((x >> 3) & 3u) ^ (((y >> 3) & 1u) << 1);
+    return ((y & 1u) << 4) | (pipe << 6) | (bank << 11) | (oi & 0xFu) | (((oi >> 4) & 1u) << 5) |
+        (((oi >> 5) & 7u) << 8) | ((oi >> 8) << 12);
+}
+void main()
+{
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= p.size.x || id.y >= p.size.y) return;
+    uint x = uint(p.origin.x) + id.x, y = uint(p.origin.y) + id.y;
+    uvec2 g = uvec2(ivec2(x, y) + p.tex);
+    vec4 v = vec4(0.0);
+    uint x1 = sbHostSize(g.x + 1u, p.num.x, p.den.x), y1 = sbHostSize(g.y + 1u, p.num.y, p.den.y);
+    for (uint j = g.y * p.num.y / p.den.y; j < y1; j++)
+        for (uint i = g.x * p.num.x / p.den.x; i < x1; i++)
+        {
+            uint w = imageLoad(h_image, clamp(ivec2(i, j), ivec2(0), ivec2(p.texSize) - 1)).r;
+            v += float(sbOverlap(g.x, i, p.num.x, p.den.x) * sbOverlap(g.y, j, p.num.y, p.den.y)) *
+                unpackUnorm4x8(swapWord(swapWord(w, p.hostEndian), p.endian));
+        }
+    v /= float(p.num.x * p.num.y);
+    uint word = ((p.destBase + tiled2D(x, y, p.destPitch, 2u)) & 0x1FFFFFFFu) >> 2;
+    memStore(word, swapWord(packUnorm4x8(v), p.endian));
+}
+)";
+        // The owed 1x part from the 1x texture that took it: its texels are the
+        // resolve's words (the texture's endianness undone), exactly.
+        const char* kFusedGuestGlsl = R"(#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, set = 0, binding = 0) buffer SharedMemory { uint g_mem[]; };)" GLSL_SHARED_MEMORY_WRITE R"(
+layout(set = 0, binding = 1, r32ui) readonly uniform uimage2D t_image;
+layout(push_constant) uniform P
+{
+    ivec2 origin;
+    uvec2 size;
+    uint destBase, destPitch, texEndian, pad;
+    ivec2 tex;
+} p;
+)" GLSL_SWAP_WORD_RESOLVE R"(
+uint tiled2D(uint x, uint y, uint pitch, uint bppLog2)
+{
+    uint outer = (((y >> 5) * (pitch >> 5)) + (x >> 5)) << 6;
+    uint inner = (((y >> 1) & 7u) << 3) | (x & 7u);
+    uint oi = (outer | inner) << bppLog2;
+    uint bank = (y >> 4) & 1u;
+    uint pipe = ((x >> 3) & 3u) ^ (((y >> 3) & 1u) << 1);
+    return ((y & 1u) << 4) | (pipe << 6) | (bank << 11) | (oi & 0xFu) | (((oi >> 4) & 1u) << 5) |
+        (((oi >> 5) & 7u) << 8) | ((oi >> 8) << 12);
+}
+void main()
+{
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= p.size.x || id.y >= p.size.y) return;
+    uint x = uint(p.origin.x) + id.x, y = uint(p.origin.y) + id.y;
+    uint v = imageLoad(t_image, ivec2(x, y) + p.tex).r;
+    uint word = ((p.destBase + tiled2D(x, y, p.destPitch, 2u)) & 0x1FFFFFFFu) >> 2;
+    memStore(word, swapWord(v, p.texEndian));
+}
+)";
+        struct FusedGuestConstants
+        {
+            int32_t originX, originY;
+            uint32_t width, height, destBase, destPitch, texEndian, pad;
+            int32_t texX, texY;
+        };
+        VkPipeline s_fusedGuestPipeline = VK_NULL_HANDLE;
+        VkPipelineLayout s_fusedGuestLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout s_fusedGuestSetLayout = VK_NULL_HANDLE;
+
+        struct ScaledGuestConstants
+        {
+            int32_t originX, originY;
+            uint32_t width, height, destBase, destPitch, endian, hostEndian;
+            int32_t texX, texY;
+            uint32_t texWidth, texHeight, numX, numY, denX, denY;
+        };
+        VkPipeline s_scaledGuestPipeline = VK_NULL_HANDLE;
+        VkPipelineLayout s_scaledGuestLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout s_scaledGuestSetLayout = VK_NULL_HANDLE;
+
+        void ScaledCollect()
+        {
+            std::erase_if(s_scaledLends, [](const ScaledLend& L) { return !L.guestOwed; });
+        }
+
+        void ScaledGuestRun(ScaledLend& L)
+        {
+            if (!L.guestOwed)
+                return;
+            L.guestOwed = false;
+            if (writewatch::WrittenSince(L.rangeBase, L.rangeBytes, L.written))
+            {
+                LogOnce((0x3Full << 56) | L.rangeBase, "lean scaled resolve to %08X: the CPU wrote its memory since: its guest part dropped",
+                    L.destBase);
+                s_leanCounts.cpuDropped++;
+                return;
+            }
+            if (L.pool)
+            {
+                if (!(s_scaled.scale == L.scale) || !ScaledRangeValid(L.rangeBase, L.rangeBytes))
+                {
+                    LogOnce((0x3Eull << 56) | L.rangeBase, "lean front buffer resolve to %08X: its samples left the scaled memory before its guest part ran (stale memory)",
+                        L.destBase);
+                    s_leanCounts.lost++;
+                    return;
+                }
+                if (!s_poolGuestPipeline)
+                {
+                    VkDescriptorSetLayoutBinding b[3] = {
+                        { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                        { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                        { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    };
+                    auto bindings = WithSharedParts(b, 3);
+                    CreateComputePipeline(kPoolGuestGlsl, bindings.data(), uint32_t(bindings.size()), sizeof(PoolGuestConstants),
+                        s_poolGuestSetLayout, s_poolGuestLayout, s_poolGuestPipeline, "");
+                }
+                EndPass();
+                Begin();
+                VkDescriptorBufferInfo pool = DummyStorage(s_scaled.pool);
+                VkDescriptorBufferInfo table = DummyStorage(s_scaled.table);
+                VkWriteDescriptorSet w[6]{};
+                w[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &s_sharedInfo[0], nullptr };
+                w[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &pool, nullptr };
+                w[2] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &table, nullptr };
+                s_stateEpoch++;
+                const PoolGuestConstants pc{ L.originX, L.originY, L.width, L.height, L.destBase, L.destPitch, L.endian, s_scaled.slotWords,
+                    uint32_t(L.scale.x.EdgeAt(L.originX + int32_t(L.width))), uint32_t(L.scale.y.EdgeAt(L.originY + int32_t(L.height))),
+                    L.scale.x.num, L.scale.y.num, L.scale.x.den, L.scale.y.den };
+                const bool timed = s_profiling && ProfileWorkBegin(std::format("lean guest (pool) {}x{} -> {:08X}", L.width, L.height, L.destBase));
+                vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_poolGuestPipeline);
+                s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_poolGuestLayout, 0, AddSharedParts(w, 3), w);
+                vkCmdPushConstants(s_cmd, s_poolGuestLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                vkCmdDispatch(s_cmd, (L.width + 7) / 8, (L.height + 7) / 8, 1);
+                ResolveBarrier(L.rangeBase, L.rangeBytes, 0);
+                ProfileWorkEnd(timed);
+                GuardGpu(L.rangeBase, L.rangeBytes, true, "resolve");
+                writewatch::MarkGpuOwned(L.rangeBase, L.rangeBytes);
+                s_leanCounts.guestRuns++;
+                LogOnce(0x4104, "lean front buffer resolves: a guest part ran from the scaled memory (the first: %ux%u to %08X)", L.width, L.height,
+                    L.destBase);
+                return;
+            }
+            if (L.fused && L.fused->storeView)
+            {
+                if (!s_fusedGuestPipeline)
+                {
+                    VkDescriptorSetLayoutBinding b[2] = {
+                        { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                        { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    };
+                    auto bindings = WithSharedParts(b, 2);
+                    CreateComputePipeline(kFusedGuestGlsl, bindings.data(), uint32_t(bindings.size()), sizeof(FusedGuestConstants),
+                        s_fusedGuestSetLayout, s_fusedGuestLayout, s_fusedGuestPipeline, "");
+                }
+                EndPass();
+                Begin();
+                VkDescriptorImageInfo ti{ VK_NULL_HANDLE, L.fused->storeView, VK_IMAGE_LAYOUT_GENERAL };
+                VkWriteDescriptorSet w[5]{};
+                w[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &s_sharedInfo[0], nullptr };
+                w[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ti, nullptr, nullptr };
+                s_stateEpoch++;
+                const FusedGuestConstants fc{ L.originX, L.originY, L.width, L.height, L.destBase, L.destPitch, L.fused->endian, 0,
+                    int32_t(L.texX), int32_t(L.texY) };
+                const bool timed = s_profiling && ProfileWorkBegin(std::format("lean guest (1x texture) {}x{} -> {:08X}", L.width, L.height, L.destBase));
+                vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_fusedGuestPipeline);
+                s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_fusedGuestLayout, 0, AddSharedParts(w, 2), w);
+                vkCmdPushConstants(s_cmd, s_fusedGuestLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(fc), &fc);
+                vkCmdDispatch(s_cmd, (L.width + 7) / 8, (L.height + 7) / 8, 1);
+                ResolveBarrier(L.rangeBase, L.rangeBytes, 0);
+                ProfileWorkEnd(timed);
+                GuardGpu(L.rangeBase, L.rangeBytes, true, "resolve");
+                writewatch::MarkGpuOwned(L.rangeBase, L.rangeBytes);
+                s_leanCounts.guestRuns++;
+                LogOnce(0x4103, "lean scaled resolves: a guest part ran from its 1x texture (the first: %ux%u to %08X)", L.width, L.height, L.destBase);
+                return;
+            }
+            if (!L.texture || !L.texture->scaled || !L.texture->storeView || !(s_scaled.scale == L.scale))
+            {
+                LogOnce((0x3Eull << 56) | L.rangeBase, "lean scaled resolve to %08X: its scaled texture went before its guest part ran (stale memory)",
+                    L.destBase);
+                s_leanCounts.lost++;
+                return;
+            }
+            if (!s_scaledGuestPipeline)
+            {
+                VkDescriptorSetLayoutBinding b[2] = {
+                    { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                };
+                auto bindings = WithSharedParts(b, 2);
+                CreateComputePipeline(kScaledGuestGlsl, bindings.data(), uint32_t(bindings.size()), sizeof(ScaledGuestConstants),
+                    s_scaledGuestSetLayout, s_scaledGuestLayout, s_scaledGuestPipeline, "");
+            }
+            EndPass();
+            Begin();
+            VkDescriptorImageInfo hi{ VK_NULL_HANDLE, L.texture->storeView, VK_IMAGE_LAYOUT_GENERAL };
+            VkWriteDescriptorSet w[5]{};
+            w[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &s_sharedInfo[0], nullptr };
+            w[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hi, nullptr, nullptr };
+            s_stateEpoch++;
+            const ScaledGuestConstants gc{ L.originX, L.originY, L.width, L.height, L.destBase, L.destPitch, L.endian, L.texture->endian,
+                int32_t(L.hostX), int32_t(L.hostY), L.texture->width, L.texture->height, L.scale.x.num, L.scale.y.num, L.scale.x.den, L.scale.y.den };
+            const bool timed = s_profiling && ProfileWorkBegin(std::format("lean guest {}x{} -> {:08X}", L.width, L.height, L.destBase));
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_scaledGuestPipeline);
+            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_scaledGuestLayout, 0, AddSharedParts(w, 2), w);
+            vkCmdPushConstants(s_cmd, s_scaledGuestLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(gc), &gc);
+            vkCmdDispatch(s_cmd, (L.width + 7) / 8, (L.height + 7) / 8, 1);
+            ResolveBarrier(L.rangeBase, L.rangeBytes, 0);
+            ProfileWorkEnd(timed);
+            GuardGpu(L.rangeBase, L.rangeBytes, true, "resolve");
+            writewatch::MarkGpuOwned(L.rangeBase, L.rangeBytes);
+            s_leanCounts.guestRuns++;
+            LogOnce(0x4102, "lean scaled resolves: a guest part ran (the first: %ux%u to %08X)", L.width, L.height, L.destBase);
+        }
+
+        // Guest memory [base, base + size) about to be read: owed parts there run first.
+        void ScaledGuestRead(uint32_t base, uint32_t size)
+        {
+            if (s_scaledLends.empty() || size == 0)
+                return;
+            base &= 0x1FFFFFFF;
+            bool ran = false;
+            for (ScaledLend& L : s_scaledLends)
+                if (L.guestOwed && uint64_t(base) < uint64_t(L.rangeBase) + L.rangeBytes && uint64_t(L.rangeBase) < uint64_t(base) + size)
+                {
+                    ScaledGuestRun(L);
+                    ran = true;
+                }
+            if (ran)
+                ScaledCollect();
+        }
+
+        // A resolve about to write `next`: as LowResolveOverlap (superseded,
+        // apart, or run first). `leanInto`: the scaled texture this one copies
+        // into leanly: an owed part of that texture stays owed, since run later
+        // it reads what's newest there.
+        void ScaledResolveOverlap(const gpu::shadow_lend::WriteSet& next, uint32_t nextBase, uint32_t nextBytes, const Texture* leanInto)
+        {
+            if (s_scaledLends.empty())
+                return;
+            for (ScaledLend& L : s_scaledLends)
+            {
+                if (!L.guestOwed)
+                    continue;
+                if (uint64_t(nextBase) >= uint64_t(L.rangeBase) + L.rangeBytes || uint64_t(L.rangeBase) >= uint64_t(nextBase) + nextBytes)
+                    continue;
+                enum { kRun, kCovered, kApart } how = L.writes == next ? kCovered : kRun;
+                if (how == kRun && leanInto && L.texture == leanInto)
+                    how = kApart;
+                if (how == kRun && L.writes.destPitch == next.destPitch && L.writes.format == next.format)
+                {
+                    const uint32_t rowBytes = next.destPitch * 32u * 4u;
+                    const uint32_t lo = std::min(L.writes.destBase, next.destBase), hi = std::max(L.writes.destBase, next.destBase);
+                    if (rowBytes && (hi - lo) % rowBytes == 0)
+                    {
+                        const int32_t dy = int32_t((hi - lo) / rowBytes * 32u);
+                        const int32_t lDy = L.writes.destBase == hi ? dy : 0, nDy = next.destBase == hi ? dy : 0;
+                        const int32_t ly0 = L.writes.y0 + lDy, ly1 = L.writes.y1 + lDy, ny0 = next.y0 + nDy, ny1 = next.y1 + nDy;
+                        if (next.x0 <= L.writes.x0 && next.x1 >= L.writes.x1 && ny0 <= ly0 && ny1 >= ly1)
+                            how = kCovered;
+                        else if (next.x1 <= L.writes.x0 || L.writes.x1 <= next.x0 || ny1 <= ly0 || ly1 <= ny0)
+                            how = kApart;
+                    }
+                }
+                if (how == kCovered)
+                {
+                    L.guestOwed = false;
+                    s_leanCounts.superseded++;
+                }
+                else if (how == kRun)
+                    ScaledGuestRun(L);
+            }
+            ScaledCollect();
+        }
+
+        // A texture about to be loaded again (its image rewritten): owed parts it holds run first.
+        void ScaledTextureWrite(Texture& t)
+        {
+            if (s_scaledLends.empty())
+                return;
+            for (ScaledLend& L : s_scaledLends)
+                if ((L.texture == &t || L.fused == &t) && L.guestOwed)
+                    ScaledGuestRun(L);
+            ScaledCollect();
+        }
+
+        void ScaledTextureGone(Texture& t)
+        {
+            for (ScaledLend& L : s_scaledLends)
+            {
+                // (Either texture alone: the guest part comes from the other one.)
+                if (L.fused == &t && L.texture != &t)
+                {
+                    L.fused = nullptr;
+                    continue;
+                }
+                if (L.texture == &t && L.fused && L.fused != &t)
+                {
+                    L.texture = nullptr;
+                    continue;
+                }
+                if ((L.texture == &t || L.fused == &t) && L.guestOwed)
+                {
+                    // (Textures go with the GPU idle, between frames: the guest part can't be recorded now.)
+                    LogOnce((0x3Eull << 56) | L.rangeBase, "lean scaled resolve to %08X: its scaled texture went before its guest part ran (stale memory)",
+                        L.destBase);
+                    s_leanCounts.lost++;
+                    L.guestOwed = false;
+                }
+            }
+            ScaledCollect();
+        }
+
+        // The lean copy: `source`'s host pixels of guest rectangle r (+ the tile shift) into `t` at the same host
+        // coordinates (`verify`: compared with what `t` holds instead, see s_leanVerify).
+        void ScaledLeanDispatch(RenderTarget& source, Texture& t, const ResolveConstants& rc, const Rect& r, int32_t shiftX, int32_t shiftY,
+            bool verify = false)
+        {
+            if (verify && !s_leanVerifyPipeline)
+            {
+                VkDescriptorSetLayoutBinding b[3] = {
+                    { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                };
+                CreateComputePipeline(kScaledCopyGlsl, b, 3, sizeof(ScaledCopyConstants), s_leanVerifySetLayout, s_leanVerifyLayout,
+                    s_leanVerifyPipeline, "#define VERIFY 1\n");
+                VkBufferCreateInfo bci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+                bci.size = 256;
+                bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+                Check(vkCreateBuffer(s_dev, &bci, nullptr, &s_leanVerifyBuffer), "vkCreateBuffer(lean verify)");
+                VkMemoryRequirements req;
+                vkGetBufferMemoryRequirements(s_dev, s_leanVerifyBuffer, &req);
+                VkMemoryAllocateInfo mai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+                mai.allocationSize = req.size;
+                mai.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                Check(vkAllocateMemory(s_dev, &mai, nullptr, &s_leanVerifyMemory), "vkAllocateMemory(lean verify)");
+                vkBindBufferMemory(s_dev, s_leanVerifyBuffer, s_leanVerifyMemory, 0);
+                void* map = nullptr;
+                Check(vkMapMemory(s_dev, s_leanVerifyMemory, 0, VK_WHOLE_SIZE, 0, &map), "vkMapMemory(lean verify)");
+                memset(map, 0, 256);
+                s_leanVerifyCounts = static_cast<volatile uint32_t*>(map);
+            }
+            if (!verify && !s_scaledCopyPipeline)
+            {
+                VkDescriptorSetLayoutBinding b[2] = {
+                    { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                };
+                CreateComputePipeline(kScaledCopyGlsl, b, 2, sizeof(ScaledCopyConstants), s_scaledCopySetLayout, s_scaledCopyLayout,
+                    s_scaledCopyPipeline, "");
+            }
+            const int32_t x0 = source.scale.x.EdgeAt(r.x0 + shiftX), y0 = source.scale.y.EdgeAt(r.y0 + shiftY);
+            const int32_t x1 = std::min({ source.scale.x.EdgeAt(r.x1 + shiftX), source.scale.x.EdgeAt(int32_t(t.guestWidth)), int32_t(t.width) });
+            const int32_t y1 = std::min({ source.scale.y.EdgeAt(r.y1 + shiftY), source.scale.y.EdgeAt(int32_t(t.guestHeight)), int32_t(t.height) });
+            if (x1 <= x0 || y1 <= y0)
+                return;
+            const ScaledCopyConstants cc{ x0, y0, uint32_t(x1 - x0), uint32_t(y1 - y0), source.width, source.height, t.width, t.height,
+                rc.format, rc.endian, rc.flags & 3u, rc.expScale, t.endian, t.convert };
+            VkDescriptorImageInfo ii{ VK_NULL_HANDLE, source.sampleView, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo hi{ VK_NULL_HANDLE, t.storeView, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorBufferInfo bi{ s_leanVerifyBuffer, 0, 16 };
+            VkWriteDescriptorSet w[3]{};
+            w[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii, nullptr, nullptr };
+            w[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hi, nullptr, nullptr };
+            w[2] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bi, nullptr };
+            s_stateEpoch++;
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, verify ? s_leanVerifyPipeline : s_scaledCopyPipeline);
+            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, verify ? s_leanVerifyLayout : s_scaledCopyLayout, 0, verify ? 3 : 2, w);
+            vkCmdPushConstants(s_cmd, verify ? s_leanVerifyLayout : s_scaledCopyLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cc), &cc);
+            vkCmdDispatch(s_cmd, (cc.width + 7) / 8, (cc.height + 7) / 8, 1);
+            if (verify)
+            {
+                FullBarrier();
+                s_leanVerifyRuns++;
+            }
+        }
+
         void Resolve()
         {
             s_stats.resolves++;
@@ -8750,6 +9390,27 @@ void main()
 #endif
                     // 3D resolution resolves owed there (see LowLend): superseded, or run first.
                     LowResolveOverlap(writes, rangeBase, rangeBytes, lowThis ? fused : nullptr);
+                    // Lean (see ScaledLend): the destination's texel the source's own pixel (tile shift = texel offset).
+#ifdef __ANDROID__
+                    // A 1x texture that takes it too: the 1x part into it alone (the resolve shader without its scaled
+                    // half), whole, 32-bit colour as it is, nothing lent; the guest part then its words.
+                    const bool leanFusedOk = !fused || (fused->convert == 0 && !fused->lend &&
+                        uint32_t(r.x1) + texX <= fused->width && uint32_t(r.y1) + texY <= fused->height);
+                    const bool leanCandidate = (ScaledLeanOn() || s_leanVerify) && scaledWrite && hosted && hold && leanFusedOk && !lowThis &&
+                        !depthSource && !destInfo.copy_dest_array && (format == 6 || format == 14) && r.x0 + shiftX >= 0 && r.y0 + shiftY >= 0 &&
+                        shiftX == int32_t(hostX) && shiftY == int32_t(hostY) && source->scale == s_scaled.scale;
+                    const bool lean = leanCandidate && !s_leanVerify;
+                    // A front buffer's (see s_leanFronts): the pool as before, the 1x part owed.
+                    const bool leanFront = !lean && ScaledLeanOn() && scaledWrite && !hosted && !fused && !lowThis && !depthSource &&
+                        !destInfo.copy_dest_array && (format == 6 || format == 14) && shiftX == 0 && shiftY == 0 && r.x0 >= 0 && r.y0 >= 0 &&
+                        source->scale == s_scaled.scale && LeanFrontAt(rc.destBase);
+                    if (!lean && ScaledLeanOn() && scaledWrite && hosted && hold && (shiftX != int32_t(hostX) || shiftY != int32_t(hostY)))
+                        LogOnce((0x3Dull << 56) | rc.destBase, "lean scaled resolve to %08X: tile shift %d,%d, texel offset %u,%u: as before",
+                            rc.destBase, shiftX, shiftY, hostX, hostY);
+#else
+                    const bool lean = false, leanCandidate = false, leanFront = false;
+#endif
+                    ScaledResolveOverlap(writes, rangeBase, rangeBytes, lean ? hosted : nullptr);
                     // A 1x write into a texture whose low image is sampled: its own
                     // image first, unless this write covers all of it.
                     if (!lowThis && fused && fused->low && fused->low->active)
@@ -8761,7 +9422,7 @@ void main()
                     // target's depth image in place, and this runs only if
                     // something needs what it writes.
                     bool defer = false;
-                    if (fused && !lowThis && ShadowDeferOn())
+                    if (fused && !lowThis && !lean && ShadowDeferOn())
                     {
                         gpu::shadow_lend::Candidate c;
                         c.depthSource = depthSource && source->depth;
@@ -8849,6 +9510,34 @@ void main()
                     bool coalesced = scaledWrite && source->scale == s_scaled.scale && s_scaled.coalesce &&
                         CoalescedFits(source->scale);  // 32x2 pixels a group
 #ifdef __ANDROID__
+                    // NFSMW_RES_EXP bitmask (measurement only, nfsc-resolves: the picture may break): for resolves from a
+                    // target above 1x, 1 no guest memory, 2 no 1x texture, 4 no scaled texture, 8 no pool, 16 not
+                    // coalesced. NFSMW_RES_EXP_ALT=1: in odd 120-frame windows only (A/B in one run).
+                    static const uint32_t resExp = [] { const char* v = std::getenv("NFSMW_RES_EXP"); return v ? uint32_t(std::atoi(v)) : 0u; }();
+                    static const bool resExpAlt = [] { const char* v = std::getenv("NFSMW_RES_EXP_ALT"); return v && v[0] == '1'; }();
+                    if (scaledWrite && resExp && (!resExpAlt || s_frame / 120 % 2 == 1))
+                    {
+                        if (resExp & 1)
+                            rc.flags |= 16u;
+                        if (resExp & 2)
+                        {
+                            rc.texWrite = 0;
+                            rc.flags |= 32u;
+                        }
+                        if (resExp & 4)
+                        {
+                            if (rc.hostWrite == 2)
+                                rc.flags |= 128u;
+                            rc.hostWrite = 0;
+                        }
+                        if (resExp & 8)
+                            rc.flags |= 128u;
+                        if (resExp & 16)
+                            coalesced = false;
+                        LogOnce(0x4100, "NFSMW_RES_EXP=%u: scaled resolves cut short (measurement only)", resExp);
+                    }
+#endif
+#ifdef __ANDROID__
                     // Four pixels across a thread (the shader's mainQuad): 32-bit, not into the scaled memory.
                     // NFSMW_RESOLVE_QUAD=0: one a thread, as before.
                     static const bool resolveQuad = [] { const char* v = std::getenv("NFSMW_RESOLVE_QUAD"); return !(v && v[0] == '0'); }();
@@ -8858,6 +9547,19 @@ void main()
 #else
                     const bool quad = false;
 #endif
+                    if (leanFront)
+                    {
+                        rc.flags |= 16u | 32u;  // the samples alone (no px(), no guest memory: see the shader)
+                        rc.texWrite = 0;
+                    }
+                    if (s_logDrawsNow)
+                        fprintf(stderr, "[draws] RESOLVE %ux%u@%d,%d src b%u p%u f%u%s host %ux%u -> %08X+%u f%u pitch %u%s%s%s%s%s%s%s%s%s shift %d,%d tex %u,%u clear%s%s\n",
+                            rc.width, rc.height, r.x0, r.y0, source->base, pitch, source->format, depthSource ? " depth" : "", source->width,
+                            source->height, rangeBase, rangeBytes, format, rc.destPitch, scaledWrite ? " scaled" : "", coalesced ? " coalesced" : "",
+                            fused ? (partial ? " +tex(partial)" : " +tex") : "", hosted ? (hold ? " +hosted(hold)" : " +hosted") : "",
+                            lowThis ? " low" : "", defer ? " deferred" : "", quad ? " quad" : "", source->scale.IsOne() ? "" : " srcScaled",
+                            lean ? " lean" : leanFront ? " leanFront" : "", shiftX, shiftY, hosted ? hostX : texX, hosted ? hostY : texY,
+                            copyControl.color_clear_enable ? " colour" : "", copyControl.depth_clear_enable ? " depth" : "");
                     vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ResolvePipeline(coalesced, source->scale));
                     s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_resolveLayout, 0, AddSharedParts(w, 6), w);
                     vkCmdPushConstants(s_cmd, s_resolveLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
@@ -8938,6 +9640,50 @@ void main()
                     {
                         // (Nothing recorded.)
                     }
+                    else if (lean)
+                    {
+                        const bool timed = s_profiling && ProfileWorkBegin(std::format("resolve lean {}x{} src f{} p{} -> {:08X} f{}",
+                            rc.width, rc.height, source->format, pitch, rc.destBase, format));
+                        ScaledLeanDispatch(*source, *hosted, rc, r, shiftX, shiftY);
+                        if (fused)
+                        {
+                            // The 1x texture alone (flags 4: no guest memory), from the target as before.
+                            ResolveConstants fc = rc;
+                            fc.scaledWrite = 0;
+                            fc.hostWrite = 0;
+                            fc.flags |= 4u;
+                            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ResolvePipeline(false, source->scale));
+                            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_resolveLayout, 0, AddSharedParts(w, 6), w);
+                            vkCmdPushConstants(s_cmd, s_resolveLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, uint32_t(sizeof(ResolveConstants)), &fc);
+                            vkCmdDispatch(s_cmd, (rc.width + 7) / 8, (rc.height + 7) / 8, 1);
+                        }
+                        ResolveBarrier(0, 0, fused ? fused->guestStart : hosted->guestStart);
+                        if (fused)
+                            ResolveBarrier(0, 0, hosted->guestStart);
+                        ProfileWorkEnd(timed);
+                        ScaledLend L;
+                        L.texture = hosted;
+                        L.writes = writes;
+                        L.rangeBase = rangeBase;
+                        L.rangeBytes = rangeBytes;
+                        L.originX = r.x0;
+                        L.originY = r.y0;
+                        L.width = rc.width;
+                        L.height = rc.height;
+                        L.destBase = rc.destBase;
+                        L.destPitch = rc.destPitch;
+                        L.endian = rc.endian;
+                        L.hostX = hostX;
+                        L.hostY = hostY;
+                        L.scale = source->scale;
+                        L.fused = fused;
+                        L.texX = texX;
+                        L.texY = texY;
+                        s_scaledLends.push_back(L);
+                        s_leanCounts.lean++;
+                        LogOnce(0x4101, "lean scaled resolves: into the scaled texture alone, guest memory owed (the first: %ux%u to %08X)",
+                            rc.width, rc.height, rc.destBase);
+                    }
                     else
                     {
                         const bool timed = s_profiling && ProfileWorkBegin(std::format("resolve {}x{} src f{}{} p{} -> {:08X} f{}{}{}{}",
@@ -8951,6 +9697,28 @@ void main()
                         else
                             ResolveBarrier(rangeBase, rangeBytes, fused ? fused->guestStart : 0);
                         ProfileWorkEnd(timed);
+                        if (leanCandidate && s_leanVerify)
+                            ScaledLeanDispatch(*source, *hosted, rc, r, shiftX, shiftY, true);
+                        if (leanFront)
+                        {
+                            ScaledLend L;
+                            L.pool = true;
+                            L.writes = writes;
+                            L.rangeBase = rangeBase;
+                            L.rangeBytes = rangeBytes;
+                            L.originX = r.x0;
+                            L.originY = r.y0;
+                            L.width = rc.width;
+                            L.height = rc.height;
+                            L.destBase = rc.destBase;
+                            L.destPitch = rc.destPitch;
+                            L.endian = rc.endian;
+                            L.scale = source->scale;
+                            s_scaledLends.push_back(L);
+                            s_leanCounts.lean++;
+                            LogOnce(0x4105, "lean front buffer resolves: into the scaled memory alone, guest memory owed (the first: %ux%u to %08X)",
+                                rc.width, rc.height, rc.destBase);
+                        }
                         if (defer)
                         {
                             // NFSMW_SHADOW_VERIFY: the resolve ran (guest memory and
@@ -8993,6 +9761,8 @@ void main()
                         s_lends.back().written = written;
                     if (lowThis)
                         s_lowLends.back().written = written;
+                    if (lean || leanFront)
+                        s_scaledLends.back().written = written;
                     if (directShadowResolve && !(s_exp & 2))
                     {
                         uint64_t writeSequence = writewatch::WriteSequence(rangeBase, rangeBytes);
@@ -9077,7 +9847,7 @@ void main()
                             s_scaled.pageSeq[q] = writewatch::WriteSequence(q << 12, 4096);
                     }
                     // (Deferred: when its guest part runs, see RunLend, LowGuestRun.)
-                    if ((!defer || s_shadowVerify) && !lowThis)
+                    if ((!defer || s_shadowVerify) && !lowThis && !lean && !leanFront)
                     {
                         GuardGpu(rangeBase, rangeBytes, true, "resolve");
                         writewatch::MarkGpuOwned(rangeBase, rangeBytes);
@@ -13776,6 +14546,15 @@ void main()
         }
         bool scaled = pc.tiled && !showTexture[0] && s_scaled.enabled && s_scaled.scale.Exact(width, height) &&
             ScaledRangeValid(pc.base, frontBytes);
+        if (s_logDrawsNow)
+            fprintf(stderr, "[draws] PRESENT %08X+%u %ux%u %s%s\n", pc.base, frontBytes, width, height, scaled ? "scaled" : "1x",
+                between != 0.0f ? " in-between" : "");
+        // A lean front buffer resolve's guest part (see s_leanFronts): presented from the scaled memory, the next
+        // ones may owe it; at 1x it runs first.
+        if (scaled && !showTexture[0])
+            LeanFrontNote(pc.base);
+        else if (!showTexture[0])
+            ScaledGuestRead(pc.base, frontBytes);
         uint32_t outW = scaled ? s_scaled.scale.x.Size(width) : width, outH = scaled ? s_scaled.scale.y.Size(height) : height;
         const bool b = between != 0.0f;
         Image& front = scaled ? (b ? s_frontBetweenScaled : s_frontScaled) : (b ? s_frontBetween : s_front);
@@ -14077,6 +14856,18 @@ void main()
                         (unsigned long long)s_lowCounts.cpuDropped);
                 }
             }
+            if (s_leanVerifyRuns && s_leanVerifyCounts && s_frame % 600 == 0)
+                fprintf(stderr, "[renderer] lean scaled resolves: verify: %llu resolves, %u texels compared, %u differ (last %08X stored, %08X lean)\n",
+                    (unsigned long long)s_leanVerifyRuns, s_leanVerifyCounts[0], s_leanVerifyCounts[1], s_leanVerifyCounts[2], s_leanVerifyCounts[3]);
+            if (s_leanCounts.lean && s_frame % 1200 == 0)
+            {
+                size_t owed = 0;
+                for (const ScaledLend& L : s_scaledLends)
+                    owed += L.guestOwed;
+                fprintf(stderr, "[renderer] lean scaled resolves: %llu, %llu guest parts run, %llu superseded, %zu owed, %llu lost, %llu dropped for a CPU write\n",
+                    (unsigned long long)s_leanCounts.lean, (unsigned long long)s_leanCounts.guestRuns, (unsigned long long)s_leanCounts.superseded,
+                    owed, (unsigned long long)s_leanCounts.lost, (unsigned long long)s_leanCounts.cpuDropped);
+            }
             s_lowPhase = low;
             s_lowGradeDrawn = false;
         }
@@ -14280,12 +15071,15 @@ void main()
         // NFSMW_LOG_DRAWS=<seconds>: the first frame after that time.
         static const double logDrawsSec = [] { const char* v = std::getenv("NFSMW_LOG_DRAWS"); return v ? std::atof(v) : -1.0; }();
         static const auto launch = std::chrono::steady_clock::now();
-        static bool loggedDraws = false;
+        // NFSMW_LOG_DRAWS_FRAMES=<n>: that many frames in a row (default 1), with each resolve, texture load and
+        // present between the draws ([draws] RESOLVE/LOAD/PRESENT: who reads what a resolve wrote).
+        static const int logDrawsFrames = [] { const char* v = std::getenv("NFSMW_LOG_DRAWS_FRAMES"); return v ? std::max(1, std::atoi(v)) : 1; }();
+        static int loggedDraws = 0;
         s_logDrawsNow = false;
-        if (logDrawsSec >= 0 && !loggedDraws &&
+        if (logDrawsSec >= 0 && loggedDraws < logDrawsFrames &&
             std::chrono::duration<double>(std::chrono::steady_clock::now() - launch).count() >= logDrawsSec)
         {
-            loggedDraws = true;
+            loggedDraws++;
             s_logDrawsNow = true;
             fprintf(stderr, "[draws] frame %llu\n", (unsigned long long)frame);
         }
