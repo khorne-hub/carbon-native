@@ -84,6 +84,11 @@ namespace port
         int gameShadows = 2, gameReflections = 2, gameMotionBlur = 1, gameBloom = 1, gameParticles = 2;
         int gameWorldDetail = 3;      // 0 very low, 1 low, 2 medium, 3 the game's (kWorldDetailPixels)
         int gameCarReflections = 3;   // 0 a face every 2 frames, 1 a face a frame, 2 two faces a frame, 3 all six (the game's)
+        // Original reflections as on the console (nfsc-gpu4, the owner's call of 2026-11-25: on by default): at 45+
+        // real pictures a second, three of the six faces each picture, so each face is drawn 30 times a second, as
+        // the 360 drew it (the game runs at 30 there). Only with Original; Medium/Low/Minimal are their own.
+        bool gameCarReflectionsConsole = true;
+        bool carReflectionsConsoleApplied = false;  // installs from before: turned on once
         bool gameRoadReflection = true;
         bool lowEndDetailApplied = false; // the low-end mode's one-time choice of these (LowEndDetailDefaults)
         bool lowEndSmallMaliApplied = false;  // the same, once more on 1-2 core Malis (the cars' cube at a face a frame)

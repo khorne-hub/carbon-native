@@ -648,12 +648,27 @@ namespace port
                       "objects a frame. Original: as on the console. Low looks almost the same and helps weak phones a lot. "
                       "Applies at once."));
                 Choice(L("Reflejos de los autos", "Car reflections"), &P().gameCarReflections, es ? carRefl : carReflEn, 4,
-                    L("Cuántas caras del cubo de reflejos de los autos dibuja el juego por cuadro: Originales las 6, Medios 2, "
-                      "Bajos 1, Mínimos 1 cada 2 cuadros. Las demás guardan su última imagen: los reflejos se actualizan más "
-                      "despacio, casi no se nota. Se aplica al instante.",
-                      "How many faces of the cars' reflection cube the game draws a frame: Original all 6, Medium 2, Low 1, "
-                      "Minimal 1 every 2 frames. The others keep their last picture: reflections update more slowly, hardly "
-                      "noticeable. Applies at once."));
+                    L("Cuántas caras del cubo de reflejos de los autos dibuja el juego por cuadro: Originales las 6 (o 3, "
+                      "como la consola: ver abajo), Medios 2, Bajos 1, Mínimos 1 cada 2 cuadros. Las demás guardan su última "
+                      "imagen: los reflejos se actualizan más despacio, casi no se nota. Se aplica al instante.",
+                      "How many faces of the cars' reflection cube the game draws a frame: Original all 6 (or 3, as on the "
+                      "console: see below), Medium 2, Low 1, Minimal 1 every 2 frames. The others keep their last picture: "
+                      "reflections update more slowly, hardly noticeable. Applies at once."));
+                {
+                    int console = P().gameCarReflectionsConsole ? 1 : 0;
+                    ImGui::BeginDisabled(P().gameCarReflections != 3);
+                    if (Choice(L("Reflejos como la consola", "Reflections as on the console"), &console, es ? onOff : onOffEn, 2,
+                            L("Con Reflejos Originales: el juego dibuja 3 de las 6 caras del cubo en cada cuadro, así cada cara se "
+                              "renueva 30 veces por segundo, como en la Xbox 360 (allá el juego va a 30). La misma imagen; la GPU "
+                              "trabaja menos (en el Galaxy a 120 FPS: ~6 FPS más). Solo a 45 FPS o más. No: las 6 caras en cada "
+                              "cuadro. Se aplica al instante.",
+                              "With Original reflections: the game draws 3 of the cube's 6 faces each frame, so each face is renewed "
+                              "30 times a second, as on the Xbox 360 (the game runs at 30 there). The same picture; the GPU works "
+                              "less (on the Galaxy at 120 FPS: ~6 FPS more). Only at 45 FPS or more. Off: all 6 faces every frame. "
+                              "Applies at once.")))
+                        P().gameCarReflectionsConsole = console != 0;
+                    ImGui::EndDisabled();
+                }
                 int road = P().gameRoadReflection ? 1 : 0;
                 if (Choice(L("Reflejo del piso", "Road reflection"), &road, es ? onOff : onOffEn, 2,
                         L("El reflejo de la ciudad y las luces en el asfalto mojado. Se aplica al instante.",

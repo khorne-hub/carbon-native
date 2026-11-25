@@ -32,6 +32,7 @@
 #include <stdafx.h>
 #include <kernel/function.h>
 #include <game/hfr.h>
+#include <gpu/command_processor.h>
 
 #ifdef __ANDROID__
 #include <port/port_settings.h>
@@ -205,6 +206,18 @@ namespace
         s_pmsWritten[view] = want;
     }
 
+    // Original reflections as on the console (Prefs::gameCarReflectionsConsole, nfsc-gpu4): three faces a real
+    // picture at 45+ of them a second, each face 30 times a second at 60 (the 360's own rate: the game runs at 30
+    // there). Galaxy S25 Ultra at 120 in the city: GPU -0.9 ms a picture, +6 FPS shown. NFSC_ENV_HALF=0|1 overrides
+    // the option; =alt: on in odd 120-frame windows (A/B).
+    const int s_envHalf = [] {
+        const char* v = std::getenv("NFSC_ENV_HALF");
+        return !v ? -1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+    }();
+    // The real pictures' interval, smoothed (ms): the split only at 45+ a second (at 30 each face would be renewed
+    // less often than on the console).
+    float s_realInterval = 33.3f;
+
     bool EnvFaceThisFrame(uint32_t face, int level)
     {
         switch (level)
@@ -212,6 +225,7 @@ namespace
         case 0: return s_realFrame % 12 == face * 2;      // a face every 2 frames: the cube in 12
         case 1: return s_realFrame % 6 == face;           // a face a frame: in 6
         case 2: return s_realFrame % 3 == face / 2;       // two a frame: in 3
+        case 3: return s_realFrame % 2 == face % 2;       // three a frame: in 2 (NFSC_ENV_HALF)
         default: return true;                         // the game's: all six
         }
     }
@@ -303,7 +317,8 @@ namespace
             if (!between)
                 envWhole--;
         }
-        else if (env < 3)
+        else if (env < 3 || (env == 3 && !between && s_realInterval < 1000.0f / 45.0f &&
+                     (s_envHalf == 1 || (s_envHalf == 2 && gpu::FrameCount() / 120 % 2 == 1) || (s_envHalf < 0 && p.gameCarReflectionsConsole))))
             for (uint32_t f = 0; f < 6; f++)
                 if (!EnvFaceThisFrame(f, env))
                     leaveOut(kEnvFirst + f);
@@ -312,7 +327,14 @@ namespace
         if (!s_mirrorGame)
             leaveOut(kRvm);
         if (!between)
+        {
             s_realFrame++;
+            static auto last = std::chrono::steady_clock::now();
+            const auto now = std::chrono::steady_clock::now();
+            const float ms = std::chrono::duration<float, std::milli>(now - last).count();
+            last = now;
+            s_realInterval += (std::min(ms, 200.0f) - s_realInterval) * 0.05f;
+        }
         return mask;
     }
 
