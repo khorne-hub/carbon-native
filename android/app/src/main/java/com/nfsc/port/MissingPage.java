@@ -301,6 +301,7 @@ final class MissingPage extends FrameLayout {
 
     /** Both there: PLAY (the game also starts by itself after an import). */
     void ready() {
+        secondary(importIso);
         title.setText(Look.L("Todo listo", "All set").toUpperCase(java.util.Locale.ROOT));
         build.setVisibility(View.GONE);
         cancel.setVisibility(View.GONE);
@@ -309,8 +310,16 @@ final class MissingPage extends FrameLayout {
         play.requestFocus();
     }
 
+    /** IMPORTAR JUEGO once the game's files are in: an ordinary button (the main one is what comes next). */
+    void secondary(Button b) {
+        Button look = Look.button(getContext(), "", false, false);
+        b.setBackground(look.getBackground());
+        b.setTextColor(look.getTextColors());
+    }
+
     /** The game's files are there and the code isn't (or is from another version of the app): ARMAR EL CÓDIGO first. */
     void canBuild(boolean update) {
+        secondary(importIso);
         build.setText((update ? Look.L("Actualizar el código", "Update the code") : Look.L("Armar el código", "Build the code"))
                 .toUpperCase(java.util.Locale.ROOT));
         build.setVisibility(View.VISIBLE);
