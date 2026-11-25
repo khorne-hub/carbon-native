@@ -201,11 +201,51 @@ namespace
         }
     }
 
+    // The cars' models by size on screen (CarRenderInfo::Render, as Most Wanted's decomp has it: a car's body and
+    // tires step down a LOD, to the simplest, for each threshold its size in pixels is below; culling is PixelMinSize's):
+    // the racing cars' thresholds at 0x8205DBF0 {120, 25, 20, 10, 0} and the traffic's at 0x8205DC08 {80, 40, 20,
+    // 10, 0}, read-only data the game only reads. With the world detail Low / Very low they're raised (x1.5 / x2.5;
+    // NFSC_CAR_LOD=<factor> overrides): cars that look the same at the 3D resolution take their simpler models
+    // sooner, with fewer draws. The racing cars' first one stays: the player's car (~300 px behind it) keeps its
+    // whole model. Checked against the game's values first; anything else: left alone.
+    constexpr uint32_t kCarLod = 0x8205DBF0, kTrafficLod = 0x8205DC08;
+    void ApplyCarLod(uint8_t* base, int world)
+    {
+        static const float kGame[2][4] = { { 120.0f, 25.0f, 20.0f, 10.0f }, { 80.0f, 40.0f, 20.0f, 10.0f } };
+        static const float envFactor = [] { const char* v = std::getenv("NFSC_CAR_LOD"); return v ? float(std::atof(v)) : 0.0f; }();
+        static int state = 0;  // 0 unchecked, 1 the game's values, -1 not them (off)
+        static float applied = 1.0f;
+        auto load = [&](uint32_t a) { const uint32_t w = PPC_LOAD_U32(a); float f; std::memcpy(&f, &w, 4); return f; };
+        auto store = [&](uint32_t a, float f) { uint32_t w; std::memcpy(&w, &f, 4); PPC_STORE_U32(a, w); };
+        if (state == 0)
+        {
+            state = 1;
+            for (int t = 0; t < 2; t++)
+                for (int i = 0; i < 4; i++)
+                    if (load((t ? kTrafficLod : kCarLod) + i * 4) != kGame[t][i])
+                        state = -1;
+            fprintf(stderr, "[detail] cars' LOD thresholds %s\n", state > 0 ? "found" : "not the expected ones: left alone");
+        }
+        if (state < 0)
+            return;
+        const float factor = envFactor > 0.0f ? envFactor : world == 0 ? 2.5f : world == 1 ? 1.5f : 1.0f;
+        if (factor == applied)
+            return;
+        applied = factor;
+        for (int i = 0; i < 4; i++)
+        {
+            store(kCarLod + i * 4, i == 0 ? kGame[0][0] : kGame[0][i] * factor);
+            store(kTrafficLod + i * 4, kGame[1][i] * factor);
+        }
+        fprintf(stderr, "[detail] cars' LOD thresholds x%.2f\n", factor);
+    }
+
     // Returns the views left out this frame (bit per view id), to put back after the list is built.
     uint32_t ApplyDetail(uint8_t* base)
     {
         const port::Prefs& p = port::P();
         const int world = std::clamp(p.gameWorldDetail, 0, 3);
+        ApplyCarLod(base, world);
         for (uint32_t v : { kPlayer1, kPlayer2 })
             SetPixelMin(base, v, uint32_t(port::kWorldDetailPixels[world]));
         uint32_t mask = 0;

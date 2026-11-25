@@ -160,6 +160,14 @@ namespace video
 #endif
 
         VkCommandPool s_commandPool = VK_NULL_HANDLE;
+        // A region capture (CaptureRegion, RecordRegionCapture): its readback buffer.
+        struct RegionCapture
+        {
+            VkBuffer buffer = VK_NULL_HANDLE;
+            VkDeviceMemory memory = VK_NULL_HANDLE;
+            uint32_t width = 0, height = 0;
+            VkFormat format = VK_FORMAT_UNDEFINED;
+        };
         struct Frame
         {
             VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -172,6 +180,9 @@ namespace video
             VkImageView sourceView = VK_NULL_HANDLE;  // this frame's view of the presented image
             bool timed = false;                       // wrote its post-processing timestamps
             upscale::Pass pass = upscale::Pass::Bicubic;  // the pass it drew with (NFSMW_UPSCALE_AB)
+            // Region captures (CaptureRegion) recorded into this slot's commands: read back at the slot's next
+            // use, once its fence says they're done (waiting right after the present stalled the frames behind it).
+            std::vector<std::pair<RegionCapture, std::promise<CapturedFrame>>> pendingRegions;
         } s_frames[FRAMES_IN_FLIGHT];
         // NFSMW_GPU_TIMING=1: 3 timestamps per frame slot around the
         // post-processing (before, after AA, after the scale and UI pass).
@@ -1548,13 +1559,6 @@ namespace video
         }
 
         // A copy of part of a rendered image on its way to the host.
-        struct RegionCapture
-        {
-            VkBuffer buffer = VK_NULL_HANDLE;
-            VkDeviceMemory memory = VK_NULL_HANDLE;
-            uint32_t width = 0, height = 0;
-            VkFormat format = VK_FORMAT_UNDEFINED;
-        };
 
         // Records a copy of `rect` of `image` (in `layout`, last written at
         // `stage` with `access`) into a host-visible buffer, and puts the
@@ -1610,7 +1614,9 @@ namespace video
             void* mapped = nullptr;
             if ((bgr || rgb) && vkMapMemory(s_device, c.memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS)
             {
-                const uint8_t* px = static_cast<const uint8_t*>(mapped);
+                // One bulk copy out first: the memory is uncached on phones, where byte reads cost ~35 ms a capture.
+                const std::vector<uint8_t> copy(static_cast<const uint8_t*>(mapped), static_cast<const uint8_t*>(mapped) + size_t(c.width) * c.height * 4);
+                const uint8_t* px = copy.data();
                 frame.width = c.width;
                 frame.height = c.height;
                 frame.rgb.resize(size_t(c.width) * c.height * 3);
@@ -5574,6 +5580,9 @@ void main()
 
         Frame& f = s_frames[s_frameIndex];
         vkWaitForFences(s_device, 1, &f.inFlight, VK_TRUE, UINT64_MAX);
+        for (auto& [capture, promise] : f.pendingRegions)
+            promise.set_value(FinishRegionCapture(capture));
+        f.pendingRegions.clear();
         ReadHdrAverage();
         if (s_swapHdr)
         {
@@ -5829,6 +5838,9 @@ void main()
                 vci.image = source;
                 vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
                 vci.format = gpuImage ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;  // the renderer's front image / s_source
+                // (Opaque: the renderer's front image may hold the game's alpha, straight from its resolve.)
+                if (gpuImage)
+                    vci.components.a = VK_COMPONENT_SWIZZLE_ONE;
                 vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
                 vkCreateImageView(s_device, &vci, nullptr, &f.sourceView);
                 scaleInput = f.sourceView;
@@ -6458,18 +6470,12 @@ void main()
         }
         if (!regions.empty())
         {
-            bool waited = false;
             for (size_t i = 0; i < regions.size(); i++)
             {
-                CapturedFrame frame;
                 if (i < regionCaptures.size() && regionCaptures[i].buffer)
-                {
-                    if (!waited)
-                        vkWaitForFences(s_device, 1, &f.inFlight, VK_TRUE, UINT64_MAX);
-                    waited = true;
-                    frame = FinishRegionCapture(regionCaptures[i]);
-                }
-                regions[i].promise.set_value(std::move(frame));
+                    f.pendingRegions.emplace_back(regionCaptures[i], std::move(regions[i].promise));
+                else
+                    regions[i].promise.set_value(CapturedFrame{});
             }
         }
         if (captureBuffer)

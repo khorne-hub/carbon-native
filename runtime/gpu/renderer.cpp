@@ -2901,6 +2901,17 @@ namespace gpu::renderer
         struct RenderTarget* s_lowGradeTarget = nullptr;  // the low target the grade drew into
         Rect s_lowGradeRect{};                     // and where (guest pixels)
         uint64_t s_lowFrames = 0, s_lowGradeFrames = 0;  // frames drawn low, and of those switched by the grade
+        // After a low grade, the 1x target it is carried into (the HUD's, then the front buffer's resolve) as 8-bit
+        // colour instead of the 7e3 format's 16-bit floats: the picture is graded by then (0..1), and the carry,
+        // the HUD's pass (loaded and stored whole) and the resolve move half the bytes (1280x720: 3.7 MB each
+        // instead of 7.4). A target of its own (GetTarget's key bit 33), this frame only (s_ldrAfterGrade).
+        // NFSMW_LDR_HUD=0: as before; =alt: in odd 120-frame windows only. Not with an HDR swapchain.
+        const int s_ldrHudMode = [] {
+            const char* v = std::getenv("NFSMW_LDR_HUD");
+            return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
+        }();
+        bool s_ldrAfterGrade = false;
+        uint32_t s_ldrBase = 0;
         // The front end's 3D scenes too (the main menu's garage, the car lots: ~1,200 draws of cars with their
         // reflections, 9-11 fps at 1x on a Moto g06): a frame starts low there when the two frames before it had
         // the colour grade (a 3D scene under the menus); the grade ends the low part as in a race, and the game's
@@ -3186,7 +3197,8 @@ namespace gpu::renderer
 #endif
         // A new target, at the current scale if its pitch is a scaled one,
         // cleared to zero (new EDRAM contents).
-        std::unique_ptr<RenderTarget> CreateTarget(uint32_t base, uint32_t format, bool depth, uint32_t pitch, bool wide, bool low = false)
+        std::unique_ptr<RenderTarget> CreateTarget(uint32_t base, uint32_t format, bool depth, uint32_t pitch, bool wide, bool low = false,
+            bool ldr = false)
         {
             // Height: whatever fits in EDRAM (2048 tiles of 80x16 32-bit
             // samples) from this base, capped at the 2048-line maximum.
@@ -3213,7 +3225,7 @@ namespace gpu::renderer
             // has room for its last host column.)
             rt->width = rt->scale.x.Size(rt->guestWidth);
             rt->height = rt->scale.y.Size(rt->guestHeight);
-            rt->vkFormat = depth ? VK_FORMAT_D32_SFLOAT_S8_UINT : ColorFormat(format);
+            rt->vkFormat = depth ? VK_FORMAT_D32_SFLOAT_S8_UINT : ldr ? VK_FORMAT_R8G8B8A8_UNORM : ColorFormat(format);
             VkFormatProperties fp;
             vkGetPhysicalDeviceFormatProperties(s_vk->physical, rt->vkFormat, &fp);
             rt->blendable = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
@@ -3262,7 +3274,7 @@ namespace gpu::renderer
             FullBarrier();
 
             fprintf(stderr, "[renderer] EDRAM target: base %u %s format %u pitch %u -> %ux%u%s%s\n",
-                base, depth ? "depth" : "color", format, pitch, rt->guestWidth, rt->guestHeight, low ? " (3D resolution)" : "",
+                base, depth ? "depth" : "color", format, pitch, rt->guestWidth, rt->guestHeight, low ? " (3D resolution)" : ldr ? " (8-bit, after the grade)" : "",
                 !rt->scale.IsOne() ? std::format(" (host {}x{})", rt->width, rt->height).c_str() : "");
             return rt;
         }
@@ -3296,15 +3308,18 @@ namespace gpu::renderer
             // The 3D resolution's part of a racing frame: the scene's targets of their own (s_lowPhase).
             const bool low = s_lowPhase && ScaledTarget(pitch, wide, depth) && !(depth && pitch == 1600);
             key |= uint64_t(low) << 32;
+            const bool ldr = s_ldrAfterGrade && !low && !depth && !wide && base == s_ldrBase && pitch == 1280 &&
+                format == uint32_t(xenos::ColorRenderTargetFormat::k_2_10_10_10_FLOAT);
+            key |= uint64_t(ldr) << 33;
 #else
-            const bool low = false;
+            const bool low = false, ldr = false;
 #endif
             RecentTarget& hit = s_recentTargets[(key ^ (key >> 12) ^ (key >> 17)) & 15];
             if (hit.key == key)
                 return hit.target;
             auto& slot = s_targets[key];
             if (!slot)
-                slot = CreateTarget(base, format, depth, pitch, wide, low);
+                slot = CreateTarget(base, format, depth, pitch, wide, low, ldr);
             hit = { key, slot.get() };
             return slot.get();
         }
@@ -7245,9 +7260,11 @@ void main()
         }
 
         void LowGuestRead(uint32_t base, uint32_t size);
+        void FrontGuestRead(uint32_t base, uint32_t size);
         void LendGuestRead(uint32_t base, uint32_t size)
         {
             LowGuestRead(base, size);
+            FrontGuestRead(base, size);
             if (s_lends.empty() || size == 0)
                 return;
             base &= 0x1FFFFFFF;
@@ -7699,6 +7716,219 @@ void main()
             fprintf(stderr, "[renderer] 3D resolution: a %ux%u copy of the %ux%u texture at %08X (format %d)\n", low.width, low.height,
                 t.width, t.height, t.guestStart, int(t.format));
             return true;
+        }
+
+        // ---------------------------------------------------------------
+        // The front buffer straight to the presenter (Android port).
+        //
+        // A frame ended with the resolve of its 1280x720 target into the
+        // front buffer (~2.3 ms on a Mali-G52, writing guest memory) and
+        // PresentFrontBuffer untiling that memory back into the presenter's
+        // image (~3 ms). Now that resolve stores its texels into an image of
+        // that front buffer's own (FrontDirect, one a base), which the
+        // presenter shows; guest memory is owed and written from that image
+        // only if something reads it (a texture load, an overlapping resolve,
+        // a present that can't use the image), or superseded by the next
+        // resolve of that buffer, as LowLend. Only a whole 1x 32-bit resolve
+        // to a front buffer presented before, with the present's format
+        // (8_8_8_8), endianness and pitch, its colour swizzle plain, without
+        // in-between pictures (Smooth Motion) lately, scaled memory or HDR.
+        // The image holds the resolve's words (as an R32_UINT view): the
+        // guest part from it is the resolve's exactly. Not covered: the CPU
+        // reading that memory (never seen), as with LowLend.
+        // NFSMW_FRONT_DIRECT=0: as before; =alt: in odd 120-frame windows only.
+        struct FrontKnown { uint32_t base = 0, pitch = 0, width = 0, height = 0, endian = 0; uint64_t frame = 0; bool eligible = false, swapRB = false; };
+        struct FrontDirect
+        {
+            uint32_t base = 0, width = 0, height = 0;
+            Image image;
+            VkImageView storeView = VK_NULL_HANDLE;  // R32_UINT: the resolve stores into it
+            uint64_t written = 0;  // the direct resolve's write sequence (0: the image isn't this memory's)
+            uint64_t frame = 0;    // when it was last resolved into or presented
+            bool owed = false;     // guest memory not written yet
+            bool swapRB = false;   // red and blue swapped in the image (the present's swizzle is BGR, Carbon's)
+            ResolveConstants rc{}; // the guest part, from the image
+            gpu::shadow_lend::WriteSet writes;
+            uint32_t rangeBase = 0, rangeBytes = 0;
+        };
+        constexpr uint32_t kFrontSlots = 4;
+        FrontKnown s_frontKnown[kFrontSlots];
+        FrontDirect s_frontDirect[kFrontSlots];
+        uint64_t s_frontBetweenFrame = 0;  // the last in-between picture's frame (0: none)
+        struct FrontCounts { uint64_t direct, presented, guestRuns, superseded, cpuDropped, untiled; } s_frontCounts{};
+        const int s_frontDirectMode = [] {
+            const char* v = std::getenv("NFSMW_FRONT_DIRECT");
+#ifdef __ANDROID__
+            return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
+#else
+            return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+#endif
+        }();
+        bool FrontDirectOn() { return s_frontDirectMode == 1 || (s_frontDirectMode == 2 && s_frame / 120 % 2 == 1); }
+
+        FrontDirect* FrontDirectAt(uint32_t base)
+        {
+            for (FrontDirect& d : s_frontDirect)
+                if (d.image.image && d.base == base)
+                    return &d;
+            return nullptr;
+        }
+
+        void FrontGuestRun(FrontDirect& d)
+        {
+            if (!d.owed)
+                return;
+            d.owed = false;
+            if (writewatch::WrittenSince(d.rangeBase, d.rangeBytes, d.written))
+            {
+                LogOnce((0x3Bull << 56) | d.rangeBase, "front buffer %08X: the CPU wrote its memory since its direct resolve: its guest part dropped",
+                    d.base);
+                s_frontCounts.cpuDropped++;
+                return;
+            }
+            EndPass();
+            Begin();
+            VkDescriptorImageInfo ii{ VK_NULL_HANDLE, d.image.view, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo ti{ VK_NULL_HANDLE, s_dummyStorage.view, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo hi{ VK_NULL_HANDLE, s_dummyStorage.view, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorBufferInfo pool = DummyStorage(s_scaled.pool);
+            VkDescriptorBufferInfo table = DummyStorage(s_scaled.table);
+            VkWriteDescriptorSet w[9]{};
+            w[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &s_sharedInfo[0], nullptr };
+            w[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii, nullptr, nullptr };
+            w[2] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &pool, nullptr };
+            w[3] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &table, nullptr };
+            w[4] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ti, nullptr, nullptr };
+            w[5] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 5, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hi, nullptr, nullptr };
+            s_stateEpoch++;
+            const bool timed = s_profiling && ProfileWorkBegin(std::format("front guest {}x{} -> {:08X}", d.rc.width, d.rc.height, d.rc.destBase));
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ResolvePipeline(false, gpu::RenderScale{}));
+            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_resolveLayout, 0, AddSharedParts(w, 6), w);
+            vkCmdPushConstants(s_cmd, s_resolveLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, s_resolvePush, &d.rc);
+            vkCmdDispatch(s_cmd, (d.rc.flags & 8u) ? (d.rc.width + 31) / 32 : (d.rc.width + 7) / 8, (d.rc.height + 7) / 8, 1);
+            ResolveBarrier(d.rangeBase, d.rangeBytes, 0);
+            ProfileWorkEnd(timed);
+            GuardGpu(d.rangeBase, d.rangeBytes, true, "resolve");
+            writewatch::MarkGpuOwned(d.rangeBase, d.rangeBytes);
+            s_frontCounts.guestRuns++;
+            LogOnce(0x3C00, "front buffer straight to the presenter: a guest part ran (the first: %ux%u to %08X)", d.rc.width, d.rc.height,
+                d.rc.destBase);
+        }
+
+        // Guest memory [base, base + size) about to be read: an owed front buffer there is written first.
+        void FrontGuestRead(uint32_t base, uint32_t size)
+        {
+            if (size == 0)
+                return;
+            base &= 0x1FFFFFFF;
+            for (FrontDirect& d : s_frontDirect)
+                if (d.owed && uint64_t(base) < uint64_t(d.rangeBase) + d.rangeBytes && uint64_t(d.rangeBase) < uint64_t(base) + size)
+                    FrontGuestRun(d);
+        }
+
+        // A resolve about to write `next`: an owed front buffer it rewrites
+        // all (the same resolve, the next time) is superseded; any other
+        // overlap runs it first.
+        void FrontResolveOverlap(const gpu::shadow_lend::WriteSet& next, uint32_t nextBase, uint32_t nextBytes)
+        {
+            for (FrontDirect& d : s_frontDirect)
+            {
+                if (!d.owed || uint64_t(nextBase) >= uint64_t(d.rangeBase) + d.rangeBytes || uint64_t(d.rangeBase) >= uint64_t(nextBase) + nextBytes)
+                    continue;
+                if (d.writes == next)
+                {
+                    d.owed = false;
+                    s_frontCounts.superseded++;
+                }
+                else
+                    FrontGuestRun(d);
+            }
+        }
+
+        void DestroyFrontDirect(FrontDirect& d)
+        {
+            FrontGuestRun(d);
+            Flush();
+            if (d.image.image)
+                video::ReleaseFrontImage(d.image.image);
+            DrainRecorder(); video::WaitGpuIdle();
+            if (d.storeView)
+                DestroyView(s_dev, d.storeView, nullptr);
+            d.storeView = VK_NULL_HANDLE;
+            if (d.image.image)
+                DestroyImage(d.image);
+            d = FrontDirect{};
+        }
+
+        // At each present: the front buffer's layout, and an image of its own
+        // ready for the next resolve of it when it qualifies (see above).
+        void FrontNote(uint32_t base, uint32_t pitch, uint32_t width, uint32_t height, uint32_t endian, bool eligible, bool swapRB)
+        {
+            FrontKnown* k = nullptr;
+            for (FrontKnown& e : s_frontKnown)
+                if (e.base == base && e.frame)
+                    k = &e;
+            if (!k)
+            {
+                k = &s_frontKnown[0];
+                for (FrontKnown& e : s_frontKnown)
+                    if (e.frame < k->frame)
+                        k = &e;
+            }
+            *k = FrontKnown{ base, pitch, width, height, endian, s_frame + 1, eligible, swapRB };
+            if (!eligible || s_frontDirectMode == 0)
+                return;
+            FrontDirect* d = FrontDirectAt(base);
+            if (d && (d->width != width || d->height != height))
+            {
+                DestroyFrontDirect(*d);
+                d = nullptr;
+            }
+            if (d)
+                return;
+            d = &s_frontDirect[0];
+            for (FrontDirect& e : s_frontDirect)
+                if (!e.image.image || e.frame < d->frame)
+                {
+                    d = &e;
+                    if (!e.image.image)
+                        break;
+                }
+            if (d->image.image)
+                DestroyFrontDirect(*d);
+            VkFormat formats[2] = { VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32_UINT };
+            VkImageFormatListCreateInfo list{ VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, nullptr, 2, formats };
+            VkImageViewUsageCreateInfo sampled{ VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr, VK_IMAGE_USAGE_SAMPLED_BIT };
+            d->image = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, { width, height, 1 }, 1,
+                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_VIEW_TYPE_2D,
+                VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 1, &list, &sampled, true);
+            if (!d->image.image)
+            {
+                *d = FrontDirect{};
+                LogOnce(0x3D00, "front buffer straight to the presenter: no image for it (off)");
+                return;
+            }
+            VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+            vci.image = d->image.image;
+            vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vci.format = VK_FORMAT_R32_UINT;
+            vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            if (vkCreateImageView(s_dev, &vci, nullptr, &d->storeView) != VK_SUCCESS)
+            {
+                d->storeView = VK_NULL_HANDLE;
+                DestroyImage(d->image);
+                *d = FrontDirect{};
+                LogOnce(0x3D01, "front buffer straight to the presenter: no R32_UINT view (off)");
+                return;
+            }
+            Begin();
+            ToGeneral(d->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+            d->base = base;
+            d->width = width;
+            d->height = height;
+            d->frame = s_frame;
+            fprintf(stderr, "[renderer] front buffer %08X straight to the presenter: an image of its own %ux%u%s\n", base, width, height,
+                s_frontDirectMode == 2 ? " (NFSMW_FRONT_DIRECT=alt)" : "");
         }
 
         // Before a draw whose vertex shader fetches vertices or indices from
@@ -8827,6 +9057,26 @@ void main()
 #endif
                     // 3D resolution resolves owed there (see LowLend): superseded, or run first.
                     LowResolveOverlap(writes, rangeBase, rangeBytes, lowThis ? fused : nullptr);
+                    // An owed front buffer there (see FrontDirect): superseded, or run first. Then whether this one is
+                    // a front buffer's that goes straight to the presenter.
+                    FrontResolveOverlap(writes, rangeBase, rangeBytes);
+                    FrontDirect* frontDirect = nullptr;
+                    if (FrontDirectOn() && !depthSource && bl == 2 && format == uint32_t(xenos::TextureFormat::k_8_8_8_8) &&
+                        !destInfo.copy_dest_array && source->scale.IsOne() && !scaledWrite && !fused && !hosted && !lowThis &&
+                        !s_scaled.enabled && r.x0 == 0 && r.y0 == 0 && s_frame > s_frontBetweenFrame + 300
+#ifdef SB_GAME_CARBON
+                        && !s_hdrScene
+#endif
+                        )
+                        if (FrontDirect* d = FrontDirectAt(rc.destBase))
+                            for (const FrontKnown& k : s_frontKnown)
+                                if (k.eligible && k.base == rc.destBase && k.pitch == rc.destPitch && k.endian == rc.endian &&
+                                    rc.width >= k.width && rc.height >= k.height && d->width == k.width && d->height == k.height &&
+                                    s_frame < k.frame + 600)
+                                {
+                                    frontDirect = d;
+                                    d->swapRB = k.swapRB;
+                                }
                     // A 1x write into a texture whose low image is sampled: its own
                     // image first, unless this write covers all of it.
                     if (!lowThis && fused && fused->low && fused->low->active)
@@ -9011,6 +9261,53 @@ void main()
                         L.scale = source->scale;
                         s_lowLends.push_back(L);
                     }
+                    else if (frontDirect)
+                    {
+                        // Into the front buffer's own image alone (its words, as an R32_UINT view), guest memory owed.
+                        FrontDirect& d = *frontDirect;
+                        ResolveConstants fc = rc;
+                        // Into the image alone, four a thread (origin 0); red and blue swapped there when the present
+                        // shows them swapped (its swizzle), as its untile did.
+                        fc.flags = ((rc.flags & 1u) ^ (d.swapRB ? 1u : 0u)) | (rc.flags & 2u) | 4u | 8u;
+                        fc.texWrite = 1;
+                        fc.texEndian = rc.endian;  // the image holds the packed word before the endian swap
+                        fc.texConvert = 0;
+                        fc.texWidth = d.width;
+                        fc.texHeight = d.height;
+                        fc.texX = fc.texY = 0;
+                        VkDescriptorImageInfo fti{ VK_NULL_HANDLE, d.storeView, VK_IMAGE_LAYOUT_GENERAL };
+                        w[4] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1,
+                            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &fti, nullptr, nullptr };
+                        const bool timed = s_profiling && ProfileWorkBegin(std::format("resolve {}x{} src f{} p{} -> {:08X} f{} straight to the presenter",
+                            rc.width, rc.height, source->format, pitch, rc.destBase, format));
+                        vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ResolvePipeline(false, gpu::RenderScale{}));
+                        s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_resolveLayout, 0, AddSharedParts(w, 6), w);
+                        vkCmdPushConstants(s_cmd, s_resolveLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, s_resolvePush, &fc);
+                        vkCmdDispatch(s_cmd, (rc.width + 31) / 32, (rc.height + 7) / 8, 1);
+                        ResolveBarrier(0, 0, 0);
+                        ProfileWorkEnd(timed);
+                        // The guest part, owed: from the image, its words as they are (red/blue and the exponent are in them).
+                        d.rc = rc;
+                        d.rc.flags = 8u | (d.swapRB ? 1u : 0u);  // (swapped back)
+                        d.rc.expScale = 1.0f;
+                        d.rc.srcWidth = d.width;
+                        d.rc.srcHeight = d.height;
+                        d.rc.srcOriginX = d.rc.srcOriginY = 0;
+                        d.rc.srcGuestX = d.rc.srcGuestY = 0;
+                        d.rc.scaleX = d.rc.scaleY = 1;
+                        d.rc.denX = d.rc.denY = 1;
+                        d.rc.texWrite = 0;
+                        d.rc.scaledWrite = 0;
+                        d.rc.hostWrite = 0;
+                        d.writes = writes;
+                        d.rangeBase = rangeBase;
+                        d.rangeBytes = rangeBytes;
+                        d.owed = true;
+                        d.frame = s_frame;
+                        s_frontCounts.direct++;
+                        LogOnce(0x3E00, "front buffer straight to the presenter: the first direct resolve %ux%u to %08X", rc.width, rc.height,
+                            rc.destBase);
+                    }
                     else if (defer && !s_shadowVerify)
                     {
                         // (Nothing recorded.)
@@ -9070,6 +9367,8 @@ void main()
                         s_lends.back().written = written;
                     if (lowThis)
                         s_lowLends.back().written = written;
+                    if (frontDirect)
+                        frontDirect->written = written;
                     if (directShadowResolve && !(s_exp & 2))
                     {
                         uint64_t writeSequence = writewatch::WriteSequence(rangeBase, rangeBytes);
@@ -9154,7 +9453,7 @@ void main()
                             s_scaled.pageSeq[q] = writewatch::WriteSequence(q << 12, 4096);
                     }
                     // (Deferred: when its guest part runs, see RunLend, LowGuestRun.)
-                    if ((!defer || s_shadowVerify) && !lowThis)
+                    if ((!defer || s_shadowVerify) && !lowThis && !frontDirect)
                     {
                         GuardGpu(rangeBase, rangeBytes, true, "resolve");
                         writewatch::MarkGpuOwned(rangeBase, rangeBytes);
@@ -10192,6 +10491,21 @@ void main()
                 for (VkDeviceSize offset = 0; offset < kSharedSize; offset += 4096)
                     static_cast<volatile uint8_t*>(p)[offset] = 0;
             double prefaultMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prefaultStart).count();
+#ifdef __ANDROID__
+            // How fast the CPU copies into it (SyncShadow's memcpy of new pages): 8 MB once, before anything uses
+            // it (the zeros it leaves are never read). A streaming burst of new textures on a Moto g06 copied at
+            // ~105 MB/s ([hitch] copying 192 ms for 20 MB).
+            {
+                std::vector<uint8_t> src(8u << 20, 0x5A);
+                const auto t0 = std::chrono::steady_clock::now();
+                for (size_t o = 0; o < src.size(); o += 4096)
+                    memcpy(static_cast<uint8_t*>(p) + o, src.data() + o, 4096);
+                const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                memset(p, 0, src.size());
+                fprintf(stderr, "[renderer] guest memory copy: CPU writes it at %.0f MB/s (8 MB in 4 KB pages, %.1f ms)\n",
+                    8.0 / std::max(ms, 0.001) * 1000.0, ms);
+            }
+#endif
             writewatch::EnableShadow(static_cast<uint8_t*>(p));
             s_shadowMode = true;
             s_shadowInVram = (s_memProps.memoryTypes[c.type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
@@ -11600,6 +11914,16 @@ void main()
                         GetTarget(ci0.color_base, uint32_t(ci0.color_format), false, pitch) == s_lowGradeTarget
                     ? s_lowGradeTarget : nullptr;
                 s_lowPhase = false;
+                if (carry && (s_ldrHudMode == 1 || (s_ldrHudMode == 2 && s_frame / 120 % 2 == 1))
+#ifdef SB_GAME_CARBON
+                    && !s_hdrScene
+#endif
+                    )
+                {
+                    s_ldrAfterGrade = true;
+                    s_ldrBase = ci0.color_base;
+                    LogOnce(0x3F00, "3D resolution: after the grade, its 1x target as 8-bit colour (NFSMW_LDR_HUD=0: 16-bit floats)");
+                }
                 if (carry)
                     LowCarry(carry, GetTarget(ci0.color_base, uint32_t(ci0.color_format), false, pitch), s_lowGradeRect);
                 s_lowGradeDrawn = false;
@@ -13936,6 +14260,65 @@ void main()
             ScaledRangeValid(pc.base, frontBytes);
         uint32_t outW = scaled ? s_scaled.scale.x.Size(width) : width, outH = scaled ? s_scaled.scale.y.Size(height) : height;
         const bool b = between != 0.0f;
+        // Straight from the front buffer's own image when its resolve went there (see FrontDirect); else what it
+        // still owes runs first, for the untile below.
+        if (!showTexture[0])
+        {
+            if (b)
+                s_frontBetweenFrame = s_frame;
+            FrontDirect* d = FrontDirectAt(pc.base);
+            const bool current = d && d->written && d->owed && d->frame + 2 >= s_frame && !scaled && !b && pc.tiled &&
+                d->width == width && d->height == height && d->swapRB == ((pc.swizzle & 0x1FFu) == 0x00Au) &&
+                !writewatch::WrittenSince(d->rangeBase, d->rangeBytes, d->written);
+            if (current)
+            {
+                d->frame = s_frame;
+                s_frontCounts.presented++;
+                EndPass();
+                Begin();
+                FullBarrier();
+                const uint64_t frontSubmission = s_submissionCounter;
+                SubmitRecorded(7);  // the presenter's blit comes later in queue order
+                if (s_deferCmd)
+                {
+                    std::lock_guard lock(s_recMutex);
+                    s_recFront = frontSubmission;
+                }
+                video::SubmitFrontImage(d->image.image, width, height, width, height, between, shift, target, VK_NULL_HANDLE, VK_NULL_HANDLE);
+                if (g_eagerWrites)
+                {
+                    static uint64_t previousSwap = 0;
+                    uint64_t thisSwap = s_submissionCounter - 1;
+                    if (previousSwap)
+                    {
+                        CpWaitTimer wait(CP_WAIT_THROTTLE);
+                        std::unique_lock lock(s_submitMutex);
+                        s_submitCv.wait(lock, [] { return s_inFlight.empty() || s_submissions[s_inFlight.front()].number > previousSwap; });
+                    }
+                    previousSwap = thisSwap;
+                }
+                if (s_frontCounts.presented % 3600 == 1)
+                    fprintf(stderr, "[renderer] front buffer straight to the presenter: %llu direct resolves, %llu presented so, %llu untiled, "
+                        "%llu guest parts run, %llu superseded, %llu dropped for a CPU write\n", (unsigned long long)s_frontCounts.direct,
+                        (unsigned long long)s_frontCounts.presented, (unsigned long long)s_frontCounts.untiled,
+                        (unsigned long long)s_frontCounts.guestRuns, (unsigned long long)s_frontCounts.superseded,
+                        (unsigned long long)s_frontCounts.cpuDropped);
+                FrontNote(pc.base, pc.pitch, width, height, pc.endian, true, d->swapRB);
+                return true;
+            }
+            FrontGuestRead(pc.base, frontBytes);
+            s_frontCounts.untiled++;
+            // The next resolve of it may go straight to the presenter: 8_8_8_8 tiled, the colour swizzle RGB or BGR
+            // (Carbon's front buffers: A0A, BGR and alpha one).
+            const uint32_t rgb = pc.swizzle & 0x1FFu;
+            const bool eligible = pc.tiled && pc.format == uint32_t(xenos::TextureFormat::k_8_8_8_8) && (rgb == 0x088u || rgb == 0x00Au) &&
+                !scaled && !s_scaled.enabled
+#ifdef SB_GAME_CARBON
+                && !s_hdrScene
+#endif
+                ;
+            FrontNote(pc.base, pc.pitch, width, height, pc.endian, eligible, rgb == 0x00Au);
+        }
         Image& front = scaled ? (b ? s_frontBetweenScaled : s_frontScaled) : (b ? s_frontBetween : s_front);
         uint32_t& frontW = scaled ? (b ? s_frontBetweenScaledWidth : s_frontScaledWidth) : (b ? s_frontBetweenWidth : s_frontWidth);
         uint32_t& frontH = scaled ? (b ? s_frontBetweenScaledHeight : s_frontScaledHeight) : (b ? s_frontBetweenHeight : s_frontHeight);
@@ -14237,9 +14620,12 @@ void main()
             }
             s_lowPhase = low;
             s_lowGradeDrawn = false;
+            s_ldrAfterGrade = false;
         }
     }
 #endif
+
+    uint64_t FrameCount() { return s_frame; }
 
     void OnSwap(uint64_t frame)
     {
