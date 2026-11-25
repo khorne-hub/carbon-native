@@ -145,8 +145,10 @@ namespace writewatch
     }
 
     // Shadow mode: the renderer keeps its own GPU copy of physical memory
-    // (`shadow`, 512 MB, CPU-mapped) instead of importing guest memory.
-    void EnableShadow(uint8_t* shadow);
+    // (`shadow`, CPU-mapped) instead of importing guest memory: its first
+    // `bytes` (512 MB, or less where the copy stops below the runtime's own
+    // physical heap); nothing beyond them is copied or marked GPU-owned.
+    void EnableShadow(uint8_t* shadow, uint64_t bytes);
     // Any page of the range written by the CPU after `sequence` (Current())?
     // Coarse and cheap: true may still mean nothing to copy.
     bool RangeWrittenSince(uint32_t physical, uint32_t size, uint64_t sequence);

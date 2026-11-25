@@ -294,6 +294,14 @@ namespace gpu::renderer
 
         // Guest physical memory (512 MB), imported without a copy.
         constexpr VkDeviceSize kSharedSize = 512ull << 20;
+        // What of it the GPU's copy holds (shadow mode; imported: all of it).
+        // Android, one binding: up to the runtime's own physical heap at its
+        // top (448 MB: kernel objects, which the GPU never reads; every run
+        // logged so far reached 416 MB at most, the "GPU reaches" line): 64 MB
+        // less of memory that nothing else can use, on 4 GB phones where the
+        // system was swapping the game out and killing apps in the city.
+        // NFSMW_COPY_MB=<64-512> sets it (512: the whole of it).
+        VkDeviceSize s_sharedBytes = kSharedSize;
         VkBuffer s_shared = VK_NULL_HANDLE;
         VkDeviceMemory s_sharedMemory = VK_NULL_HANDLE;
         uint8_t* s_sharedHost = nullptr;
@@ -314,7 +322,7 @@ namespace gpu::renderer
         {
             for (uint32_t k = 0; k < 4; k++)
                 s_sharedInfo[k] = s_splitMemory ? VkDescriptorBufferInfo{ s_shared, k * kSharedPart, kSharedPart }
-                                                : VkDescriptorBufferInfo{ s_shared, 0, kSharedSize };
+                                                : VkDescriptorBufferInfo{ s_shared, 0, s_sharedBytes };
         }
 
         // A layout's bindings, plus (split) guest memory's other three
@@ -370,9 +378,24 @@ namespace gpu::renderer
         // Upload ring: draw constants, converted indices and texture staging.
         // One slot per in-flight submission, so a slot is reused only after
         // the GPU finished with it.
-        constexpr uint32_t kSlots = 12;
-        constexpr VkDeviceSize kSlotSize = 16ull << 20;
-        constexpr VkDeviceSize kRingSize = kSlots * kSlotSize;
+        // kSlots slots of 16 MB (192 MB); on a phone of less than 6 GB slots
+        // of 8 MB (96 MB: the Anbernic's race with 8 MB slots ran as fast, a
+        // few submissions a second more for a full slot); NFSMW_RING_SLOTS
+        // (2-12) and NFSMW_RING_SLOT_MB (4-16) set them (ReadRingSize, before
+        // the ring is made). NFSMW_LOG_LATENCY's [ring] line: how much of a
+        // slot submissions used, how many were in flight, and the memory.
+        constexpr uint32_t kSlots = 12;  // (at most: arrays by slot)
+        uint32_t s_slots = kSlots;
+        constexpr uint32_t kLowRamSlots = 12, kLowRamSlotMB = 8;  // (a phone of less than 6 GB: see ReadRingSize)
+        VkDeviceSize s_slotSize = 16ull << 20;
+        VkDeviceSize s_ringSize = kSlots * s_slotSize;
+        struct RingUse
+        {
+            uint32_t bySize[17] = {};  // submissions by MB of their slot used (16: 16 MB or more)
+            VkDeviceSize peak = 0;
+            uint32_t inFlightPeak = 0;
+        };
+        RingUse s_ringUse;
         VkBuffer s_ring = VK_NULL_HANDLE;
         VkDeviceMemory s_ringMemory = VK_NULL_HANDLE;
         uint8_t* s_ringHost = nullptr;
@@ -448,9 +471,23 @@ namespace gpu::renderer
         }
 
         const bool s_imagePool = [] { const char* v = std::getenv("NFSMW_IMAGE_POOL"); return !v || v[0] != '0'; }();
+        // Android, less than 6 GB of memory (a Moto g06: the system swapped the
+        // game out and killed apps in the city, with 64 MB blocks a quarter
+        // empty and a 64 MB spare on top): blocks of 32 MB, and a spare made
+        // only once the blocks of its type have less than half a block free,
+        // not whenever one is taken. NFSMW_LEAN_BLOCKS=0/1 overrides.
+        const bool s_leanBlocks = [] {
+            if (const char* v = std::getenv("NFSMW_LEAN_BLOCKS"))
+                return v[0] == '1';
+#ifdef __ANDROID__
+            return double(sysconf(_SC_PHYS_PAGES)) * double(sysconf(_SC_PAGESIZE)) < 6.0 * double(1ull << 30);
+#else
+            return false;
+#endif
+        }();
         const VkDeviceSize s_blockSize = [] {
             const char* v = std::getenv("NFSMW_IMAGE_BLOCK_MB");
-            return VkDeviceSize(v ? std::clamp(std::atoi(v), 16, 1024) : 64) << 20;
+            return VkDeviceSize(v ? std::clamp(std::atoi(v), 16, 1024) : s_leanBlocks ? 32 : 64) << 20;
         }();
         std::vector<std::unique_ptr<ImageBlock>> s_blocks;  // in use (command processor)
         // Empty blocks by memory type, the newest last, under s_spareMutex:
@@ -569,7 +606,7 @@ namespace gpu::renderer
                     memory = spares.back().memory;
                     spares.pop_back();
                 }
-                if (spares.empty())
+                if (spares.empty() && !s_leanBlocks)
                     s_spareWanted |= 1u << type;
             }
             s_spareCv.notify_one();
@@ -611,6 +648,26 @@ namespace gpu::renderer
             img.block = block;
             img.offset = offset;
             img.memory = block->memory;
+            if (s_leanBlocks)
+            {
+                // A spare once less than half a block is left free (the next block then comes from it).
+                VkDeviceSize free = 0;
+                for (auto& b : s_blocks)
+                    if (b->type == type)
+                        free += b->ranges.Size() - b->ranges.Used();
+                if (free < s_blockSize / 2)
+                {
+                    bool want;
+                    {
+                        std::lock_guard lock(s_spareMutex);
+                        want = s_spares[type].empty() && !(s_spareWanted & (1u << type));
+                        if (want)
+                            s_spareWanted |= 1u << type;
+                    }
+                    if (want)
+                        s_spareCv.notify_one();
+                }
+            }
             return true;
         }
 
@@ -1391,10 +1448,13 @@ namespace gpu::renderer
                 if (s_inFlight.empty())
                     s_emptyUs += std::chrono::duration<double, std::micro>(sub.submitted - s_emptySince).count();
                 s_inFlight.push_back(s_slot);
+                s_ringUse.bySize[std::min<VkDeviceSize>(16, s_ringOffset >> 20)]++;
+                s_ringUse.peak = std::max(s_ringUse.peak, s_ringOffset);
+                s_ringUse.inFlightPeak = std::max(s_ringUse.inFlightPeak, uint32_t(s_inFlight.size()));
                 timeline::Mark(timeline::Submit, s_slot | std::min<uint32_t>(uint32_t(sub.writes.size()), 0xFFFF) << 8 | uint32_t(why) << 24);
             }
             s_submitCv.notify_all();
-            s_slot = (s_slot + 1) % kSlots;
+            s_slot = (s_slot + 1) % s_slots;
             s_recording = false;
             s_submissionCounter++;
             s_stats.submits++;
@@ -1599,6 +1659,49 @@ namespace gpu::renderer
                                 s_submitWhy[4], s_submitWhy[5], s_submitWhy[6], s_submitWhy[7], s_submitWhy[8], s_submitWhy[9], writes,
                                 s_queueLockUs / 1000, s_queueSubmitUs / 1000);
                             s_queueLockUs = s_queueSubmitUs = 0;
+                            {
+                                static uint32_t ringSeconds = 0;
+                                if (++ringSeconds % 10 == 0)  // (every ~10 s)
+                                {
+                                    std::lock_guard lock(s_submitMutex);
+                                    RingUse& u = s_ringUse;
+                                    uint32_t total = 0, over[3] = {};
+                                    for (uint32_t m = 0; m <= 16; m++)
+                                    {
+                                        total += u.bySize[m];
+                                        over[0] += m >= 2 ? u.bySize[m] : 0;
+                                        over[1] += m >= 4 ? u.bySize[m] : 0;
+                                        over[2] += m >= 8 ? u.bySize[m] : 0;
+                                    }
+                                    // The process's memory and the system's (Linux): what the phone's memory pressure looks like.
+                                    std::string memText;
+#ifndef _WIN32
+                                    auto field = [](const char* path, const char* key) -> long {
+                                        char line[256];
+                                        long v = -1;
+                                        if (FILE* f = fopen(path, "r"))
+                                        {
+                                            const size_t n = strlen(key);
+                                            while (fgets(line, sizeof(line), f))
+                                                if (!strncmp(line, key, n))
+                                                {
+                                                    v = atol(line + n);
+                                                    break;
+                                                }
+                                            fclose(f);
+                                        }
+                                        return v;
+                                    };
+                                    memText = std::format(" | memory: process {} MB resident, {} MB swapped; system {} MB available",
+                                        field("/proc/self/status", "VmRSS:") >> 10, field("/proc/self/status", "VmSwap:") >> 10,
+                                        field("/proc/meminfo", "MemAvailable:") >> 10);
+#endif
+                                    fprintf(stderr, "[ring] %u submissions: slot used peak %llu KB, %u over 2 MB, %u over 4 MB, %u over 8 MB | "
+                                        "in flight peak %u of %u slots (%llu MB each)%s\n", total, (unsigned long long)(u.peak >> 10), over[0],
+                                        over[1], over[2], u.inFlightPeak, s_slots, (unsigned long long)(s_slotSize >> 20), memText.c_str());
+                                    u = RingUse{};
+                                }
+                            }
                             for (auto& w : s_submitWhy)
                                 w = 0;
                             sumUs = maxUs = 0;
@@ -1707,7 +1810,16 @@ namespace gpu::renderer
             if (!s_shadowMode || size == 0)
                 return;
             base &= 0x1FFFFFFF;
-            size = std::min<uint32_t>(size, uint32_t(kSharedSize) - base);
+            if (base >= s_sharedBytes)
+            {
+                static bool said = false;
+                if (!said)
+                    fprintf(stderr, "[gpu] guest memory at %08X is beyond the GPU's copy (%llu MB): not copied\n", base,
+                        (unsigned long long)(s_sharedBytes >> 20));
+                said = true;
+                return;
+            }
+            size = std::min<uint32_t>(size, uint32_t(s_sharedBytes) - base);
             if (base + size > s_gpuReachMax)
             {
                 if (((base + size) >> 24) != (s_gpuReachMax >> 24))
@@ -1939,18 +2051,18 @@ namespace gpu::renderer
         // on to the next slot). Returns ~0 if `size` can never fit.
         VkDeviceSize RingAllocate(VkDeviceSize size)
         {
-            if (size > kSlotSize)
+            if (size > s_slotSize)
                 return ~VkDeviceSize(0);
             Begin();
             VkDeviceSize offset = (s_ringOffset + 255) & ~VkDeviceSize(255);
-            if (offset + size > kSlotSize)
+            if (offset + size > s_slotSize)
             {
                 SubmitRecorded(1);
                 Begin();
                 offset = 0;
             }
             s_ringOffset = offset + size;
-            return VkDeviceSize(s_slot) * kSlotSize + offset;
+            return VkDeviceSize(s_slot) * s_slotSize + offset;
         }
 
         // ---------------------------------------------------------------
@@ -5955,7 +6067,7 @@ void main()
                         usedBefore != s_submissionCounter && !t.dropped && !t.storeView && !t.lend && !t.low &&
                         !ResolvePagesTouched(base, size) && !(mipSize && ResolvePagesTouched(mipBase, mipSize)) &&
                         // room in the slot's staging for all of it (a full ring submits, which a hoisted load can't)
-                        s_ringOffset + 8ull * (uint64_t(size) + mipSize) + (64u << 10) < kSlotSize;
+                        s_ringOffset + 8ull * (uint64_t(size) + mipSize) + (64u << 10) < s_slotSize;
                     const VkCommandBuffer mainCmd = s_cmd;
                     if (hoist)
                     {
@@ -6037,7 +6149,7 @@ void main()
                             zSlice, heightAligned3D };
                         if (volume && f.tiled)
                             uc.tiled = 2;
-                        VkDescriptorBufferInfo ring{ s_ring, 0, kRingSize };
+                        VkDescriptorBufferInfo ring{ s_ring, 0, s_ringSize };
                         VkWriteDescriptorSet w[5] = {
                             { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &s_sharedInfo[0], nullptr },
                             { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ring, nullptr },
@@ -6100,7 +6212,7 @@ void main()
                                 f.tiled ? mips.PitchBlocks(storage) : mips.RowBytes(storage), fi.bpbLog2,
                                 levelOffX, levelOffY, lbw, lbh, uint32_t(f.endianness), fi.convert, uint32_t(staging / 4), levelRowWords,
                                 0, 0 };
-                            VkDescriptorBufferInfo ring{ s_ring, 0, kRingSize };
+                            VkDescriptorBufferInfo ring{ s_ring, 0, s_ringSize };
                             VkWriteDescriptorSet w[5] = {
                                 { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &s_sharedInfo[0], nullptr },
                                 { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ring, nullptr },
@@ -11388,7 +11500,7 @@ void main()
                 }
                 EndPass();
                 Begin();
-                VkDescriptorBufferInfo bi[3] = { s_sharedInfo[0], { s_scaled.pool, 0, VK_WHOLE_SIZE }, { s_ring, 0, kRingSize } };
+                VkDescriptorBufferInfo bi[3] = { s_sharedInfo[0], { s_scaled.pool, 0, VK_WHOLE_SIZE }, { s_ring, 0, s_ringSize } };
                 VkWriteDescriptorSet w[6];
                 for (uint32_t k = 0; k < 3; k++)
                     w[k] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, k, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -11876,7 +11988,7 @@ void main()
         VkBuffer NewCopyBuffer(VkMemoryRequirements& req)
         {
             VkBufferCreateInfo bci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-            bci.size = kSharedSize;
+            bci.size = s_sharedBytes;
             bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
             VkBuffer buffer = VK_NULL_HANDLE;
             Check(vkCreateBuffer(s_dev, &bci, nullptr, &buffer), "vkCreateBuffer(shadow)");
@@ -11927,7 +12039,7 @@ void main()
             static const bool prefault = [] { const char* v = std::getenv("NFSMW_SHADOW_PREFAULT"); return !v || v[0] != '0'; }();
             auto prefaultStart = std::chrono::steady_clock::now();
             if (prefault)
-                for (VkDeviceSize offset = 0; offset < kSharedSize; offset += 4096)
+                for (VkDeviceSize offset = 0; offset < s_sharedBytes; offset += 4096)
                     static_cast<volatile uint8_t*>(p)[offset] = 0;
             double prefaultMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prefaultStart).count();
 #ifdef __ANDROID__
@@ -11945,7 +12057,7 @@ void main()
                     8.0 / std::max(ms, 0.001) * 1000.0, ms);
             }
 #endif
-            writewatch::EnableShadow(static_cast<uint8_t*>(p));
+            writewatch::EnableShadow(static_cast<uint8_t*>(p), s_sharedBytes);
             s_shadowMode = true;
             s_shadowInVram = (s_memProps.memoryTypes[c.type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
             fprintf(stderr, "[renderer] guest memory: GPU copy in %s (memory type %u, flags %X), updated from the write watch%s\n",
@@ -12084,6 +12196,14 @@ void main()
                 : gpu::ScalarRegisters() == 1u ? "variables in vertex shaders" : "variables in pixel shaders");
             in.overrides = memplan::ParseOverrides(std::getenv("NFSMW_SHARED_MEMORY"), std::getenv("NFSMW_SHADOW_MEMORY"),
                 std::getenv("NFSMW_RING_MEMORY"));
+#ifdef __ANDROID__
+            if (!s_splitMemory && g_userHeap.physicalBase)
+                s_sharedBytes = VkDeviceSize(g_userHeap.physicalBase & 0x1FFFFFFF);
+#endif
+            if (const char* v = std::getenv("NFSMW_COPY_MB"); v && std::atoi(v) > 0)
+                s_sharedBytes = VkDeviceSize(std::clamp(std::atoi(v), 64, 512)) << 20;
+            if (s_splitMemory)
+                s_sharedBytes = kSharedSize;  // (four 128 MB parts)
             VkMemoryRequirements req;
             VkBuffer copy = NewCopyBuffer(req);
             in.bits = req.memoryTypeBits;
@@ -12107,6 +12227,7 @@ void main()
             }
             if (placed->place == memplan::Place::kImport)
             {
+                s_sharedBytes = kSharedSize;  // (guest memory itself)
                 vkDestroyBuffer(s_dev, copy, nullptr);
                 fprintf(stderr, "[renderer] guest memory: imported (zero-copy)\n");
                 s_guestChoice = "imported (zero-copy)";
@@ -12120,10 +12241,33 @@ void main()
             s_guestChoice += " (" + plan.why + ")" + AfterFailed(failed);
         }
 
+        // The ring's slots: NFSMW_RING_SLOTS / NFSMW_RING_SLOT_MB, else kSlots of 16 MB, or on an Android device of
+        // less than 6 GB the low-memory default below.
+        void ReadRingSize()
+        {
+#ifdef __ANDROID__
+            const double gb = double(sysconf(_SC_PHYS_PAGES)) * double(sysconf(_SC_PAGESIZE)) / double(1ull << 30);
+            if (gb < 6.0)
+            {
+                s_slots = kLowRamSlots;
+                s_slotSize = VkDeviceSize(kLowRamSlotMB) << 20;
+            }
+#endif
+            if (const char* v = std::getenv("NFSMW_RING_SLOTS"); v && std::atoi(v) > 0)
+                s_slots = uint32_t(std::clamp(std::atoi(v), 2, int(kSlots)));
+            if (const char* v = std::getenv("NFSMW_RING_SLOT_MB"); v && std::atoi(v) > 0)
+                s_slotSize = VkDeviceSize(std::clamp(std::atoi(v), 4, 16)) << 20;
+            s_ringSize = VkDeviceSize(s_slots) * s_slotSize;
+            if (s_ringSize != VkDeviceSize(kSlots) * (16ull << 20))
+                fprintf(stderr, "[renderer] upload ring: %u slots of %llu MB (%llu MB)\n", s_slots, (unsigned long long)(s_slotSize >> 20),
+                    (unsigned long long)(s_ringSize >> 20));
+        }
+
         void CreateRing()
         {
+            ReadRingSize();
             VkBufferCreateInfo bci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-            bci.size = kRingSize;
+            bci.size = s_ringSize;
             bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 #ifdef _WIN32
             // Texture uploads copy the untiled texels from the ring into
@@ -12221,7 +12365,7 @@ void main()
             dsai.pSetLayouts = &s_set0Layout;
             Check(vkAllocateDescriptorSets(s_dev, &dsai, &s_set0), "set 0");
             VkDescriptorBufferInfo constants{ s_ring, 0, kConstantsSize };
-            VkDescriptorBufferInfo ring{ s_ring, 0, kRingSize };
+            VkDescriptorBufferInfo ring{ s_ring, 0, s_ringSize };
             VkWriteDescriptorSet w[6] = {
                 { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_set0, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &s_sharedInfo[0], nullptr },
                 { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_set0, 1, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &constants, nullptr },
@@ -12235,11 +12379,11 @@ void main()
             dpci.maxSets = kSlots;
             dpci.pPoolSizes = slotSizes;
             Check(vkCreateDescriptorPool(s_dev, &dpci, nullptr, &s_slotDescriptorPool), "slot descriptor pool");
-            for (uint32_t k = 0; k < kSlots; k++)
+            for (uint32_t k = 0; k < s_slots; k++)
             {
                 dsai.descriptorPool = s_slotDescriptorPool;
                 Check(vkAllocateDescriptorSets(s_dev, &dsai, &s_slotSet0[k]), "slot set 0");
-                VkDescriptorBufferInfo slotConstants{ s_ring, VkDeviceSize(k) * kSlotSize, kConstantsSize };
+                VkDescriptorBufferInfo slotConstants{ s_ring, VkDeviceSize(k) * s_slotSize, kConstantsSize };
                 VkWriteDescriptorSet sw[6] = {
                     { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_slotSet0[k], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &s_sharedInfo[0], nullptr },
                     { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_slotSet0[k], 1, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &slotConstants, nullptr },
@@ -12851,7 +12995,7 @@ void main()
         Flush();
         fprintf(stderr, "[renderer] ready: guest physical memory %s (%llu MB)\n",
             !s_shadowMode ? "imported" : s_shadowInVram ? "copied for the GPU, in VRAM" : "copied for the GPU, in host memory",
-            (unsigned long long)(kSharedSize >> 20));
+            (unsigned long long)(s_sharedBytes >> 20));
         return true;
     }
 
@@ -13597,7 +13741,7 @@ void main()
         uint32_t vertexCount = count;
         auto convertAll = [&](bool allowRestart) {
             if ((g_cpOpt & CP_OPT_FAST_INDICES) &&
-                uint64_t(src.base & 0x1FFFFFFF) + uint64_t(count) * (src.is32 ? 4 : 2) <= kSharedSize)
+                uint64_t(src.base & 0x1FFFFFFF) + uint64_t(count) * (src.is32 ? 4 : 2) <= s_sharedBytes)
             {
                 directIndices = true;
                 useIndices = true;
@@ -15287,8 +15431,8 @@ void main()
         // The constants' slot's set and their offset in it (see s_slotSet0).
         // `bound` keeps the whole ring offset, which names both, so a skip
         // never leaves another slot's set bound.
-        VkDescriptorSet set0 = s_slotSets ? s_slotSet0[constantsOffset / kSlotSize] : s_set0;
-        uint32_t dynamicOffset = uint32_t(s_slotSets ? constantsOffset % kSlotSize : constantsOffset);
+        VkDescriptorSet set0 = s_slotSets ? s_slotSet0[constantsOffset / s_slotSize] : s_set0;
+        uint32_t dynamicOffset = uint32_t(s_slotSets ? constantsOffset % s_slotSize : constantsOffset);
         if (fresh || bound.setOffset != uint32_t(constantsOffset))
         {
             vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 0, 1, &set0, 1, &dynamicOffset);
@@ -15588,7 +15732,7 @@ void main()
             EndPass();
             Begin();
             UntileConstants uc{ at, 0, 1u << k.bpbLog2, k.bpbLog2, 0, 0, 1, 1, 0, k.convert, uint32_t(staging / 4), rowWords, 0, 0 };
-            VkDescriptorBufferInfo ring{ s_ring, 0, kRingSize };
+            VkDescriptorBufferInfo ring{ s_ring, 0, s_ringSize };
             VkWriteDescriptorSet w[5] = {
                 { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &s_sharedInfo[0], nullptr },
                 { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ring, nullptr },
