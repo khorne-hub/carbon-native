@@ -59,20 +59,49 @@ if(IOS)
     target_compile_options(NfsmwRecompLib PRIVATE -mcpu=apple-a15)
 endif()
 
+# The hottest recompiled functions (config/carbon/hot_functions.txt, from
+# simpleperf on a Moto g06 and an Anbernic RG406V: the game's render, main and
+# sound threads in free roam and races) are linked together, at the start of
+# the code, in that order (lld --symbol-ordering-file, every function is its
+# own section): ~70 000 functions over ~40 MB scatter the hot ones over
+# thousands of pages, and the phones' instruction TLBs and caches miss on them.
+# Only the layout changes. SB_HOT_ORDER=OFF: the recompiler's address order.
+set(SB_HOT_LIST ${ROOT}/config/carbon/hot_functions.txt)
+option(SB_HOT_ORDER "Link the hottest recompiled functions together" ON)
+set(SB_HOT_ORDER_FILE "" CACHE INTERNAL "lld symbol ordering file for SpeedBreaker")
+if(SB_HOT_ORDER AND SB_GAME STREQUAL "carbon" AND EXISTS ${SB_HOT_LIST} AND NOT SB_MSVC_FRONTEND AND NOT APPLE)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${SB_HOT_LIST})
+    file(STRINGS ${SB_HOT_LIST} _sb_hot_lines)
+    # The save/restore helpers every function calls, then the list: the rewritten body (fast registers), the
+    # recompiled one.
+    set(_sb_order "")
+    foreach(kind savegprlr restgprlr savefpr restfpr)
+        foreach(n RANGE 14 31)
+            string(APPEND _sb_order "__imp____${kind}_${n}\n")
+        endforeach()
+    endforeach()
+    foreach(line ${_sb_hot_lines})
+        if(line MATCHES "^(sub_[0-9A-F]+)")
+            string(APPEND _sb_order "__fast__${CMAKE_MATCH_1}\n__imp__${CMAKE_MATCH_1}\n")
+        endif()
+    endforeach()
+    file(WRITE ${CMAKE_BINARY_DIR}/hot_order.txt "${_sb_order}")
+    set(SB_HOT_ORDER_FILE ${CMAKE_BINARY_DIR}/hot_order.txt CACHE INTERNAL "lld symbol ordering file for SpeedBreaker")
+    message(STATUS "Hot recompiled functions linked together (${SB_HOT_LIST})")
+endif()
+
 # Fast registers (scripts/fast_regs.py): the hot functions listed in
-# config/carbon/fast_functions.txt, rewritten from the generated code at build
+# config/carbon/hot_functions.txt, rewritten from the generated code at build
 # time with the guest registers as C++ locals (synced with the PPCContext only
 # at calls and returns) and plain guest loads/stores where that is safe. Each
 # is a weak sub_X linked into SpeedBreaker as an object, ahead of this
 # library, so it takes over the recompiler's own weak alias (the runtime's
 # hooks, strong, still win). NFSMW_FAST_REGS=0 runs the recompiled ones.
-# Measured on Android (arm64): off elsewhere unless asked for.
-set(_sb_fast_default OFF)
-if(ANDROID AND SB_GAME STREQUAL "carbon")
-    set(_sb_fast_default ON)
-endif()
-option(SB_FAST_REGS "Rewrite the hot recompiled functions with the guest registers as locals" ${_sb_fast_default})
-set(SB_FAST_REGS_LIST ${ROOT}/config/carbon/fast_functions.txt)
+# Measured (RECOMP notes): no gain on these phones, where LLVM already keeps
+# most of ctx in registers between guest accesses (ctx is __restrict); off by
+# default, kept for tests.
+option(SB_FAST_REGS "Rewrite the hot recompiled functions with the guest registers as locals" OFF)
+set(SB_FAST_REGS_LIST ${SB_HOT_LIST})
 if(SB_FAST_REGS AND SB_GAME STREQUAL "carbon" AND EXISTS ${SB_FAST_REGS_LIST})
     find_package(Python3 COMPONENTS Interpreter)
     if(NOT Python3_Interpreter_FOUND)

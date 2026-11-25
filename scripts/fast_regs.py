@@ -87,7 +87,7 @@ def written_regs(line):
         after = line[m.end():]
         before = line[:m.start()]
         # A method (compare, setFromMask, the fpscr's): they write the register.
-        if re.match(r'\.\w+\s*[(<]', after):
+        if re.match(r'\.\w+\s*(?:\(|<(?![<=]))', after):
             out.add(r)
             continue
         # The first argument of a store (simde_mm_store_*): written through a pointer.
@@ -266,27 +266,18 @@ def analyze(index, name, hooks, helper_cache):
             if k == 'for' and (i + 1 >= len(fn.kinds) or fn.kinds[i + 1] != 'stmt'):
                 raise Skip('for without a single statement')
     fn.used = used
-    # The FP environment: the recompiler sets the host's flush-to-zero before each float op (on for VMX, off for
-    # scalar FP). With the registers as locals the optimizer may move a float op across that switch (it assumes
-    # a constant FP environment), so a function gets one direction only, asserted where its float values come
-    # from ctx (entry, after calls; see emit); both, or rounding/FPSCR changes: left as it was.
-    text = '\n'.join(lines)
-    if 'Unconditional' in text or 'loadFromHost' in text or 'storeFromGuest' in text:
-        raise Skip('FPSCR changes')
-    en, dis = 'enableFlushMode()' in text, 'disableFlushMode()' in text
-    if en and dis:
-        raise Skip('VMX and scalar FP flush modes')
-    fn.fpmode = 'true' if en else 'false' if dis else None
-    if fn.fpmode:
-        used.add('fpscr')
+    # The FP environment: the recompiler sets the host's flush-to-zero (and rounding) before float ops, with an
+    # asm the optimizer doesn't order float math against; each float statement is pinned instead (see pins).
+    fn.fpmode = None
     fn.hooks = sorted(set(FREE_CALL_RE.match(l).group(1) for l, k in zip(lines, fn.kinds) if k == 'hook'))
     fn.writes = [written_regs(l) if k in ('stmt', 'ifopen', 'ifgoto', 'ifreturn', 'switch') else set()
                  for l, k in zip(lines, fn.kinds)]
     return fn
 
 
-def dirty_sets(fn):
-    """Per statement, the registers that may differ from ctx there (written since entry or the last call)."""
+def dirty_sets(fn, through=frozenset()):
+    """Per statement, the registers that may differ from ctx there (written since entry or the last call;
+    `through`: stored to ctx at each write, never different)."""
     labels = {}
     for i, (l, k) in enumerate(zip(fn.lines, fn.kinds)):
         if k == 'label':
@@ -345,18 +336,18 @@ def dirty_sets(fn):
                 join(GOTO_RE.match(l).group(1), d)
                 d = None
             elif k == 'ifgoto':
-                d |= fn.writes[i]
+                d |= fn.writes[i] - through
                 join(IF_GOTO_RE.match(l).group(2), d)
             elif k in ('call', 'hook'):
                 d = set()
             elif k == 'return':
                 d = None
             elif k == 'ifreturn':
-                d |= fn.writes[i]
+                d |= fn.writes[i] - through
             elif k == 'unreachable':
                 d = None
             else:
-                d |= fn.writes[i]
+                d |= fn.writes[i] - through
         end = d
         if stack:
             raise Skip('unbalanced braces')
@@ -365,6 +356,119 @@ def dirty_sets(fn):
     else:
         raise Skip('no fixpoint')
     return at, end
+
+
+def write_through(fn, nv):
+    """The registers better stored to ctx at each write than at each sync point where they may be dirty:
+    a loop with a call in it would store a register written before the loop at every call (the dirty sets
+    are per site). Costs weighted by loop depth (x8 a level); a write in a call-free innermost loop of a
+    function with plain guest accesses costs a level less (the optimizer keeps such a store out of the loop)."""
+    at, end = dirty_sets(fn)
+    n = len(fn.lines)
+    spans = loops(fn)
+    depth = [0] * n
+    inner = [None] * n  # the innermost loop around each statement
+    for a, b in sorted(spans, key=lambda x: x[0] - x[1]):  # widest first: narrower ones overwrite
+        for i in range(a, b + 1):
+            depth[i] += 1
+            inner[i] = (a, b)
+    callfree = {sp: not any(fn.kinds[i] in ('call', 'hook') for i in range(sp[0], sp[1] + 1)) for sp in spans}
+    weight = [8 ** min(d, 6) for d in depth]
+    flush_cost, write_cost = {}, {}
+    for i, k in enumerate(fn.kinds):
+        if k in ('call', 'hook', 'return', 'ifreturn') and at[i]:
+            for r in at[i]:
+                flush_cost[r] = flush_cost.get(r, 0) + weight[i]
+        if fn.writes[i]:
+            w = weight[i]
+            if nv and inner[i] is not None and callfree[inner[i]]:
+                w = max(1, w // 8)
+            for r in fn.writes[i]:
+                write_cost[r] = write_cost.get(r, 0) + w
+    for r in end or ():
+        flush_cost[r] = flush_cost.get(r, 0) + 1
+    # Only registers every write of which is a plain statement (the store goes right after it).
+    bad = set()
+    for i, k in enumerate(fn.kinds):
+        if k != 'stmt':
+            bad |= fn.writes[i]
+    return frozenset(r for r in flush_cost if r not in bad and r != 'fpscr' and write_cost.get(r, 0) <= flush_cost[r])
+
+
+def valid_sets(fn, all_regs):
+    """Calls mode: per statement, the registers whose local holds their value there on every path (loaded on
+    entry; written since; not since the last call, after which ctx has it)."""
+    labels = {}
+    for i, (l, k) in enumerate(zip(fn.lines, fn.kinds)):
+        if k == 'label':
+            labels[l.strip()[:-1]] = i
+    full = frozenset(all_regs)
+    IN = {name: set(full) for name in labels}  # a must-analysis: start full, shrink
+    jumped = {name: False for name in labels}
+    at = [None] * len(fn.lines)
+    for _ in range(200):
+        changed = False
+
+        def join(label, v):
+            nonlocal changed
+            if label not in IN:
+                raise Skip('goto to a label outside: ' + label)
+            if v is None:
+                return
+            new = IN[label] & v if jumped[label] else set(v)
+            if not jumped[label] or new != IN[label]:
+                IN[label] = new
+                jumped[label] = True
+                changed = True
+
+        v = set(full)
+        stack = []
+        for i, (l, k) in enumerate(zip(fn.lines, fn.kinds)):
+            if k == 'label':
+                name = l.strip()[:-1]
+                if jumped[name]:
+                    v = set(IN[name]) if v is None else v & IN[name]
+                elif v is None:
+                    v = set()  # never jumped to and nothing falls through: unreachable, assume nothing
+                at[i] = set(v)
+                continue
+            at[i] = None if v is None else set(v)
+            if k == 'ifopen':
+                stack.append(('if', None if v is None else set(v)))
+                continue
+            if k == 'switch':
+                stack.append(('switch', None if v is None else set(v)))
+                continue
+            if k == 'open':
+                stack.append(('open', None))
+                continue
+            if k == 'close':
+                what, saved = stack.pop()
+                if what == 'if' and saved is not None:
+                    v = saved if v is None else v & saved
+                continue
+            if k in ('case', 'default'):
+                saved = stack[-1][1]
+                v = None if saved is None else set(saved)
+                continue
+            if v is None:
+                continue
+            if k == 'goto':
+                join(GOTO_RE.match(l).group(1), v)
+                v = None
+            elif k == 'ifgoto':
+                join(IF_GOTO_RE.match(l).group(2), v)
+            elif k in ('call', 'hook'):
+                v = set()
+            elif k in ('return', 'unreachable'):
+                v = None
+            else:
+                v |= fn.writes[i]
+        if not changed:
+            break
+    else:
+        raise Skip('no fixpoint (valid)')
+    return at
 
 
 def loops(fn):
@@ -473,6 +577,49 @@ def local(line):
     return REG_RE.sub(lambda m: 'L_' + m.group(1), line)
 
 
+FLOATY = re.compile(r'\bctx\.(?:f\d+|v\d+)\b|\btemp\.f(?:32|64)\b|\bvTemp\.f32\b')
+
+
+def pins(line, writes):
+    """A float statement pinned between volatile empty asms: its float inputs (the registers and temporaries it
+    names) go through one before it and what it writes through one after. Volatile asms keep their order, the
+    recompiler's FPCR switches are volatile asms too, so the statement stays between the same switches as in
+    the recompiled code (the optimizer takes the FP environment as constant and would move it), and its inputs
+    are opaque, as when they came from memory (no narrowing of double(float(sqrt(x))), say). Nothing at run time."""
+    if not FLOATY.search(line):
+        return '', ''
+    regs = set(REG_RE.findall(line))
+
+    def pin(r):
+        if re.match(r'^f\d+$', r):
+            return 'SB_PIN_F(L_%s);' % r
+        if re.match(r'^v\d+$', r):
+            return 'SB_PIN_V(L_%s);' % r
+        if re.match(r'^cr\d$', r):
+            return 'SB_PIN_CR(L_%s);' % r
+        if re.match(r'^r\d+$', r) or r in ('ctr', 'reserved'):
+            return 'SB_PIN_R(L_%s);' % r
+        return ''
+    pre = ' '.join(pin(r) for r in sorted(regs, key=reg_key) if re.match(r'^[fv]\d+$', r))
+    if re.search(r'\btemp\b', line):
+        pre += ' SB_PIN_T(temp);'
+    if re.search(r'\bvTemp\b', line):
+        pre += ' SB_PIN_VT(vTemp);'
+    post = ' '.join(pin(r) for r in sorted(writes, key=reg_key))
+    if re.match(r'^\s*temp\.\w+\s*=', line):
+        post += ' SB_PIN_T(temp);'
+    if re.match(r'^\s*(?:simde_mm_store\w*\(\s*(?:\([^)]*\))?\s*)?vTemp\b', line):
+        post += ' SB_PIN_VT(vTemp);'
+    return pre.strip(), post.strip()
+
+
+def launder(regs):
+    """Each float register written, made opaque to the optimizer (an empty asm): in ctx, the recompiled code's
+    next instruction reads it back from memory, so the optimizer never sees that a double is a widened float
+    or what it came from (it narrows double(float(sqrt(x))) to a float sqrt, say, which gives another NaN)."""
+    return ''.join(' __asm__("" : "+w"(L_%s.f64));' % r for r in sorted(regs, key=reg_key) if re.match(r'^f\d+$', r))
+
+
 def checkable(fn):
     """Whether a check variant can run it on its own: a leaf whose guest memory accesses are all
     PPC_LOAD/PPC_STORE (no base + ... in memset or vector accesses), without timebase or atomics."""
@@ -489,9 +636,74 @@ def ck_macros(line):
     return re.sub(r'\bPPC_STORE_U(\d+)\(', r'PPC_CK_STORE_U\1(', line)
 
 
+def emit_calls(fn, nv, harness, variant, head):
+    """A function with calls: every register write also stored to ctx (ctx is always current, nothing to sync at
+    calls), reads from the local where it holds the value on every path, else loaded from ctx right before
+    (after a call). Like the recompiled code with its reloads after each guest access gone; with plain guest
+    accesses the optimizer drops the ctx stores a later write overwrites before anything can see them."""
+    used = sorted(fn.used, key=reg_key)
+    out = list(head)
+    restore = assert_ = ''
+    if fn.fpmode:
+        out.append('\tPPCFPSCRRegister L_fpscr = ctx.fpscr;')
+        out.append('\tuint32_t L_fz = SbFzAssert<%s>(L_fpscr.csr);' % fn.fpmode)
+        restore = 'SbFzRestore(L_fpscr, L_fz);'
+        assert_ = 'L_fpscr = ctx.fpscr; L_fz = SbFzAssert<%s>(L_fpscr.csr);' % fn.fpmode
+    for r in used:
+        if r != 'fpscr' or not fn.fpmode:
+            out.append('\t%s L_%s = ctx.%s;' % (reg_type(r), r, r))
+    regs_all = set(used) - ({'fpscr'} if fn.fpmode else set())
+    at = valid_sets(fn, regs_all)
+
+    def need(i, line):
+        v = at[i]
+        if v is None:
+            return []
+        return sorted((set(REG_RE.findall(line)) & regs_all) - v, key=reg_key)
+
+    pending = None
+    for i, (l, k) in enumerate(zip(fn.lines, fn.kinds)):
+        if variant == 'ck':
+            l = ck_macros(l)
+        elif nv:
+            l = re.sub(r'\bPPC_LOAD_U(\d+)\(', r'PPC_NV_LOAD_U\1(', l)
+            l = re.sub(r'\bPPC_STORE_U(\d+)\(', r'PPC_NV_STORE_U\1(', l)
+        if k == 'hook':
+            out.append('\t{ %s %s %s }' % (restore, l.strip(), assert_))
+            continue
+        loads = need(i, l)
+        for_body = pending == i
+        if k == 'for':
+            # The loop's body is the next line: its loads go before the for.
+            loads = sorted(set(loads) | set(need(i + 1, fn.lines[i + 1])), key=reg_key)
+            pending = i + 1
+        elif pending == i:
+            loads = []
+            pending = None
+        pre = reload(loads)
+        if k == 'label':
+            out.append(l)
+        elif k == 'call':
+            out.append('\t{ %s %s %s %s }' % (pre, restore, local(l).strip(), assert_))
+        elif k in ('return', 'ifreturn'):
+            out.append('\t' + pre + ' ' + local(l).strip().replace('return;', '{ %s return; }' % restore))
+        elif k in ('case', 'default', 'close', 'open', 'unreachable', 'goto'):
+            out.append(local(l))
+        else:
+            post = flush(fn.writes[i]) if k == 'stmt' else ''
+            p1, p2 = pins(fn.lines[i], fn.writes[i]) if k == 'stmt' and not for_body else ('', '')
+            pre = (pre + ' ' + p1).strip()
+            post = (p2 + ' ' + post).strip()
+            out.append('\t' + pre + ' ' + local(l).strip() + ' ' + post if (pre or post) else local(l))
+    out.append('\t' + restore)
+    out.append('}')
+    return out
+
+
 def emit(fn, nv, harness, variant=None):
     """The rewritten function. variant='ck': its check twin (guest memory through the check's overlay)."""
-    at, end = dirty_sets(fn)
+    through = write_through(fn, nv and variant is None)
+    at, end = dirty_sets(fn, through)
     used = sorted(fn.used, key=reg_key)
     out = []
     ret_name = fn.name
@@ -509,6 +721,11 @@ def emit(fn, nv, harness, variant=None):
         else:
             out.append('\tif (__builtin_expect(g_sbFastRegsOff, 0)) { __imp__%s(ctx, base); return; }' % ret_name)
     out.append('\tPPC_FUNC_PROLOGUE();')
+    if any(k in ('call', 'hook') for k in fn.kinds):
+        out = emit_calls(fn, nv, harness, variant, out)
+        if not harness and variant is None:
+            out.append('__attribute__((weak, alias("__fast__%s"))) PPC_FUNC(%s);' % (ret_name, ret_name))
+        return '\n'.join(out) + '\n'
     # The function's flush-to-zero direction, set in the host's FPCR before its registers are loaded (and again
     # after each call, before they're reloaded): every float op it does depends on those loads, which can't move
     # above it. Before calls and returns the FPCR goes back to what ctx says (what the recompiled code would have
@@ -539,6 +756,10 @@ def emit(fn, nv, harness, variant=None):
             out.append('\t{ %s %s %s %s }' % (flush(d), restore, l.strip(), reload_all))
         elif k in ('return', 'ifreturn'):
             out.append(local(l).replace('return;', '{ %s %s return; }' % (flush(d), restore)))
+        elif k == 'stmt':
+            p1, p2 = pins(fn.lines[i], fn.writes[i]) if not (i > 0 and fn.kinds[i - 1] == 'for') else ('', '')
+            post = (p2 + ' ' + flush(fn.writes[i] & through)).strip()
+            out.append(('\t' + p1 + ' ' + local(l).strip() + ' ' + post) if (p1 or post) else local(l))
         else:
             out.append(local(l))
     if end is not None:
@@ -586,6 +807,19 @@ extern "C" void SbFastCheck(PPCContext& ctx, uint8_t* base, PPCFunc* fast, PPCFu
 #define PPC_CK_STORE_U16(x, y) SbCkStore(base, (x), uint64_t(y), 2)
 #define PPC_CK_STORE_U32(x, y) SbCkStore(base, (x), uint64_t(y), 4)
 #define PPC_CK_STORE_U64(x, y) SbCkStore(base, (x), uint64_t(y), 8)
+// A float statement's inputs and results through volatile empty asms (scripts/fast_regs.py pins).
+typedef float sb_v4f __attribute__((vector_size(16)));
+#if defined(__aarch64__)
+#define SB_PIN_F(x) __asm__ __volatile__("" : "+w"((x).f64))
+#define SB_PIN_V(x) __asm__ __volatile__("" : "+w"(*(sb_v4f*)&(x)))
+#else
+#define SB_PIN_F(x) __asm__ __volatile__("" : "+x"((x).f64))
+#define SB_PIN_V(x) __asm__ __volatile__("" : "+x"(*(sb_v4f*)&(x)))
+#endif
+#define SB_PIN_R(x) __asm__ __volatile__("" : "+r"((x).u64))
+#define SB_PIN_T(x) __asm__ __volatile__("" : "+r"((x).u64))
+#define SB_PIN_VT(x) SB_PIN_V(x)
+#define SB_PIN_CR(x) do { uint32_t t_; memcpy(&t_, &(x), 4); __asm__ __volatile__("" : "+r"(t_)); memcpy(&(x), &t_, 4); } while (0)
 // A function's flush-to-zero direction in the host's FPCR, then a compiler barrier (nothing after it is read
 // from memory before it); and back to ctx's value, after a barrier (stores before it stay before it).
 template<bool On> static inline uint32_t SbFzAssert(uint32_t csr)

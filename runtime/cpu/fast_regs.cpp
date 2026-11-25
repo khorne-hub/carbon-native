@@ -293,7 +293,7 @@ namespace
         fprintf(stderr, "[fastregs] %u rewritten functions: %u in use, %u not (a runtime hook or the recompiled one won the link)\n",
             g_sbFastCount, linked, other);
 #else
-        fprintf(stderr, "[fastregs] not built (SB_FAST_REGS off or no config/carbon/fast_functions.txt)\n");
+        fprintf(stderr, "[fastregs] not built (SB_FAST_REGS off or no config/carbon/hot_functions.txt)\n");
 #endif
     }
 
