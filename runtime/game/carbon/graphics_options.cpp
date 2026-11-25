@@ -370,11 +370,22 @@ namespace
         std::string s;
         for (uint32_t v = 0; v < kViewCount; v++)
         {
-            char b[32];
-            snprintf(b, sizeof(b), " %u:%u/%u", v, PPC_LOAD_U8(View(v) + 0x0C), PPC_LOAD_U32(View(v) + 0x2C));
+            // +0x04: the view's name (EVIEW_*), a string in the game's data.
+            std::string name;
+            const uint32_t at = PPC_LOAD_U32(View(v) + 0x04);
+            if (at >= 0x82000000 && at < 0x84000000)
+                for (uint32_t i = 0; i < 24; i++)
+                {
+                    const uint8_t c = PPC_LOAD_U8(at + i);
+                    if (c < 32 || c > 126)
+                        break;
+                    name += char(c);
+                }
+            char b[64];
+            snprintf(b, sizeof(b), " %u:%s:%u/%u", v, name.c_str(), PPC_LOAD_U8(View(v) + 0x0C), PPC_LOAD_U32(View(v) + 0x2C));
             s += b;
         }
-        fprintf(stderr, "[detail] views (id:active/pixelmin):%s\n", s.c_str());
+        fprintf(stderr, "[detail] views (id:name:active/pixelmin):%s\n", s.c_str());
     }
 }
 #endif

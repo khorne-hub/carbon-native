@@ -8,6 +8,7 @@
 #include <stdafx.h>
 #include <cerrno>
 #include <kernel/write_watch.h>
+#include <cpu/host_cpu.h>
 #include <report/report.h>
 #include "dispatcher.h"
 #include "function.h"
@@ -356,6 +357,7 @@ uint32_t NtReadFile(uint32_t fileHandle, uint32_t eventHandle, uint32_t apcRouti
     }
     file->position = pos + uint64_t(n);
     report::g_fileBytesRead.fetch_add(uint64_t(n), std::memory_order_relaxed);  // the hang watchdog's "loading"
+    hostcpu::NoteFileRead(uint64_t(n));  // which threads load (Android's placement and priorities)
 
     uint32_t status = (n == 0 && length != 0) ? STATUS_END_OF_FILE : STATUS_SUCCESS;
     Complete(iosb, status, uint32_t(n));

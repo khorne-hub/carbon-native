@@ -13944,6 +13944,11 @@ void main()
             SubmitRecorded(3);
     }
 
+    bool HasRecorded()
+    {
+        return s_vk && s_recording;
+    }
+
     void SubmitIfDue()
     {
         // With fences published mid-buffer (events), batching more work per
@@ -14923,8 +14928,35 @@ void main()
         SavePipelineCache();
     }
 
+    // CLOCK_BOOTTIME in seconds (the clock of the kernel's trace: a hitch lines up with an atrace/perfetto capture).
+    double BootSeconds()
+    {
+#ifdef CLOCK_BOOTTIME
+        struct timespec ts{};
+        clock_gettime(CLOCK_BOOTTIME, &ts);
+        return double(ts.tv_sec) + double(ts.tv_nsec) / 1e9;
+#else
+        return 0.0;
+#endif
+    }
+
     void HitchReport(uint64_t frame, double frameMs, uint32_t vblanks)
     {
+        // NFSMW_FRAME_CSV=<file>: every game frame's time (the session's clock, as the log's), for a run's worst
+        // 1 % (tools: m6 scripts).
+        static FILE* const csv = [] {
+            const char* path = std::getenv("NFSMW_FRAME_CSV");
+            FILE* f = path ? fopen(path, "w") : nullptr;
+            if (f)
+                fprintf(f, "t,frame,ms\n");
+            return f;
+        }();
+        if (csv)
+        {
+            fprintf(csv, "%.3f,%llu,%.2f\n", report::SessionSeconds(), (unsigned long long)frame, frameMs);
+            if (frame % 120 == 0)
+                fflush(csv);
+        }
         // A frame is late when it took NFSMW_HITCH_LATE_MS (default 3; 0 off)
         // longer than the median of the last 63, so a 20 ms frame among 16.7
         // ms ones is, unless it continues a cadence (as long as the frame
@@ -14985,7 +15017,7 @@ void main()
         }
         if (late)
             s_stats.lateFrames++;
-        if (late && logged++ < 8)
+        if (late && (logged++ < 8 || frameMs >= 100.0))  // a frame of 100 ms or more always (they were lost at ~20 fps)
         {
             auto ms = [](uint64_t ns) { return double(ns) / 1e6; };
             double waits[CP_WAIT_KINDS], waitMs = 0;
@@ -15015,7 +15047,7 @@ void main()
                 "image memory allocations %llu (%.1f ms), shaders %u (%.1f ms), pipelines %u (%.1f ms), submits %llu (%.1f ms), draws %llu (%llu later tiles), resolves %llu, "
                 "snapshots %.0f KB | guard: %llu faults, %llu stalls (%.1f ms), %llu mprotect (%.1f ms), %.0f KB read back, "
                 "%.0f KB file reads | "
-                "game: longest frame %.1f ms, present %.1f ms, D3D waits %.1f ms | GPU executing %.1f ms\n",
+                "game: longest frame %.1f ms, present %.1f ms, D3D waits %.1f ms | GPU executing %.1f ms | boottime %.3f s\n",
                 (unsigned long long)frame, frameMs, median, vblanks, busyMs, waitMs, waits[CP_WAIT_THROTTLE], waits[CP_WAIT_REGMEM],
                 waits[CP_WAIT_SHADOW], waits[CP_WAIT_FLUSH], waits[CP_WAIT_PIPELINE], waits[CP_WAIT_SLOT], suspended,
                 std::max(0.0, frameMs - busyMs - waitMs), ms(now.cpuNs - last.cpuNs), preempted, s_hitch.shadowMs, double(g.uploadBytes - lg.uploadBytes) / 1024,
@@ -15028,7 +15060,7 @@ void main()
                 (unsigned long long)(g.faults - lg.faults), (unsigned long long)(g.stalls - lg.stalls), double(g.stallUs - lg.stallUs) / 1000,
                 (unsigned long long)(g.protects - lg.protects), ms(g.protectNs - lg.protectNs), double(g.readbackBytes - lg.readbackBytes) / 1024, double(g.hostWriteBytes - lg.hostWriteBytes) / 1024,
                 gameFrameMs, ms(now.gamePresentNs - last.gamePresentNs), ms(now.gameWaitNs - last.gameWaitNs),
-                ms(now.gpuExecNs - last.gpuExecNs));
+                ms(now.gpuExecNs - last.gpuExecNs), BootSeconds());
         }
         last = now;
         s_hitch = {};

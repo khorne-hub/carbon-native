@@ -24,6 +24,14 @@
 #include <debug/timeline.h>
 #include <report/report.h>
 #include <unordered_set>
+#ifdef __linux__
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace gpu
 {
@@ -39,6 +47,119 @@ namespace gpu
             if (alt && renderer::FrameCount() / 120 % 2 == 0)
                 return std::chrono::microseconds(2000);
             return std::chrono::microseconds(us);
+        }
+
+        // Waits that sleep until there is work (NFSMW_CP_WAKE=1, the default on Android; =0 the yields above; =alt
+        // only in even 120-frame windows, for an A/B in one run). The game's stores to the ring's write pointer
+        // (D3D's kicks, hooked in game/carbon/d3d_waits.cpp), the vblank interrupt and the deferred stores at GPU
+        // completion call NotifyWork(); the command processor, idle or polling a WAIT_REG_MEM, spins ~20 us without
+        // a syscall and then sleeps on a futex until one comes, or a short timeout (what the game's own threads
+        // store, which nobody signals). On the Moto g06 the yields were ~13 % of its samples on a big core, and a
+        // thread that spins its fair share away is the one the scheduler then preempts: 65-216 times in a frame
+        // while the game loaded a zone.
+        std::atomic<uint32_t> s_wakeSeq{ 0 };
+        std::atomic<uint32_t> s_wakeWaiters{ 0 };
+        struct WakeStats
+        {
+            std::atomic<uint64_t> idleWaits{ 0 }, idleNotified{ 0 }, idleTimeouts{ 0 }, idleMissed{ 0 }, idleNs{ 0 };
+            std::atomic<uint64_t> regWaits{ 0 }, regNotified{ 0 }, regTimeouts{ 0 }, regNs{ 0 };
+            std::atomic<uint64_t> kicks{ 0 }, vblanks{ 0 }, stores{ 0 };
+        } s_wake;
+
+        int WakeMode()
+        {
+            static const int mode = [] {
+                const char* v = std::getenv("NFSMW_CP_WAKE");
+#ifdef __ANDROID__
+                int m = 1;
+#else
+                int m = 0;
+#endif
+                if (v)
+                    m = strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+                fprintf(stderr, "[gpu] command processor waits: %s\n",
+                    m == 1 ? "sleep until notified (NFSMW_CP_WAKE=1)" : m == 2 ? "alternate windows (NFSMW_CP_WAKE=alt, even = sleep)" : "yields");
+                return m;
+            }();
+            return mode;
+        }
+
+        bool WakeOn()
+        {
+            const int m = WakeMode();
+            return m == 1 || (m == 2 && renderer::FrameCount() / 120 % 2 == 1);
+        }
+
+        inline void CpuRelax()
+        {
+#if defined(__aarch64__)
+            asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64)
+            _mm_pause();
+#endif
+        }
+
+        // Until NotifyWork() moves the sequence on from `seen`, or `timeoutUs`. True: notified.
+        // `ready()`: what is waited for, checked during the spin too (a value the game's threads store, which nothing
+        // signals, is seen there at once).
+        template <typename Ready>
+        bool SleepForWork(uint32_t seen, int64_t timeoutUs, Ready&& ready)
+        {
+            // A short spin first: a kick right after the last batch (most come in bursts) costs no syscall.
+            const auto spinEnd = std::chrono::steady_clock::now() + std::chrono::microseconds(20);
+            while (std::chrono::steady_clock::now() < spinEnd)
+            {
+                for (int i = 0; i < 32; i++)
+                    CpuRelax();
+                if (s_wakeSeq.load(std::memory_order_acquire) != seen)
+                    return true;
+                if (ready())
+                    return false;
+            }
+#ifdef __linux__
+            s_wakeWaiters.fetch_add(1, std::memory_order_seq_cst);
+            if (s_wakeSeq.load(std::memory_order_seq_cst) == seen)
+            {
+                struct timespec ts{ time_t(timeoutUs / 1000000), long(timeoutUs % 1000000) * 1000 };
+                syscall(SYS_futex, reinterpret_cast<uint32_t*>(&s_wakeSeq), FUTEX_WAIT_PRIVATE, seen, &ts, nullptr, 0);
+            }
+            s_wakeWaiters.fetch_sub(1, std::memory_order_seq_cst);
+#else
+            std::this_thread::sleep_for(std::chrono::microseconds(timeoutUs));
+#endif
+            return s_wakeSeq.load(std::memory_order_acquire) != seen;
+        }
+
+        // WAIT_REG_MEM waits that polled (past the first check), by what they polled: for the [cpwake] line, so the
+        // writer of a frequent one can be made to NotifyWork(). Command processor thread only.
+        struct RegWaitStat { uint32_t key = 0; uint64_t count = 0, ns = 0; };
+        std::array<RegWaitStat, 8> s_regWaitStats{};
+        void NoteRegWait(uint32_t poll, bool memory, uint64_t ns)
+        {
+            const uint32_t key = (poll & 0x1FFFFFFF) | (memory ? 0 : 0x80000000u);
+            RegWaitStat* slot = nullptr;
+            for (RegWaitStat& s : s_regWaitStats)
+                if (s.count && s.key == key)
+                {
+                    slot = &s;
+                    break;
+                }
+            if (!slot)
+                for (RegWaitStat& s : s_regWaitStats)
+                    if (!s.count)
+                    {
+                        slot = &s;
+                        break;
+                    }
+            if (!slot)  // full: the least waited one goes
+            {
+                slot = &*std::min_element(s_regWaitStats.begin(), s_regWaitStats.end(),
+                    [](const RegWaitStat& a, const RegWaitStat& b) { return a.ns < b.ns; });
+                *slot = {};
+            }
+            slot->key = key;
+            slot->count++;
+            slot->ns += ns;
         }
 
         // Registers the sync logic touches (Xenia's register_table.inc).
@@ -232,6 +353,7 @@ namespace gpu
                     if (it != s_pendingStores.end() && it->second.sequence == sequences[i])
                         s_pendingStores.erase(it);
                 }
+                NotifyWork(WorkSource::Store);
             });
         }
 
@@ -720,6 +842,31 @@ namespace gpu
                         (unsigned long long)(memory.spareBlocks - lastMemory.spareBlocks),
                         memory.spareBlocks > lastMemory.spareBlocks ? double(memory.spareNs - lastMemory.spareNs) / 1e6 / double(memory.spareBlocks - lastMemory.spareBlocks) : 0.0,
                         (unsigned long long)(memory.blocksFreed - lastMemory.blocksFreed), tailText.c_str());
+                    {
+                        // The command processor's sleeps (NFSMW_CP_WAKE) and what woke it, and the WAIT_REG_MEMs
+                        // that polled, by address (r = a register), over the window.
+                        static uint64_t l[12] = {};
+                        const uint64_t c[12] = { s_wake.idleWaits, s_wake.idleNotified, s_wake.idleTimeouts, s_wake.idleMissed,
+                            s_wake.idleNs, s_wake.regWaits, s_wake.regNotified, s_wake.regTimeouts, s_wake.regNs, s_wake.kicks,
+                            s_wake.vblanks, s_wake.stores };
+                        uint64_t d[12];
+                        for (int i = 0; i < 12; i++)
+                            d[i] = c[i] - l[i], l[i] = c[i];
+                        std::string polled;
+                        std::array<RegWaitStat, 8> byNs = s_regWaitStats;
+                        std::sort(byNs.begin(), byNs.end(), [](const RegWaitStat& a, const RegWaitStat& b) { return a.ns > b.ns; });
+                        for (const RegWaitStat& w : byNs)
+                            if (w.count)
+                                polled += std::format(" {}{:08X} {}x {:.1f} ms", w.key >> 31 ? "r" : "", w.key & 0x1FFFFFFF, w.count, double(w.ns) / 1e6 / 120);
+                        s_regWaitStats = {};
+                        fprintf(stderr, "[cpwake] %s | idle: %llu sleeps (%llu notified, %llu timeouts, %llu with a kick missed), %.2f ms/frame | "
+                            "regmem: %llu sleeps (%llu notified, %llu timeouts), %.2f ms/frame | per frame %.1f kicks, %.1f vblanks, %.1f stores |"
+                            " regmem polled per frame:%s\n",
+                            WakeMode() == 1 || (WakeMode() == 2 && (frame - 1) / 120 % 2 == 1) ? "sleeping" : "yields", (unsigned long long)d[0], (unsigned long long)d[1], (unsigned long long)d[2],
+                            (unsigned long long)d[3], double(d[4]) / 1e6 / 120, (unsigned long long)d[5], (unsigned long long)d[6],
+                            (unsigned long long)d[7], double(d[8]) / 1e6 / 120, double(d[9]) / 120, double(d[10]) / 120, double(d[11]) / 120,
+                            polled.empty() ? " none" : polled.c_str());
+                    }
                     lastMemory = memory;
                     lastShown = shown;
                     lastWorld = world;
@@ -790,6 +937,7 @@ namespace gpu
                         return true;
                 while (true)
                 {
+                    const uint32_t seen = s_wakeSeq.load(std::memory_order_acquire);  // before the read (SleepForWork)
                     uint32_t value = memory ? LoadSwapped(poll) : s_regs[poll % REGISTER_COUNT];
                     if (!memory && poll == REG_COHER_STATUS_HOST)
                     {
@@ -802,6 +950,8 @@ namespace gpu
                         {
                             timeline::Mark(timeline::RegMemEnd, value);
                             s_waitSince.store(0, std::memory_order_relaxed);
+                            NoteRegWait(poll, memory, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - waitStart).count()));
                         }
                         break;
                     }
@@ -865,7 +1015,21 @@ namespace gpu
                     // or more to every wait. Spin with yields for 2 ms, then
                     // back off to short sleeps.
                     (void)wait;
-                    if (std::chrono::steady_clock::now() - waitStart < SpinWindow())
+                    if (WakeOn())
+                    {
+                        // What the game's threads store isn't signalled: a short timeout bounds that latency.
+                        static const int64_t regUs = [] { const char* v = std::getenv("NFSMW_CP_WAKE_REG_US"); return v ? std::max<int64_t>(std::atoll(v), 20) : 100; }();
+                        const auto t0 = std::chrono::steady_clock::now();
+                        const bool notified = SleepForWork(seen, regUs, [&] {
+                            const uint32_t v = memory ? LoadSwapped(poll) : s_regs[poll % REGISTER_COUNT];
+                            return compare(info, v & mask, ref);
+                        });
+                        s_wake.regWaits.fetch_add(1, std::memory_order_relaxed);
+                        (notified ? s_wake.regNotified : s_wake.regTimeouts).fetch_add(1, std::memory_order_relaxed);
+                        s_wake.regNs.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                            std::memory_order_relaxed);
+                    }
+                    else if (std::chrono::steady_clock::now() - waitStart < SpinWindow())
                         std::this_thread::yield();
                     else
                         std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -1162,6 +1326,7 @@ namespace gpu
             writewatch::t_gpuThread = true;
             renderer::t_commandProcessor = true;
             SetHostThreadName("nfsmw-cp");
+            hostcpu::TightenTimerSlack();  // its sleeps for work (SleepForWork) end on time
             // Dense scenes are limited by this thread. On the Steam Machine the
             // scheduler left it on a 3.5 GHz core, or on the sibling of a
             // spinning game thread, while those held the 4.8 GHz cores.
@@ -1183,6 +1348,7 @@ namespace gpu
                 }
                 if (primary == 0 || writeIndex == readIndex || writeIndex * 4 >= primarySize)
                 {
+                    const uint32_t seen = s_wakeSeq.load(std::memory_order_acquire);
                     // Kicks come in bursts and the game often waits on their
                     // results: poll with yields for 2 ms after the last work,
                     // then back off to short sleeps.
@@ -1199,7 +1365,28 @@ namespace gpu
                         lastWork = std::chrono::steady_clock::now();
                         continue;
                     }
-                    if (std::chrono::steady_clock::now() - lastWork < SpinWindow())
+                    if (WakeOn())
+                    {
+                        // Sleep until a kick (or a submit request, a vblank): with recorded work not sent yet, at
+                        // most until SubmitIfDue's age; idle, a safety timeout for a write-pointer store no hook
+                        // saw (counted as "missed").
+                        static const int64_t idleUs = [] { const char* v = std::getenv("NFSMW_CP_WAKE_IDLE_US"); return v ? std::max<int64_t>(std::atoll(v), 50) : 2000; }();
+                        const auto t0 = std::chrono::steady_clock::now();
+                        const bool notified = SleepForWork(seen, renderer::HasRecorded() ? std::min<int64_t>(idleUs, 500) : idleUs,
+                            [&] { return uint32_t(*MmioRegister(REG_CP_RB_WPTR)) != writeIndex; });
+                        s_wake.idleWaits.fetch_add(1, std::memory_order_relaxed);
+                        s_wake.idleNs.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                            std::memory_order_relaxed);
+                        if (notified)
+                            s_wake.idleNotified.fetch_add(1, std::memory_order_relaxed);
+                        else
+                        {
+                            s_wake.idleTimeouts.fetch_add(1, std::memory_order_relaxed);
+                            if (*MmioRegister(REG_CP_RB_WPTR) != writeIndex)
+                                s_wake.idleMissed.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                    else if (std::chrono::steady_clock::now() - lastWork < SpinWindow())
                         std::this_thread::yield();
                     else
                         std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -1328,6 +1515,7 @@ namespace gpu
                 s_counter++;
                 s_vblanks++;
                 DispatchInterrupt(thread.ppcContext, 0, 2);
+                NotifyWork(WorkSource::Vblank);  // what the handler stored may be what a WAIT_REG_MEM polls
                 timing.Add(fired - next, now() - fired);
                 auto status = clock.GetStatus();
                 if (status.locked != locked || status.slips != slips || status.extraChanges != holdChanges || ++count % 3600 == 0)
@@ -1390,6 +1578,17 @@ namespace gpu
     uint64_t FrameCount()
     {
         return s_frames;
+    }
+
+    void NotifyWork(WorkSource source)
+    {
+        s_wakeSeq.fetch_add(1, std::memory_order_seq_cst);
+        (source == WorkSource::Kick ? s_wake.kicks : source == WorkSource::Vblank ? s_wake.vblanks : s_wake.stores)
+            .fetch_add(1, std::memory_order_relaxed);
+#ifdef __linux__
+        if (s_wakeWaiters.load(std::memory_order_seq_cst))
+            syscall(SYS_futex, reinterpret_cast<uint32_t*>(&s_wakeSeq), FUTEX_WAKE_PRIVATE, INT32_MAX, nullptr, nullptr, 0);
+#endif
     }
 
     int64_t WaitingSince()

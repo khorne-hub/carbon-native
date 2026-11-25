@@ -1579,7 +1579,12 @@ namespace video
             vkGetBufferMemoryRequirements(s_device, c.buffer, &req);
             VkMemoryAllocateInfo ai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
             ai.allocationSize = req.size;
-            ai.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            // Cached host memory where there is (invalidated before the read): on phones the coherent kind is
+            // uncached, and reading a capture out of it (NFSMW_FRAME_TAP's minimap, ten a second) kept a third of a
+            // little core busy in FinishRegionCapture, a measuring tool's own load in the measurements.
+            ai.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+            if (ai.memoryTypeIndex == UINT32_MAX)
+                ai.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
             if (vkAllocateMemory(s_device, &ai, nullptr, &c.memory) != VK_SUCCESS)
             {
                 vkDestroyBuffer(s_device, c.buffer, nullptr);
@@ -1614,6 +1619,8 @@ namespace video
             void* mapped = nullptr;
             if ((bgr || rgb) && vkMapMemory(s_device, c.memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS)
             {
+                const VkMappedMemoryRange range{ VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, c.memory, 0, VK_WHOLE_SIZE };
+                vkInvalidateMappedMemoryRanges(s_device, 1, &range);  // (cached, not coherent memory: see RecordRegionCapture)
                 // One bulk copy out first: the memory is uncached on phones, where byte reads cost ~35 ms a capture.
                 const std::vector<uint8_t> copy(static_cast<const uint8_t*>(mapped), static_cast<const uint8_t*>(mapped) + size_t(c.width) * c.height * 4);
                 const uint8_t* px = copy.data();

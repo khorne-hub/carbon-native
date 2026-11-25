@@ -24,9 +24,28 @@
 #include <cpu/guest_time.h>
 #include <cpu/gpu_wait_backoff.h>
 #include <debug/timeline.h>
+#include <gpu/command_processor.h>
 
 extern "C" PPC_FUNC(__imp__sub_826E0088);
 extern "C" PPC_FUNC(__imp__sub_826DBBB0);
+extern "C" PPC_FUNC(__imp__sub_826DB1E8);
+extern "C" PPC_FUNC(__imp__sub_826DB208);
+
+// D3D's kicks: the two functions that store the ring's write pointer (CP_RB_WPTR, 0x7FC80714; lis r11,0x7FC8 +
+// stw ...,1812(r11), the only such stores in the game). sub_826DB208 (called from five places, and sub_826DB1C0's
+// tail branch) copies packets into the ring first; sub_826DB1E8 only stores. After each, the command processor is
+// woken (gpu::NotifyWork): it sleeps for work instead of polling (gpu/command_processor.cpp, NFSMW_CP_WAKE).
+PPC_FUNC(sub_826DB1E8)
+{
+    __imp__sub_826DB1E8(ctx, base);
+    gpu::NotifyWork(gpu::WorkSource::Kick);
+}
+
+PPC_FUNC(sub_826DB208)
+{
+    __imp__sub_826DB208(ctx, base);
+    gpu::NotifyWork(gpu::WorkSource::Kick);
+}
 
 PPC_FUNC(sub_826DBBB0)
 {
