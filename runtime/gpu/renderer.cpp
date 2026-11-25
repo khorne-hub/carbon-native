@@ -964,6 +964,16 @@ namespace gpu::renderer
                     cycle[k].text.c_str());
             }
         }
+        // Android port (nfsc-gpu5): the lean copy (ScaledCopyDispatch: a scaled texture's texels, the front buffer's
+        // image at host resolution) as a draw into an R32_UINT view of the image as a colour attachment, not a compute
+        // dispatch storing through it: the same words (the same shader body), written by the colour output. On ARM's
+        // driver the front buffer's 1x resolve as a draw was ~3x faster than as a dispatch (FrontDirect, s_frontFragMode).
+        // NFSMW_LEAN_FRAG=1 on, =0 off, =alt in odd 120-frame windows (the images are made attachable while it isn't 0).
+        const int s_leanFragMode = [] {
+            const char* v = std::getenv("NFSMW_LEAN_FRAG");
+            return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+        }();
+        bool LeanFragOn() { return s_leanFragMode == 1 || (s_leanFragMode == 2 && s_frame / 120 % 2 == 1); }
         // The after-grade resolve (Resolve, NFSMW_SKIP_AFTERGRADE): the last one's destination and frame, whether
         // it was left out, and the last frame a draw read that texture right after one (LookupTexture).
         uint32_t s_afterGradeBase = 0;
@@ -5455,6 +5465,7 @@ void main()
             // The same, a 2D view of each layer: [0] is storeView, and a
             // direct cube (NFSMW_DIRECT_CUBE) has one per face.
             VkImageView storeViews[6] = {};
+            bool attachable = false;  // scaled: storeView is a colour attachment too (s_leanFragMode, the lean copy as a draw)
             std::unordered_map<uint32_t, VkImageView> views;  // by swizzle
             // Sampled from this depth image instead of its own (a deferred
             // shadow resolve's source; see ShadowLend), while set.
@@ -6099,8 +6110,10 @@ void main()
                     // A cube's image and views are untried on some drivers
                     // (MoltenVK: 2D R32_UINT views of a cube's layers): one
                     // turned down is staged instead, below.
+                    t.attachable = scaled && !cube && s_leanFragMode != 0;  // (the lean copy as a draw: s_leanFragMode)
                     t.image = CreateImage(VK_IMAGE_TYPE_2D, fi.vk, { t.width, t.height, 1 }, layers,
-                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | (direct1x ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0),
+                        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | (direct1x ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0) |
+                            (t.attachable ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0),
                         cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT,
                         VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | (cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0),
                         1, &list, &sampled, cube);
@@ -9948,7 +9961,8 @@ void main()
             {
                 // (Sampled as RGBA8 by the presenter with NFSMW_FRONT_VIEW: see FrontViewComponents.)
                 f->image = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, { w, h, 1 }, 1,
-                    VK_IMAGE_USAGE_STORAGE_BIT | (s_frontViewMode ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u), VK_IMAGE_VIEW_TYPE_2D,
+                    VK_IMAGE_USAGE_STORAGE_BIT | (s_frontViewMode ? VK_IMAGE_USAGE_SAMPLED_BIT : 0u) |
+                        (s_leanFragMode ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u), VK_IMAGE_VIEW_TYPE_2D,
                     VK_IMAGE_ASPECT_COLOR_BIT, s_frontViewMode ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u, 1, nullptr, nullptr, true);
                 if (!f->image.image)
                 {
@@ -9972,22 +9986,197 @@ void main()
             f->frame = s_frame;
         }
 
+        // The lean copy as a draw (s_leanFragMode): kScaledCopyGlsl's body in a fragment shader, its word the colour.
+        const char* kLeanFragFs = R"(#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+layout(set = 0, binding = 0) uniform texture2D src;
+layout(push_constant) uniform P
+{
+    ivec2 origin;
+    uvec2 size;
+    uvec2 srcSize, dstSize;
+    uint format, endian, flags;
+    float expScale;
+    uint hostEndian, hostConvert;
+} p;
+layout(location = 0) out uint o;
+)" GLSL_SWAP_WORD_RESOLVE R"(
+uint unorm(float v, float m) { return uint(clamp(v, 0.0, 1.0) * m + 0.5); }
+)" GLSL_DEPTH24_PACK R"(
+uint pack32(vec4 c)
+{
+    switch (p.format)
+    {
+    case 6u: case 14u: return packUnorm4x8(c);
+    case 7u: return unorm(c.r, 1023.0) | (unorm(c.g, 1023.0) << 10) | (unorm(c.b, 1023.0) << 20) | (unorm(c.a, 3.0) << 30);
+    case 22u: case 23u: return packDepth24(c.r) << 8;
+    case 25u: return packSnorm2x16(c.rg);
+    case 31u: return packHalf2x16(c.rg);
+    case 33u: case 36u: return floatBitsToUint(c.r);
+    default: return packUnorm4x8(c);
+    }
+}
+void main()
+{
+    ivec2 h = ivec2(gl_FragCoord.xy);
+    vec4 v = texelFetch(src, clamp(h, ivec2(0), ivec2(p.srcSize) - 1), 0);
+    if ((p.flags & 2u) == 0u)
+    {
+        v *= p.expScale;
+        if ((p.flags & 1u) != 0u) v = v.bgra;
+    }
+    uint w = swapWord(swapWord(pack32(v), p.endian), p.hostEndian);
+    if (p.hostConvert == 4u)
+        w = floatBitsToUint(float(w >> 8) / 16777215.0);
+    o = w;
+}
+)";
+        VkPipeline s_leanFragPipeline = VK_NULL_HANDLE;
+        VkPipelineLayout s_leanFragLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout s_leanFragSetLayout = VK_NULL_HANDLE;
+        bool s_leanFragFailed = false;
+        uint64_t s_leanFragDraws = 0;
+        bool EnsureLeanFragPipeline()
+        {
+            if (s_leanFragPipeline || s_leanFragFailed)
+                return s_leanFragPipeline != VK_NULL_HANDLE;
+            s_leanFragFailed = true;
+            std::string log;
+            auto vs = CompileGlsl(kFrontFragVs, GLSLANG_STAGE_VERTEX, log, "");
+            auto fs = CompileGlsl(kLeanFragFs, GLSLANG_STAGE_FRAGMENT, log, "");
+            if (vs.empty() || fs.empty())
+            {
+                fprintf(stderr, "[renderer] lean copies as a draw: shaders failed (off):\n%s\n", log.c_str());
+                return false;
+            }
+            VkDescriptorSetLayoutBinding b{ 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+            VkDescriptorSetLayoutCreateInfo dslci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+            dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+            dslci.bindingCount = 1;
+            dslci.pBindings = &b;
+            Check(pushfb::CreateDescriptorSetLayout(s_dev, &dslci, nullptr, &s_leanFragSetLayout), "lean frag set layout");
+            VkPushConstantRange range{ VK_SHADER_STAGE_FRAGMENT_BIT, 0, uint32_t(sizeof(ScaledCopyConstants)) };
+            VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+            plci.setLayoutCount = 1;
+            plci.pSetLayouts = &s_leanFragSetLayout;
+            plci.pushConstantRangeCount = 1;
+            plci.pPushConstantRanges = &range;
+            Check(pushfb::CreatePipelineLayout(s_dev, &plci, nullptr, &s_leanFragLayout), "lean frag pipeline layout");
+            VkShaderModule vm = CreateModule(vs), fm = CreateModule(fs);
+            VkPipelineShaderStageCreateInfo stages[2] = {
+                { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vm, "main", nullptr },
+                { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fm, "main", nullptr },
+            };
+            VkPipelineVertexInputStateCreateInfo vi{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+            VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+            ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            VkPipelineViewportStateCreateInfo vp{ VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+            vp.viewportCount = 1;
+            vp.scissorCount = 1;
+            VkPipelineRasterizationStateCreateInfo rs{ VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+            rs.polygonMode = VK_POLYGON_MODE_FILL;
+            rs.cullMode = VK_CULL_MODE_NONE;
+            rs.lineWidth = 1.0f;
+            VkPipelineMultisampleStateCreateInfo ms{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+            ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+            VkPipelineDepthStencilStateCreateInfo dss{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+            VkPipelineColorBlendAttachmentState att{};
+            att.colorWriteMask = 0xF;
+            VkPipelineColorBlendStateCreateInfo cb{ VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+            cb.attachmentCount = 1;
+            cb.pAttachments = &att;
+            VkDynamicState dyn[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+            VkPipelineDynamicStateCreateInfo ds{ VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+            ds.dynamicStateCount = 2;
+            ds.pDynamicStates = dyn;
+            const VkFormat format = VK_FORMAT_R32_UINT;
+            VkPipelineRenderingCreateInfoKHR rci{ VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
+            rci.colorAttachmentCount = 1;
+            rci.pColorAttachmentFormats = &format;
+            VkGraphicsPipelineCreateInfo gpci{ VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+            gpci.pNext = &rci;
+            gpci.stageCount = 2;
+            gpci.pStages = stages;
+            gpci.pVertexInputState = &vi;
+            gpci.pInputAssemblyState = &ia;
+            gpci.pViewportState = &vp;
+            gpci.pRasterizationState = &rs;
+            gpci.pMultisampleState = &ms;
+            gpci.pDepthStencilState = &dss;
+            gpci.pColorBlendState = &cb;
+            gpci.pDynamicState = &ds;
+            gpci.layout = s_leanFragLayout;
+            VkResult r;
+            {
+                DriverLock driver;
+                r = vkCreateGraphicsPipelines(s_dev, s_pipelineCache, 1, &gpci, nullptr, &s_leanFragPipeline);
+            }
+            vkDestroyShaderModule(s_dev, vm, nullptr);
+            vkDestroyShaderModule(s_dev, fm, nullptr);
+            if (r != VK_SUCCESS)
+            {
+                s_leanFragPipeline = VK_NULL_HANDLE;
+                fprintf(stderr, "[renderer] lean copies as a draw: no pipeline (%d, off)\n", int(r));
+                return false;
+            }
+            s_leanFragFailed = false;
+            fprintf(stderr, "[renderer] lean copies as a draw: on%s\n", s_leanFragMode == 2 ? " (NFSMW_LEAN_FRAG=alt)" : "");
+            return true;
+        }
+        // Records the lean copy `cc` into `storeView` (an attachable R32_UINT view, dstWidth x dstHeight) as a draw.
+        bool LeanFragDraw(RenderTarget& source, VkImageView storeView, uint32_t dstWidth, uint32_t dstHeight, const ScaledCopyConstants& cc)
+        {
+            if (!EnsureLeanFragPipeline())
+                return false;
+            EndPass();
+            Begin();
+            VkRenderingAttachmentInfoKHR ca{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
+            ca.imageView = storeView;
+            ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ca.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;  // (every pixel of the area drawn)
+            ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            const VkRect2D area{ { cc.originX, cc.originY }, { cc.width, cc.height } };
+            VkRenderingInfoKHR ri{ VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
+            ri.renderArea = area;
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &ca;
+            dcr::BeginRendering(s_vk->cmdBeginRendering, s_cmd, &ri);
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_leanFragPipeline);
+            const VkViewport viewport{ 0.0f, 0.0f, float(dstWidth), float(dstHeight), 0.0f, 1.0f };
+            vkCmdSetViewport(s_cmd, 0, 1, &viewport);
+            vkCmdSetScissor(s_cmd, 0, 1, &area);
+            VkDescriptorImageInfo ii{ VK_NULL_HANDLE, source.sampleView, VK_IMAGE_LAYOUT_GENERAL };
+            VkWriteDescriptorSet w{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii,
+                nullptr, nullptr };
+            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_leanFragLayout, 0, 1, &w);
+            vkCmdPushConstants(s_cmd, s_leanFragLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(cc), &cc);
+            vkCmdDraw(s_cmd, 3, 1, 0, 0);
+            dcr::EndRendering(s_vk->cmdEndRendering, s_cmd);
+            s_stateEpoch++;  // (the graphics state bound here isn't the draws')
+            // Its colour writes before what reads the texture (the caller's ResolveBarrier keeps the vertex stages' part).
+            NarrowBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+            if (s_leanFragDraws++ == 0)
+                fprintf(stderr, "[renderer] lean copies as a draw: the first %ux%u at %d,%d\n", cc.width, cc.height, cc.originX, cc.originY);
+            return true;
+        }
+
         // The lean copy: `source`'s host pixels of guest rectangle r (+ the tile shift) into `t` at the same host
         // coordinates (`verify`: compared with what `t` holds instead, see s_leanVerify).
         void ScaledLeanDispatch(RenderTarget& source, Texture& t, const ResolveConstants& rc, const Rect& r, int32_t shiftX, int32_t shiftY,
             bool verify = false);
         void ScaledCopyDispatch(RenderTarget& source, VkImageView storeView, uint32_t dstWidth, uint32_t dstHeight, uint32_t guestWidth,
             uint32_t guestHeight, uint32_t hostEndian, uint32_t hostConvert, const ResolveConstants& rc, const Rect& r, int32_t shiftX,
-            int32_t shiftY, bool verify);
+            int32_t shiftY, bool verify, bool attachable = false);
         void ScaledLeanDispatch(RenderTarget& source, Texture& t, const ResolveConstants& rc, const Rect& r, int32_t shiftX, int32_t shiftY,
             bool verify)
         {
             ScaledCopyDispatch(source, t.storeView, t.width, t.height, t.guestWidth, t.guestHeight, t.endian, t.convert, rc, r, shiftX, shiftY,
-                verify);
+                verify, t.attachable);
         }
         void ScaledCopyDispatch(RenderTarget& source, VkImageView storeView, uint32_t dstWidth, uint32_t dstHeight, uint32_t guestWidth,
             uint32_t guestHeight, uint32_t hostEndian, uint32_t hostConvert, const ResolveConstants& rc, const Rect& r, int32_t shiftX,
-            int32_t shiftY, bool verify)
+            int32_t shiftY, bool verify, bool attachable)
         {
             if (verify && !s_leanVerifyPipeline)
             {
@@ -10030,6 +10219,8 @@ void main()
                 return;
             const ScaledCopyConstants cc{ x0, y0, uint32_t(x1 - x0), uint32_t(y1 - y0), source.width, source.height, dstWidth, dstHeight,
                 rc.format, rc.endian, rc.flags & 3u, rc.expScale, hostEndian, hostConvert };
+            if (attachable && !verify && LeanFragOn() && LeanFragDraw(source, storeView, dstWidth, dstHeight, cc))
+                return;
             VkDescriptorImageInfo ii{ VK_NULL_HANDLE, source.sampleView, VK_IMAGE_LAYOUT_GENERAL };
             VkDescriptorImageInfo hi{ VK_NULL_HANDLE, storeView, VK_IMAGE_LAYOUT_GENERAL };
             VkDescriptorBufferInfo bi{ s_leanVerifyBuffer, 0, 16 };
@@ -11049,7 +11240,8 @@ void main()
                         const bool timed = s_profiling && ProfileWorkBegin(std::format("resolve {}x{} src f{} p{} -> {:08X} f{} front at host resolution",
                             rc.width, rc.height, source->format, pitch, rc.destBase, format));
                         // The words as the pool would hold them (no texture endianness, no conversion).
-                        ScaledCopyDispatch(*source, f.image.view, f.width, f.height, f.guestWidth, f.guestHeight, 0u, 0u, rc, r, shiftX, shiftY, false);
+                        ScaledCopyDispatch(*source, f.image.view, f.width, f.height, f.guestWidth, f.guestHeight, 0u, 0u, rc, r, shiftX, shiftY, false,
+                            s_leanFragMode != 0);
                         ResolveBarrier(0, 0, 0);
                         ProfileWorkEnd(timed);
                         f.rangeBase = rangeBase;
