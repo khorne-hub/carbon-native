@@ -37,6 +37,11 @@
 // drops such a frame); a frame that runs past data that can never come is
 // skipped.
 // NFSMW_XMA_SILENT=1 outputs zero PCM at the same rate.
+//
+// The passes stay in the kick: Carbon looks at a context right after
+// kicking it (NFSMW_XMA_STATS on a phone: 96% of the kicks looked at within
+// 20 us), so a decoder thread of its own only made the game's sound thread
+// wait for it (tried: 300-400 ms a second of waiting on a Moto g06).
 #include <stdafx.h>
 #include <kernel/function.h>
 #include <kernel/vmem.h>
@@ -187,6 +192,28 @@ namespace
         data[pos >> 3] = uint8_t(v ? data[pos >> 3] | mask : data[pos >> 3] & ~mask);
     }
 
+    // `n` bits (MSB first) from bit `srcPos` of `src` to bit `dstPos` of
+    // `dst`: bit by bit up to a destination byte, then a byte at a time (the
+    // bit-at-a-time copy was a third of the decoding's CPU on a phone).
+    // Reads no byte of `src` outside the bits copied.
+    void CopyBits(uint8_t* dst, uint32_t dstPos, const uint8_t* src, uint32_t srcPos, uint32_t n)
+    {
+        for (; n && (dstPos & 7); n--)
+            PutBit(dst, dstPos++, Bit(src, srcPos++));
+        const uint32_t bytes = n >> 3;
+        uint8_t* d = dst + (dstPos >> 3);
+        const uint8_t* sp = src + (srcPos >> 3);
+        if (const uint32_t shift = srcPos & 7; shift == 0)
+            memcpy(d, sp, bytes);
+        else
+            for (uint32_t i = 0; i < bytes; i++)
+                d[i] = uint8_t((sp[i] << shift) | (sp[i + 1] >> (8 - shift)));
+        dstPos += bytes * 8;
+        srcPos += bytes * 8;
+        for (n -= bytes * 8; n; n--)
+            PutBit(dst, dstPos++, Bit(src, srcPos++));
+    }
+
     const AVCodec* s_codec = nullptr;
     AVPacket* s_packet = nullptr;
     AVFrame* s_frame = nullptr;
@@ -198,11 +225,22 @@ namespace
     struct XmaStats
     {
         uint64_t frames = 0, silentFrames = 0, loops = 0, ringFull = 0, starved = 0, unstarved = 0, stalls = 0, skipped = 0;
+        int64_t serviceNs = 0;  // in the passes (Service)
+        // From a kick to the game's next look at that context (an offset or a
+        // valid flag): under 20 us, 20-200 us, 0.2-2 ms, 2+ ms; never looked.
+        uint32_t lookAfter[4] = {};
         // API calls in the window
         uint32_t creates = 0, releases = 0, inits = 0, enables = 0, disables = 0, inputValid = 0, outputValid = 0,
             blockWhileInUse = 0, seeks = 0, loopData = 0;
     };
     XmaStats s_stats;
+    const bool s_statsOn = std::getenv("NFSMW_XMA_STATS") != nullptr;
+    int64_t s_kickNs[320] = {};  // CONTEXT_COUNT; the last kick not looked at yet (NFSMW_XMA_STATS)
+
+    int64_t NowNs()
+    {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
     uint32_t s_contextArray = 0;  // guest address of the 320-context array
     HostState s_state[CONTEXT_COUNT];
     std::atomic<bool> s_logStarted{ false };
@@ -406,8 +444,12 @@ namespace
             const uint8_t* packet = StreamPacket(c, index, pending);
             if (!packet)
                 break;
-            for (; offset < BITS_PER_PACKET && copied < bits; offset++, copied++)
-                PutBit(out, copied, Bit(packet, offset));
+            if (offset < BITS_PER_PACKET)
+            {
+                const uint32_t n = std::min(BITS_PER_PACKET - offset, bits - copied);
+                CopyBits(out, copied, packet, offset, n);
+                copied += n;
+            }
             uint32_t skip = SkipCount(packet);
             index += (skip == 0xFF ? 0 : skip) + 1;
             offset = HEADER_BITS;
@@ -437,8 +479,7 @@ namespace
             static uint8_t packets[2][PACKET_SIZE + AV_INPUT_BUFFER_PADDING_SIZE];
             uint32_t first = std::min(length, PAYLOAD_BITS);
             memset(packets[0], 0, PACKET_SIZE);
-            for (uint32_t i = 0; i < first; i++)
-                PutBit(packets[0], HEADER_BITS + i, Bit(frameBits, i));
+            CopyBits(packets[0], HEADER_BITS, frameBits, 0, first);
             int count = 1;
             if (length > PAYLOAD_BITS)
             {
@@ -447,8 +488,7 @@ namespace
                 packets[1][0] = uint8_t(rest >> 13);
                 packets[1][1] = uint8_t(rest >> 5);
                 packets[1][2] = uint8_t(rest << 3);
-                for (uint32_t i = 0; i < rest; i++)
-                    PutBit(packets[1], HEADER_BITS + i, Bit(frameBits, PAYLOAD_BITS + i));
+                CopyBits(packets[1], HEADER_BITS, frameBits, PAYLOAD_BITS, rest);
                 count = 2;
             }
             uint32_t trailer = length - 1;  // the frame's last bit
@@ -757,10 +797,12 @@ namespace
             outValid += c.output_buffer_valid;
             outPending += c.output_buffer_write_offset != c.output_buffer_read_offset;
         }
-        fprintf(stderr, "[xma] stats: %llu frames (%llu silent, %llu skipped), %llu loops, %llu ring-full, %llu starved (%llu undone), %llu split-frame waits | "
+        fprintf(stderr, "[xma] stats: %llu frames (%llu silent, %llu skipped) in %.1f ms of passes, %llu loops, %llu ring-full, %llu starved (%llu undone), %llu split-frame waits | "
+            "looked at after a kick: %u <20us %u <200us %u <2ms %u later | "
             "contexts: %u allocated, %u with input, %u output valid, %u unread | calls: %u create %u release %u init %u enable %u disable "
             "%u input-valid %u output-valid %u block %u seek %u loop\n",
             (unsigned long long)s_stats.frames, (unsigned long long)s_stats.silentFrames, (unsigned long long)s_stats.skipped,
+            s_stats.serviceNs / 1e6, s_stats.lookAfter[0], s_stats.lookAfter[1], s_stats.lookAfter[2], s_stats.lookAfter[3],
             (unsigned long long)s_stats.loops, (unsigned long long)s_stats.ringFull, (unsigned long long)s_stats.starved,
             (unsigned long long)s_stats.unstarved, (unsigned long long)s_stats.stalls,
             allocated, withInput, outValid, outPending, s_stats.creates, s_stats.releases, s_stats.inits, s_stats.enables,
@@ -815,6 +857,19 @@ namespace
         fprintf(stderr, "[xma] loop via %s: count %u start %u end %u subframe end %u skip %u | in0 %u pk, read %u\n", how,
             uint32_t(c.loop_count), uint32_t(c.loop_start), uint32_t(c.loop_end), uint32_t(c.loop_subframe_end),
             uint32_t(c.loop_subframe_skip), uint32_t(c.input_buffer_0_packet_count), uint32_t(c.input_buffer_read_offset));
+    }
+
+    // NFSMW_XMA_STATS: the game looks at a context (under s_mutex).
+    void NoteLook(void* context)
+    {
+        if (!s_statsOn)
+            return;
+        int i = ContextIndex(context);
+        if (i < 0 || !s_kickNs[i])
+            return;
+        const int64_t us = (NowNs() - s_kickNs[i]) / 1000;
+        s_stats.lookAfter[us < 20 ? 0 : us < 200 ? 1 : us < 2000 ? 2 : 3]++;
+        s_kickNs[i] = 0;
     }
 
     template<typename F>
@@ -946,12 +1001,12 @@ uint32_t XMASetInputBuffer1(void* context, uint32_t buffer, uint32_t packetCount
 
 uint32_t XMAIsInputBuffer0Valid(void* context)
 {
-    return WithContext(context, [](XmaContextData& c) { return uint32_t(c.input_buffer_0_valid); });
+    return WithContext(context, [&](XmaContextData& c) { NoteLook(context); return uint32_t(c.input_buffer_0_valid); });
 }
 
 uint32_t XMAIsInputBuffer1Valid(void* context)
 {
-    return WithContext(context, [](XmaContextData& c) { return uint32_t(c.input_buffer_1_valid); });
+    return WithContext(context, [&](XmaContextData& c) { NoteLook(context); return uint32_t(c.input_buffer_1_valid); });
 }
 
 uint32_t XMASetInputBuffer0Valid(void* context)
@@ -968,7 +1023,7 @@ uint32_t XMASetInputBuffer1Valid(void* context)
 
 uint32_t XMAIsOutputBufferValid(void* context)
 {
-    return WithContext(context, [](XmaContextData& c) { return uint32_t(c.output_buffer_valid); });
+    return WithContext(context, [&](XmaContextData& c) { NoteLook(context); return uint32_t(c.output_buffer_valid); });
 }
 
 uint32_t XMASetOutputBufferValid(void* context)
@@ -979,7 +1034,7 @@ uint32_t XMASetOutputBufferValid(void* context)
 
 uint32_t XMAGetOutputBufferReadOffset(void* context)
 {
-    return WithContext(context, [](XmaContextData& c) { return uint32_t(c.output_buffer_read_offset); });
+    return WithContext(context, [&](XmaContextData& c) { NoteLook(context); return uint32_t(c.output_buffer_read_offset); });
 }
 
 uint32_t XMASetOutputBufferReadOffset(void* context, uint32_t value)
@@ -1009,7 +1064,7 @@ uint32_t XMAGetOutputBufferWriteOffset(void* context)
             windowStart = now;
         }
     }
-    return WithContext(context, [](XmaContextData& c) { return uint32_t(c.output_buffer_write_offset); });
+    return WithContext(context, [&](XmaContextData& c) { NoteLook(context); return uint32_t(c.output_buffer_write_offset); });
 }
 
 uint32_t XMAEnableContext(void* context)
@@ -1020,7 +1075,20 @@ uint32_t XMAEnableContext(void* context)
     // The hardware starts on the kick; the game's players poll for the result
     // right away, so the pass runs now.
     if (int i = ContextIndex(context); i >= 0)
-        Service(uint32_t(i));
+    {
+        if (s_statsOn)
+        {
+            const int64_t t0 = NowNs();
+            Service(uint32_t(i));
+            const int64_t t1 = NowNs();
+            s_stats.serviceNs += t1 - t0;
+            if (s_kickNs[i])
+                s_stats.lookAfter[3]++;  // the last kick was never looked at
+            s_kickNs[i] = t1;
+        }
+        else
+            Service(uint32_t(i));
+    }
     return 0;
 }
 
