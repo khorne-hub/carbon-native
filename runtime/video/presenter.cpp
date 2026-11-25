@@ -195,6 +195,9 @@ namespace video
         // each pass's post-processing GPU time per frame (anti-aliasing and
         // the UI included, as in [perf]): the same scenes, the same clocks.
         const bool s_upscaleAb = [] { const char* v = std::getenv("NFSMW_UPSCALE_AB"); return v && v[0] == '1'; }();
+        // Development (Android's poke.txt, SetPresentDev): the tone pass left out (0; -1/1: the setting's) and the UI
+        // left out (0), to measure their share of the pass (MALI.md round 8).
+        std::atomic<int> s_devTone{ -1 }, s_devUi{ -1 };
         uint64_t s_abFrames[3]{}, s_abNs[3]{}, s_abAaNs[3]{};  // by upscale::Pass; main thread
         std::vector<VkSemaphore> s_renderDone;  // one per swapchain image
         std::mutex s_queueMutex;
@@ -5893,7 +5896,7 @@ void main()
             // Brightness, the 360's display gamma and Cooler Colors: false at
             // Brightness 0 with the gamma and Cooler Colors off, and then the
             // scale pass below is exactly as before.
-            const bool tone = scaleInput && PrepareTone(cmd);
+            const bool tone = scaleInput && PrepareTone(cmd) && s_devTone.load(std::memory_order_relaxed) != 0;
             // The pass that draws the picture (video/upscale.h): FSR 1's
             // EASU first, outside the swapchain image's pass.
             VkPipeline rcas = VK_NULL_HANDLE;
@@ -6010,7 +6013,7 @@ void main()
             }
             else
             {
-                if (uiFrame)
+                if (uiFrame && s_devUi.load(std::memory_order_relaxed) != 0)
                     ui::Draw(cmd);
                 s_context.cmdEndRendering(cmd);
             }
@@ -6819,6 +6822,15 @@ void main()
     int64_t LastGuestVblank()
     {
         return s_guestVblank.load(std::memory_order_relaxed);
+    }
+
+    void SetPresentDev(int tone, int ui)
+    {
+        if (tone != -2)
+            s_devTone.store(tone, std::memory_order_relaxed);
+        if (ui != -2)
+            s_devUi.store(ui, std::memory_order_relaxed);
+        fprintf(stderr, "[video] dev: tone %d, UI %d\n", s_devTone.load(), s_devUi.load());
     }
 
     PostTiming GetPostTiming()

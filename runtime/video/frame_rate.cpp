@@ -20,6 +20,7 @@ namespace video
     {
         // Auto's choice, and why it's there (FrameRateReason), for any thread.
         std::atomic<int> s_rate{ 60 };
+        std::atomic<int> s_rateOverride{ 0 };  // SetFrameRateOverride
         std::atomic<FrameRateReason> s_reason{ FrameRateReason::None };
         // Frame Rate changed (the menu, a reload): Auto starts over at 60.
         std::atomic<bool> s_restart{ true };
@@ -97,8 +98,12 @@ namespace video
         }
     }
 
+    void SetFrameRateOverride(int fps) { s_rateOverride.store(fps == 30 || fps == 60 ? fps : 0, std::memory_order_relaxed); }
+
     int FrameRate()
     {
+        if (const int forced = s_rateOverride.load(std::memory_order_relaxed))
+            return forced;
         int32_t setting = settings::GetInt(settings::Id::FrameRate);
         return setting == settings::kFrameRateAuto ? s_rate.load(std::memory_order_relaxed) : setting;
     }

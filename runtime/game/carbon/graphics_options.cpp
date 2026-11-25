@@ -35,6 +35,8 @@
 
 #ifdef __ANDROID__
 #include <port/port_settings.h>
+#include <video/frame_rate.h>
+#include <video/presenter.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -83,6 +85,7 @@ namespace
     uint64_t s_realFrame = 0;
     // NFSC_POKE=1 (env.txt): read poke.txt.
     const bool s_pokeDev = [] { const char* v = std::getenv("NFSC_POKE"); return v && v[0] == '1'; }();
+    float s_carLodPoke = 0.0f;  // "set carlod N" (tenths: 25 = x2.5), measuring; 0: the world detail's (ApplyCarLod)
 
     void ReadPokes()
     {
@@ -117,7 +120,7 @@ namespace
             }
             char key[32] = {};
             int iv = 0;
-            if (std::sscanf(line, "set %31s %d", key, &iv) == 2)  // "set world|env|road|mirror|blur N": our settings, live
+            if (std::sscanf(line, "set %31s %d", key, &iv) == 2)  // "set world|env|road|mirror|blur|scale|rate|tone|ui N", live
             {
                 port::Prefs& pr = port::P();
                 if (!std::strcmp(key, "world")) pr.gameWorldDetail = iv;
@@ -125,6 +128,13 @@ namespace
                 else if (!std::strcmp(key, "road")) pr.gameRoadReflection = iv != 0;
                 else if (!std::strcmp(key, "mirror")) pr.gameMirror = iv != 0;
                 else if (!std::strcmp(key, "blur")) pr.gameMotionBlur = iv;
+                // (Measuring: the 3D resolution, live at the next swap; the frame rate forced, 0 lets go; the
+                // presenter's tone pass and UI, video::SetPresentDev.)
+                else if (!std::strcmp(key, "scale")) pr.sceneScale = iv;
+                else if (!std::strcmp(key, "rate")) video::SetFrameRateOverride(iv);
+                else if (!std::strcmp(key, "tone")) video::SetPresentDev(iv, -2);
+                else if (!std::strcmp(key, "ui")) video::SetPresentDev(-2, iv);
+                else if (!std::strcmp(key, "carlod")) s_carLodPoke = float(iv) / 10.0f;
                 fprintf(stderr, "[detail] set %s %d\n", key, iv);
                 continue;
             }
@@ -228,7 +238,7 @@ namespace
         }
         if (state < 0)
             return;
-        const float factor = envFactor > 0.0f ? envFactor : world == 0 ? 2.5f : world == 1 ? 1.5f : 1.0f;
+        const float factor = s_carLodPoke > 0.0f ? s_carLodPoke : envFactor > 0.0f ? envFactor : world == 0 ? 2.5f : world == 1 ? 1.5f : 1.0f;
         if (factor == applied)
             return;
         applied = factor;
