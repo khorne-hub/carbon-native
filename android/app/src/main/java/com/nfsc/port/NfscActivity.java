@@ -51,6 +51,20 @@ public class NfscActivity extends SDLActivity {
     static final String TAG = "NFSC";
     static final String GAME_LIB = "libspeedbreaker.so";
 
+    /**
+     * Samsung's Game Booster (its panel and profiles) ignores the manifest's category: it takes the one the installer
+     * set. Installed as its own installer (adb install -i com.nfsc.native), the app may set it itself; else this is
+     * refused and nothing changes. As the MH ports.
+     */
+    private void declareGame() {
+        try {
+            getPackageManager().setApplicationCategoryHint(getPackageName(), android.content.pm.ApplicationInfo.CATEGORY_GAME);
+            jlog("category hint: game");
+        } catch (RuntimeException e) {
+            jlog("category hint: " + e.getMessage());
+        }
+    }
+
     File gameLib() {
         return new File(getFilesDir(), GAME_LIB);
     }
@@ -105,6 +119,7 @@ public class NfscActivity extends SDLActivity {
         File ext = getExternalFilesDir(null);
         if (ext != null)
             startJavaLog(ext);
+        declareGame();
         try {
             if (ext != null) {
                 File game = new File(ext, "game/files");
