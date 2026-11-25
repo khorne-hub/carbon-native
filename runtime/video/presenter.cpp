@@ -5821,6 +5821,7 @@ void main()
                 frameShift = s_follow.shift;
                 frameTarget = s_follow.target;
                 frameMade = 2;
+                s_frameComponents = 0;  // (the history's copy: RGBA8 as it is)
                 s_follow = {};
             }
             else
@@ -6096,12 +6097,13 @@ void main()
                         vkWaitForFences(s_device, 1, &s_frames[i].inFlight, VK_TRUE, UINT64_MAX);
             const framegen::Gpu g{ s_device, s_physical, s_queueFamily, FindMemoryType, pushfb::Push() };
             framegen::Out out;
-            if (!framegen::Record(g, cmd, s_frameIndex, gpuImage, w, h, fgMake, fgT, fgHud, out))
+            if (!framegen::Record(g, cmd, s_frameIndex, gpuImage, w, h, fgMake, fgT, fgHud, out, s_frameComponents))
                 framegen::Restart();
             else if (out.made && out.kept)
             {
                 gpuImage = out.made;
                 s_lastImage = out.made;
+                s_frameComponents = s_lastComponents = 0;  // (ours: RGBA8 as it is)
                 fgKept = out.kept;
                 frameMade = 1;
                 s_fgCounts.made++;
