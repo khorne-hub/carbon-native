@@ -283,7 +283,11 @@ namespace ui
         void ReleaseHeldPress(bool deliver)
         {
             // (A menu closed meanwhile: nothing to give it to.)
-            if (deliver && s_capturing.load(std::memory_order_relaxed))
+            bool capturing = s_capturing.load(std::memory_order_relaxed);
+#ifdef __ANDROID__
+            capturing = capturing || port::touch::Editing();  // (the controls' editor: a menu too)
+#endif
+            if (deliver && capturing)
                 for (const SDL_Event& e : s_heldPress)
                     ImGui_ImplSDL3_ProcessEvent(&e);
             s_heldPress.clear();

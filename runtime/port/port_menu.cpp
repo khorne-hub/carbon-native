@@ -1004,8 +1004,9 @@ namespace port
         // Header and Close.
         ImGui::SetCursorScreenPos(wa);
         ImGui::BeginGroup();
-        ImGui::PushItemWidth(wb.x - wa.x - 180 * s);
-        ImGui::BeginChild("##hdr", ImVec2(wb.x - wa.x - 170 * s, 78 * s), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
+        // (Clear of SAVE and CLOSE: a child over them would take their touches.)
+        ImGui::PushItemWidth(wb.x - wa.x - 330 * s);
+        ImGui::BeginChild("##hdr", ImVec2(wb.x - wa.x - 320 * s, 78 * s), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoBackground);
         Header(L("AJUSTES", "SETTINGS"), L("NFS Carbon para Android", "NFS Carbon for Android"));
         ImGui::EndChild();
         ImGui::PopItemWidth();

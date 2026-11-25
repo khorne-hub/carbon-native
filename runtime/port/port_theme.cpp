@@ -353,11 +353,11 @@ namespace port::theme
                 stroke(Alpha(HALO, 0.62f * alpha), thick + 4.0f * s);
             if (b > 0.0f)
             {
-                stroke(Alpha(col, 0.03f * b * alpha), thick + 24.0f * s);
-                stroke(Alpha(col, 0.055f * b * alpha), thick + 15.0f * s);
+                stroke(Alpha(col, 0.05f * b * alpha), thick + 26.0f * s);
+                stroke(Alpha(col, 0.09f * b * alpha), thick + 16.0f * s);
             }
-            stroke(Alpha(col, (0.07f + 0.04f * b) * alpha), thick + 9.0f * s);
-            stroke(Alpha(col, (0.17f + 0.10f * b) * alpha), thick + 4.0f * s);
+            stroke(Alpha(col, (0.07f + 0.07f * b) * alpha), thick + 9.0f * s);
+            stroke(Alpha(col, (0.17f + 0.15f * b) * alpha), thick + 4.0f * s);
             stroke(Alpha(col, alpha), thick);
             if (core)
                 stroke(Alpha(Mix(col, IM_COL32(255, 255, 255, 255), 0.72f + 0.16f * b), (0.8f + 0.15f * b) * alpha), thick * (0.38f + 0.04f * b));
