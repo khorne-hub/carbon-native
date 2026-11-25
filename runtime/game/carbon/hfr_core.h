@@ -663,6 +663,10 @@ namespace hfr::core
             bool enabled = true;       // NFSMW_HFR_LOAD=0: no check
             bool sustainCheck = true;  // off Apple's systems
             bool hasLite = true;       // a lite set exists (passes the lite step leaves out)
+            // A rate the player chose (Android's Target FPS 90/120): kept whatever the pictures cost (no lite step,
+            // no even 60 for the load, an overrun or a ghost); only the cuts' short holds (RequestSixty with why 2,
+            // at most kCutHoldNs) stop the in-between pictures, and they come back as soon as the hold is over.
+            bool fixed = false;
         };
         LoadCheck() = default;
         explicit LoadCheck(Config c) : m_config(c) {}
@@ -690,7 +694,7 @@ namespace hfr::core
         }
         void NoteLatePicture()
         {
-            if (m_config.enabled && !Overloaded())
+            if (m_config.enabled && !m_config.fixed && !Overloaded())
                 RequestSixty(late::kFirstNs, 1);
         }
 
@@ -721,6 +725,33 @@ namespace hfr::core
             if (!m_config.enabled)
                 return;
             State& l = m_state;
+            if (m_config.fixed)
+            {
+                // The chosen rate: a cut holds the in-between pictures back for its short hold, nothing else does.
+                m_overran.store(false, std::memory_order_relaxed);
+                if (const int64_t req = m_forceHoldNs.exchange(0, std::memory_order_relaxed))
+                {
+                    m_forceWhy.store(0, std::memory_order_relaxed);
+                    const int64_t hold = std::min(req, kCutHoldNs);
+                    if (!Overloaded())
+                    {
+                        m_overloads++;
+                        m_overloaded.store(true, std::memory_order_relaxed);
+                        log(Fmt("no in-between pictures for %.0f s: a cut (the settings open or just closed, a resume, the refresh grid "
+                                "measured anew); the chosen rate is kept otherwise", double(hold) / 1e9));
+                    }
+                    l.since = now;
+                    l.hold = hold;
+                    return;
+                }
+                if (Overloaded() && now - l.since >= l.hold)
+                {
+                    m_overloaded.store(false, std::memory_order_relaxed);
+                    m_resumedNs.store(now, std::memory_order_relaxed);
+                    log("in-between pictures again: the cut's hold is over");
+                }
+                return;
+            }
             const double cost = std::max(cpMs, gpuMs);
             if (const int64_t req = m_forceHoldNs.exchange(0, std::memory_order_relaxed))
             {
