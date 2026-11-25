@@ -66,6 +66,7 @@ namespace port::touch
             float startX = 0;    // the wheel: where the thumb landed
             uint64_t downAt = 0; // when the finger landed (a quick tap is held a moment: MinHold)
             uint16_t pressBits = 0;  // what it presses, decided as the finger lands (Bits)
+            bool slid = false;       // pressed by a finger that landed on another control and slid onto it
         };
 
         // Defaults. The game's own controls are to be checked with it (phase 2):
@@ -92,7 +93,7 @@ namespace port::touch
                 { "camera", Kind::Button, "CÁMARA", "CAMERA", 0.945f, 0.10f, 0.7f, kRB },
                 { "pause", Kind::Button, "PAUSA", "PAUSE", 0.50f, 0.08f, 0.7f, kStart, false, true, 1.0f, kBoth },
                 { "engage", Kind::Button, "EVENTO", "EVENT", 0.385f, 0.08f, 0.7f, kUp },
-                { "crew", Kind::Button, "EQUIPO", "CREW", 0.565f, 0.24f, 0.8f, kY, false, false },
+                { "crew", Kind::Button, "EQUIPO", "CREW", 0.565f, 0.24f, 0.8f, kY },
                 { "map", Kind::Button, "MAPA", "MAP", 0.055f, 0.10f, 0.7f, kLeft, false, false },
                 { "reset", Kind::Button, "REINICIAR", "RESET", 0.615f, 0.08f, 0.7f, kBack, false, false },
                 { "shiftup", Kind::Button, "CAMBIO +", "SHIFT +", 0.615f, 0.58f, 0.75f, kRsUp, false, false },
@@ -139,6 +140,11 @@ namespace port::touch
         bool s_any = false;          // anything held (Merge takes the axes)
         // Touch > Gas as a lever (Prefs::analogPedals): the gas stays where the finger left it (0..1); racing only.
         float s_gasLever = 0;
+        // Speedbreaker as a switch (the owner's call, 2026-11-25): a tap turns it on (X held) until the next tap.
+        bool s_speedLatch = false;
+        // A controller's stick past the threshold (the touch controls hide while one is used): since when, per axis
+        // (a single reading out there is the Anbernic's own stick twitching, not a player: the prologue's lost controls).
+        uint64_t s_axisSince[8] = {};
         uint64_t s_gasTapAt = 0;     // the last quick tap on the lever (two in a row: back to 0)
         // Arrows (Buttons mode): fingers on the left and right arrows.
         SDL_FingerID s_leftFinger = 0, s_rightFinger = 0;
@@ -343,6 +349,8 @@ namespace port::touch
                         brake = 1.0f;
                 }
             }
+            if (s_speedLatch && ActiveLayer() == kRace)
+                buttons |= kX;
             s_buttons = buttons | s_pulseBits;
             s_gas = std::max(gas, s_pulseGas);
             s_brake = std::max(brake, s_pulseBrake);
@@ -492,12 +500,20 @@ namespace port::touch
             s_g = {};
         }
 
+        bool IsSpeedbreaker(const Control& c) { return !std::strcmp(c.id, "speedbreaker") && ActiveLayer() == kRace; }
+
         void Press(Control& c, SDL_FingerID f, float px, float py)
         {
             c.finger = f;
             c.held = true;
             c.downAt = SDL_GetTicks();
             c.pressBits = Bits(c);
+            if (IsSpeedbreaker(c))
+            {
+                s_speedLatch = !s_speedLatch;  // (X is the switch's, Recompute: the finger presses nothing itself)
+                c.pressBits = 0;
+                fprintf(stderr, "[touch] speedbreaker %s\n", s_speedLatch ? "on" : "off");
+            }
             if (c.kind == Kind::Gas || c.kind == Kind::Brake)
                 c.value = PedalDepth(c, py);
             else if (c.kind == Kind::Steer)
@@ -534,6 +550,111 @@ namespace port::touch
                 break;
             default: break;
             }
+        }
+
+        // A finger on a control moved: a pedal's depth (the lever's only while the finger is on it: slid off onto
+        // another control, it stays where it was left), the steering.
+        void MoveOn(Control& c, SDL_FingerID f, float px, float py)  // s_mutex held
+        {
+            if ((c.kind == Kind::Gas || c.kind == Kind::Brake) && Lever() && !Hit(c, px, py, 0.15f))
+                return;
+            if (c.kind == Kind::Gas || c.kind == Kind::Brake)
+            {
+                c.value = PedalDepth(c, py);
+                if (c.kind == Kind::Gas && Lever())
+                    s_gasLever = c.value;
+            }
+            else if (c.kind == Kind::Steer)
+            {
+                if (P().steer == Steer::Buttons)
+                {
+                    // Sliding across switches arrows.
+                    const bool left = px < c.x * W();
+                    s_leftFinger = left ? f : (s_leftFinger == f ? 0 : s_leftFinger);
+                    s_rightFinger = !left ? f : (s_rightFinger == f ? 0 : s_rightFinger);
+                }
+                else
+                    SteerFrom(c, px, f);
+            }
+        }
+
+        // A finger let go of a control (or slid off one it had slid onto).
+        void LetGo(Control& c, SDL_FingerID f)  // s_mutex held
+        {
+            // A tap shorter than a game frame or two (10-20 fps on a Mali) would be missed: a button let go
+            // sooner than kMinHoldMs stays pressed until then.
+            const uint64_t kMinHoldMs = PressMs(160);
+            const uint64_t now = SDL_GetTicks();
+            if (c.kind == Kind::Button && (c.bits || c.gasToo) && now - c.downAt < kMinHoldMs && s_pulses.size() < 16)
+                s_pulses.push_back({ c.pressBits, c.gasToo ? 1.0f : 0.0f, 0.0f, now, c.downAt + kMinHoldMs });
+            c.held = false;
+            c.finger = 0;
+            c.value = 0;
+            if (c.extra && !s_editing)
+                s_moreOpen = false;  // one of MORE's buttons pressed: they fold away again
+            if (c.kind == Kind::Gas && Lever())
+            {
+                // The lever stays where it was left; two quick taps in a row put it back to 0.
+                if (now - c.downAt < 250)
+                {
+                    if (s_gasTapAt && now - s_gasTapAt < 450)
+                    {
+                        s_gasLever = 0;
+                        s_gasTapAt = 0;
+                    }
+                    else
+                        s_gasTapAt = now;
+                }
+                else
+                    s_gasTapAt = 0;
+            }
+            if (c.kind == Kind::Steer)
+            {
+                s_steerHeld = false;
+                s_steerTarget = 0;
+                if (s_leftFinger == f) s_leftFinger = 0;
+                if (s_rightFinger == f) s_rightFinger = 0;
+            }
+            c.slid = false;
+        }
+
+        // Sliding between controls, as in our Monster Hunter ports (the owner's call, 2026-11-25): the control the
+        // finger landed on stays pressed while it stays down; another it slides onto is pressed as the finger comes
+        // onto it and let go as the finger leaves it (onto a third, or off it), so one thumb holds the gas and
+        // brakes, or gives nitro, and goes from one to the next. Racing only, from a button or a pedal (the steering
+        // has its own slides); not onto PAUSE, EVENT, MAP or RESET (a slide that brushes them mustn't stop the race).
+        bool SlideTarget(const Control& c)
+        {
+            return c.kind != Kind::Steer && std::strcmp(c.id, "pause") && std::strcmp(c.id, "engage") && std::strcmp(c.id, "map") &&
+                std::strcmp(c.id, "reset");
+        }
+        void SlideOn(Control& first, Control* slid, SDL_FingerID f, float px, float py)  // s_mutex held
+        {
+            if (first.kind == Kind::Steer || ActiveLayer() != kRace || s_editing)
+                return;
+            Control* to = nullptr;
+            for (int pass = 0; pass < 2 && !to; pass++)  // buttons first (they sit on top), then the pedals
+                for (Control& c : s_controls)
+                {
+                    const bool wanted = pass == 0 ? c.kind == Kind::Button : (c.kind == Kind::Gas || c.kind == Kind::Brake);
+                    if (!wanted || &c == &first || !c.visible || !OnLayer(c) || !SlideTarget(c) || (c.held && c.finger != f))
+                        continue;
+                    if (Hit(c, px, py, 0.0f))
+                    {
+                        to = &c;
+                        break;
+                    }
+                }
+            if (to && to != slid)
+            {
+                if (slid)
+                    LetGo(*slid, f);
+                Press(*to, f, px, py);
+                to->slid = true;
+                fprintf(stderr, "[touch] slid from %s onto %s\n", first.id, to->id);
+            }
+            else if (!to && slid && !Hit(*slid, px, py, 0.1f))
+                LetGo(*slid, f);
         }
 
         // --- The editor ---------------------------------------------------
@@ -616,7 +737,7 @@ namespace port::touch
             for (size_t i = 0; i < s_controls.size(); i++)
             {
                 Fx& f = s_fx[i];
-                const bool held = s_controls[i].held;
+                const bool held = s_controls[i].held || (s_speedLatch && !std::strcmp(s_controls[i].id, "speedbreaker") && ActiveLayer() == kRace);
                 if (held && !f.was)
                     f.ripple = 0.0f;
                 f.was = held;
@@ -1389,6 +1510,24 @@ namespace port::touch
     void Init()
     {
         LoadProfile(P().profile);
+        // The crew button shown by default since 2026-11-25 (the owner's call): in a layout saved before, where it was
+        // hidden by default, it is shown once.
+        if (!P().crewShownApplied)
+        {
+            P().crewShownApplied = true;
+            bool changed = false;
+            {
+                std::lock_guard lock(s_mutex);
+                for (Control& c : s_controls)
+                    if (!std::strcmp(c.id, "crew") && !c.visible)
+                        c.visible = changed = true;
+            }
+            std::error_code ec;
+            if (changed && std::filesystem::exists(DataDir() / ("touch_" + P().profile + ".txt"), ec))
+                SaveProfile(P().profile);
+            SavePrefs();
+            fprintf(stderr, "[touch] the crew button shown (once)%s\n", changed ? "" : ": it was already");
+        }
     }
 
     bool TiltAvailable()
@@ -1513,13 +1652,25 @@ namespace port::touch
             s_lastPad = SDL_GetTicks() + 1;
             return false;
         case SDL_EVENT_GAMEPAD_AXIS_MOTION:
-            if (std::abs(int(e.gaxis.value)) > 16000)
+        {
+            // A stick or trigger counts once it has stayed past the threshold 150 ms (readings keep coming while it is
+            // held): a lone reading out there (the Anbernic's own stick, -21453 once in a race with nobody on it, hid
+            // the controls for the rest of the prologue) doesn't.
+            const int axis = std::clamp(int(e.gaxis.axis), 0, 7);
+            const uint64_t now = SDL_GetTicks();
+            if (std::abs(int(e.gaxis.value)) <= 16000)
+                s_axisSince[axis] = 0;
+            else if (!s_axisSince[axis])
+                s_axisSince[axis] = now;
+            else if (now - s_axisSince[axis] >= 150 && s_lastPad <= s_lastTouch)
             {
-                if (s_lastPad <= s_lastTouch && P().hideWithPad)
-                    fprintf(stderr, "[touch] hidden: a controller's axis %d at %d\n", int(e.gaxis.axis), int(e.gaxis.value));
-                s_lastPad = SDL_GetTicks() + 1;
+                if (P().hideWithPad)
+                    fprintf(stderr, "[touch] hidden: a controller's axis %d at %d for %llu ms\n", axis, int(e.gaxis.value),
+                        (unsigned long long)(now - s_axisSince[axis]));
+                s_lastPad = now + 1;
             }
             return false;
+        }
         case SDL_EVENT_FINGER_DOWN:
         case SDL_EVENT_FINGER_MOTION:
         case SDL_EVENT_FINGER_UP:
@@ -1572,72 +1723,32 @@ namespace port::touch
             Recompute();
             return true;
         }
+        // The controls a finger holds: the one it landed on and the one it slid onto (SlideOn).
+        Control* first = nullptr;
+        Control* slid = nullptr;
         for (Control& c : s_controls)
+            if (c.held && c.finger == f)
+                (c.slid ? slid : first) = &c;
+        if (!first && !slid)
+            return false;
+        if (e.type == SDL_EVENT_FINGER_MOTION)
         {
-            if (!c.held || c.finger != f)
-                continue;
-            if (e.type == SDL_EVENT_FINGER_MOTION)
-            {
-                if (c.kind == Kind::Gas || c.kind == Kind::Brake)
-                {
-                    c.value = PedalDepth(c, py);
-                    if (c.kind == Kind::Gas && Lever())
-                        s_gasLever = c.value;
-                }
-                else if (c.kind == Kind::Steer)
-                {
-                    if (P().steer == Steer::Buttons)
-                    {
-                        // Sliding across switches arrows.
-                        const bool left = px < c.x * W();
-                        s_leftFinger = left ? f : (s_leftFinger == f ? 0 : s_leftFinger);
-                        s_rightFinger = !left ? f : (s_rightFinger == f ? 0 : s_rightFinger);
-                    }
-                    else
-                        SteerFrom(c, px, f);
-                }
-            }
-            else
-            {
-                // A tap shorter than a game frame or two (10-20 fps on a Mali) would be missed: a button let go
-                // sooner than kMinHoldMs stays pressed until then.
-                const uint64_t kMinHoldMs = PressMs(160);
-                const uint64_t now = SDL_GetTicks();
-                if (c.kind == Kind::Button && (c.bits || c.gasToo) && now - c.downAt < kMinHoldMs && s_pulses.size() < 16)
-                    s_pulses.push_back({ c.pressBits, c.gasToo ? 1.0f : 0.0f, 0.0f, now, c.downAt + kMinHoldMs });
-                c.held = false;
-                c.finger = 0;
-                c.value = 0;
-                if (c.extra && !s_editing)
-                    s_moreOpen = false;  // one of MORE's buttons pressed: they fold away again
-                if (c.kind == Kind::Gas && Lever())
-                {
-                    // The lever stays where it was left; two quick taps in a row put it back to 0.
-                    if (now - c.downAt < 250)
-                    {
-                        if (s_gasTapAt && now - s_gasTapAt < 450)
-                        {
-                            s_gasLever = 0;
-                            s_gasTapAt = 0;
-                        }
-                        else
-                            s_gasTapAt = now;
-                    }
-                    else
-                        s_gasTapAt = 0;
-                }
-                if (c.kind == Kind::Steer)
-                {
-                    s_steerHeld = false;
-                    s_steerTarget = 0;
-                    if (s_leftFinger == f) s_leftFinger = 0;
-                    if (s_rightFinger == f) s_rightFinger = 0;
-                }
-            }
-            Recompute();
-            return true;
+            if (first)
+                MoveOn(*first, f, px, py);
+            if (slid)
+                MoveOn(*slid, f, px, py);
+            if (first)
+                SlideOn(*first, slid, f, px, py);
         }
-        return false;
+        else
+        {
+            if (slid)
+                LetGo(*slid, f);
+            if (first)
+                LetGo(*first, f);
+        }
+        Recompute();
+        return true;
     }
 
     void Update(double dt)
@@ -1710,7 +1821,8 @@ namespace port::touch
         if (std::fabs(s_camOut) < 0.002f && camGoal == 0.0f)
             s_camOut = 0.0f;
         // Full drag: nearly round to the car's front.
-        s_camYaw.store(ActiveLayer() == kRace ? -s_camOut * 2.8f : 0.0f, std::memory_order_relaxed);
+        // (The owner's call, 2026-11-25: the other way from before by default; Touch > Invert the camera: as before.)
+        s_camYaw.store(ActiveLayer() == kRace ? (P().cameraInvert ? -1.0f : 1.0f) * s_camOut * 2.8f : 0.0f, std::memory_order_relaxed);
         StepPulses();
         Recompute();
     }
@@ -1734,6 +1846,7 @@ namespace port::touch
             s_wasRacing = racing;
             s_pauseMenu = false;
             s_gasLever = 0;
+            s_speedLatch = false;
             Recompute();
         }
         StepFx();

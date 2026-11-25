@@ -53,6 +53,8 @@ namespace port
         bool padStyle = false;      // controller-style controls: a D-pad and A/B/X/Y in the menus (else gestures)
         bool dragCamera = true;     // racing: a drag on the free part of the screen turns the camera
         float cameraSpeed = 1.0f;   // how far a drag turns it
+        bool cameraInvert = false;  // the drag turns the camera the other way (the old way, before the owner's call of 2026-11-25)
+        bool crewShownApplied = false;  // the crew button shown once in a layout saved before it was by default
         std::string profile = "default";
         // Controller mapping: for each target button (SDL_GamepadButton), the
         // physical one that presses it.
