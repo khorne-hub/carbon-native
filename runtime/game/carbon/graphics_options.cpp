@@ -53,6 +53,8 @@ extern "C" PPC_FUNC(__imp__sub_825A4278);
 extern "C" PPC_FUNC(__imp__sub_825AA5E0);
 extern "C" PPC_FUNC(__imp__sub_8236AAE8);
 extern "C" PPC_FUNC(__imp__sub_8231DEC8);
+extern "C" PPC_FUNC(__imp__sub_82369180);
+PPC_EXTERN_FUNC(sub_822F7B58);
 
 PPC_FUNC(sub_82506AA0)
 {
@@ -473,6 +475,34 @@ PPC_FUNC(sub_8231DEC8)
     }
 #endif
     __imp__sub_8231DEC8(ctx, base);
+}
+
+// The mirror's frame itself: the HUD's MIRROR_FADER group (the constructor sub_82367CC0 finds it by name and keeps it at
+// HUD+740; MAIN_GROUP at +736). sub_82369180(hud, show) gives both groups their fade-in (0x5B0D9106) or fade-out
+// (0xBCBFCC87) script through sub_822F7B58(object, script, 1), skipping a group already running it; nothing else gives
+// MIRROR_FADER a script (its alpha also fades the mirror's picture, sub_8236ABC8). Here MIRROR_FADER always gets the
+// fade-out after the game's call: the HUD shows without the frame (with both hooks above it was still drawn, empty).
+PPC_FUNC(sub_82369180)
+{
+#ifdef __ANDROID__
+    const uint32_t hud = ctx.r3.u32;
+#endif
+    __imp__sub_82369180(ctx, base);
+#ifdef __ANDROID__
+    if (s_mirrorGame || !hud)
+        return;
+    constexpr uint32_t kFadeOut = 0xBCBFCC87;
+    const uint32_t fader = PPC_LOAD_U32(hud + 740);
+    if (!fader)
+        return;
+    const uint32_t script = PPC_LOAD_U32(fader + 84);
+    if (script && PPC_LOAD_U32(script + 48) == kFadeOut)
+        return;
+    ctx.r3.u64 = fader;
+    ctx.r4.u64 = kFadeOut;
+    ctx.r5.u64 = 1;
+    sub_822F7B58(ctx, base);
+#endif
 }
 
 PPC_FUNC(sub_825AA5E0)
