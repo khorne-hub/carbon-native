@@ -438,7 +438,10 @@ namespace
         static uint32_t calls = 0;
         calls++;
         const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-        if (s_frame > 0 && (s_rendersSince == 0 || us - lastUs < 4000))
+        // (A new HUD package always goes on to be mapped: the game makes the HUD again after its pause, at another
+        // address, and its objects aren't counted as drawn until they are mapped. Measured on the Galaxy: after a
+        // pause the parts were never seen again, so the player's places and the in-between pictures stopped.)
+        if (s_frame > 0 && pkg == s_hudPkg && (s_rendersSince == 0 || us - lastUs < 4000))
             return;
         lastUs = us;
         s_rendersSince = 0;
