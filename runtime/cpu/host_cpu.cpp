@@ -96,6 +96,20 @@ namespace hostcpu
             return mode;
         }
 
+        // The nice values of the command processor, the render thread (g2) and the main thread (with our Vulkan
+        // recording thread): NFSMW_NICE_VALUES="cp,g2,main" (default -10,-8,-4). NFSMW_NICE_B="cp,g2,main": with
+        // NFSMW_NICE=alt, the odd 120-frame windows use these instead of no priorities (an A/B of two sets).
+        struct NiceSet { int cp = -10, g2 = -8, main = -4; };
+        NiceSet ParseNice(const char* v, NiceSet d)
+        {
+            if (v)
+                sscanf(v, "%d,%d,%d", &d.cp, &d.g2, &d.main);
+            return d;
+        }
+        const NiceSet s_niceA = ParseNice(std::getenv("NFSMW_NICE_VALUES"), {});
+        const char* const s_niceBText = std::getenv("NFSMW_NICE_B");
+        const NiceSet s_niceB = ParseNice(s_niceBText, s_niceA);
+
         bool GuestThreadName(const std::string& name, uint32_t& id)
         {
             if (name.size() < 3 || name[0] != 'g' || name[1] < '0' || name[1] > '9' || name.find('-') == std::string::npos)
@@ -190,7 +204,10 @@ namespace hostcpu
                             loaders.insert(tid);
                 }
                 const int mode = NiceMode();
-                const bool niceOn = mode == 1 || (mode == 2 && gpu::FrameCount() / 120 % 2 == 1);
+                const bool oddWindow = gpu::FrameCount() / 120 % 2 == 1;
+                // With NFSMW_NICE_B, =alt alternates two sets of priorities (B in the odd windows), never none.
+                const bool niceOn = mode == 1 || (mode == 2 && (oddWindow || s_niceBText));
+                const NiceSet& nice = mode == 2 && s_niceBText && oddWindow ? s_niceB : s_niceA;
                 static bool niceWas = false;
                 static std::vector<Seen> ours;  // ranked at the last placement tick
                 if (placeTick || niceOn != niceWas)
@@ -276,11 +293,11 @@ namespace hostcpu
                         if (niceOn)
                         {
                             if (s.name == "nfsmw-cp")
-                                want = -10;
+                                want = nice.cp;
                             else if (GuestThreadName(s.name, id) && id == 2)
-                                want = -8;
+                                want = nice.g2;
                             else if (s.name == "nfsmw-main" || s.name.rfind("nfsmw-rec", 0) == 0)
-                                want = -4;
+                                want = nice.main;
                             else if (loaders.count(s.tid))
                                 want = 10;
                             else if (niceSet.find(s.tid) == niceSet.end())
@@ -348,7 +365,7 @@ namespace hostcpu
                     std::string line;
                     for (const Row& r : rows)
                         line += r.text;
-                    fprintf(stderr, "[threads] %s:%s\n", niceOn ? "nice" : "plain", line.c_str());
+                    fprintf(stderr, "[threads] %s:%s\n", !niceOn ? "plain" : &nice == &s_niceB ? "nice-b" : "nice", line.c_str());
                 }
             }
         }
