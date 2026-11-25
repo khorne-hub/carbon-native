@@ -12,6 +12,11 @@
 #include <imgui_internal.h>  // IM_PI
 #include <ui/ui.h>
 #include <kernel/memory.h>
+#if SB_GAME_CARBON
+#include <game/hud_layout.h>
+#include <game/ultrawide.h>
+#include <video/picture_fit.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -21,6 +26,8 @@
 #include <atomic>
 #include <mutex>
 #include <sstream>
+#include <array>
+#include <map>
 
 namespace port::touch
 {
@@ -40,7 +47,7 @@ namespace port::touch
         enum class Kind : uint8_t { Steer, Gas, Brake, Button };
         // Which screen a control belongs to: the race's, the menus' (the game's front end, or its pause menu
         // during a race), or both.
-        enum Layer : uint8_t { kRace = 0, kMenu = 1, kBoth = 2 };
+        enum Layer : uint8_t { kRace = 0, kMenu = 1, kBoth = 2, kGameHud = 3 /* the editor's layer of the game's own HUD */ };
         // Which set a control is in: the default racing-game controls (gestures in the menus), the controller-style
         // ones (a D-pad and A/B/X/Y in the menus: Touch > Controller-style controls), or both.
         enum Style : uint8_t { kAnyStyle = 0, kRacingStyle = 1, kPadStyle = 2 };
@@ -175,6 +182,44 @@ namespace port::touch
         std::string s_editProfile;
         bool s_editAsk = false;  // "save the changes?" over the editor
         bool s_moreOpen = false;      // the menus' MORE buttons shown
+
+        // The game's own HUD, part by part where the player put it (game/hud_layout.h): kept in the profile with the
+        // controls, one layout a screen shape (4:3, 20:9 and 19.5:9 put the HUD and the controls in other places).
+#if SB_GAME_CARBON
+        namespace hud = game::hud;
+        constexpr int kHudParts = hud::kPartCount;
+        using HudPlace = hud::Place;
+#else
+        constexpr int kHudParts = 1;
+        struct HudPlace
+        {
+            float dx = 0, dy = 0, k = 1;
+            bool hidden = false;
+            bool operator==(const HudPlace&) const = default;
+        };
+#endif
+        using HudPlaces = std::array<HudPlace, kHudParts>;
+        std::map<std::string, HudPlaces> s_hudSaved;  // the profile's layouts, by screen shape (AspectKey)
+        HudPlaces s_hud{};            // the one in use (this screen's), given to the game
+        std::string s_hudAspect;      // its shape
+        std::map<std::string, HudPlaces> s_hudEditSaved;  // the editor's: as it opened
+        int s_hudSel = -1;            // the part picked in the editor
+        SDL_FingerID s_hudFinger = 0, s_hudPinch = 0;
+        float s_hudLastX = 0, s_hudLastY = 0, s_hudPinchD0 = 0, s_hudPinchK0 = 1;
+        uint64_t s_hudChangedMs = 0;  // a part moved in the editor then (the game runs a moment to draw it: HudPreviewRuns)
+#if SB_GAME_CARBON
+        // The defaults by screen shape (width / height in [lo, hi)): the parts moved off the corners the default
+        // controls take. FE px, measured with the game (the Anbernic's 4:3, the Moto's 20:9).
+        struct HudDefault
+        {
+            float lo, hi;
+            int part;
+            float dx, dy, k;
+        };
+        constexpr HudDefault kHudDefaults[] = {
+            { 0.0f, 1.0f, hud::kTach, 0.0f, 0.0f, 1.0f },
+        };
+#endif
 
         // Gestures on the free part of the screen. Menus (racing style): a tap is A, a slide steps the D-pad
         // (again every so far the finger goes on), two fingers sideways are LB / RB. Racing: a drag turns the
@@ -657,6 +702,292 @@ namespace port::touch
                 LetGo(*slid, f);
         }
 
+        // --- The game's HUD: the editor's third layer ----------------------
+        void DrawControl(ImDrawList* d, const Control& c, float alpha);
+        void Dashed(ImDrawList* d, ImVec2 a, ImVec2 b, ImU32 col, float thick);
+        // The screen's shape, as the profile keeps a layout for each ("1.33" the Anbernic's 4:3, "2.28" the Moto's
+        // 20:9, "2.17" the Galaxy's 19.5:9).
+        std::string AspectKey()
+        {
+            if (W() < 1.0f || H() < 1.0f)
+                return "";
+            char t[16];
+            snprintf(t, sizeof(t), "%.2f", W() / H());
+            return t;
+        }
+
+        // Where the game's HUD goes by default on a screen of this shape: clear of the default controls (kHudDefaults).
+        HudPlaces DefaultHud(float aspect)
+        {
+            HudPlaces p{};
+#if SB_GAME_CARBON
+            for (const HudDefault& d : kHudDefaults)
+                if (aspect >= d.lo && aspect < d.hi && d.part < kHudParts)
+                {
+                    p[d.part].dx = d.dx;
+                    p[d.part].dy = d.dy;
+                    p[d.part].k = d.k;
+                }
+#else
+            (void)aspect;
+#endif
+            return p;
+        }
+
+        void PushHud()
+        {
+#if SB_GAME_CARBON
+            hud::Place a[kHudParts];
+            for (int i = 0; i < kHudParts; i++)
+                a[i] = s_hud[i];
+            hud::SetPlaces(a);
+#endif
+        }
+
+        // This screen's layout: the profile's for its shape (the nearest within 0.03), else the default one.
+        void ApplyHud()
+        {
+            s_hudAspect = AspectKey();
+            if (s_hudAspect.empty())
+                return;
+            const float a = float(atof(s_hudAspect.c_str()));
+            const HudPlaces* best = nullptr;
+            float bestD = 0.031f;
+            for (const auto& [key, places] : s_hudSaved)
+                if (const float d = std::fabs(float(atof(key.c_str())) - a); d < bestD)
+                {
+                    bestD = d;
+                    best = &places;
+                }
+            s_hud = best ? *best : DefaultHud(a);
+            PushHud();
+            fprintf(stderr, "[touch] the game's HUD for %s: %s\n", s_hudAspect.c_str(), best ? "the profile's" : "the default one");
+        }
+
+        // A part changed in the editor: the game draws it so from its next frame (HudPreviewRuns lets it run a moment).
+        void HudSet(int part, const HudPlace& at)
+        {
+            if (part < 0 || part >= kHudParts || s_hud[part] == at)
+                return;
+            s_hud[part] = at;
+            s_hudSaved[s_hudAspect] = s_hud;
+            PushHud();
+            s_hudChangedMs = SDL_GetTicks();
+        }
+
+        // The front end's screen (FE px) to this one's pixels: through the front end's matrix and the picture's
+        // place on the screen (game/hud_layout.h, video/picture_fit.h).
+        struct FeMap
+        {
+            float ox = 0, oy = 0, sx = 0, sy = 0;
+            bool ok = false;
+        };
+        FeMap HudMap()
+        {
+            FeMap m;
+#if SB_GAME_CARBON
+            const float fx = game::FrontEndScaleX(), fy = std::fabs(game::FrontEndScaleY());
+            if (!(fx > 0.0f) || !(fy > 0.0f) || W() < 1.0f || H() < 1.0f)
+                return m;
+            const video::PictureFit fit = video::PlacePicture(uint32_t(W()), uint32_t(H()), 1280.0f, 720.0f, game::AspectScaleX(), game::AspectScaleY());
+            const float pw = fit.width > 0 ? float(fit.width) : W(), ph = fit.height > 0 ? float(fit.height) : H();
+            m = { W() * 0.5f - fx * pw * 0.5f, H() * 0.5f - fy * ph * 0.5f, fx * pw / 640.0f, fy * ph / 480.0f, true };
+#endif
+            return m;
+        }
+
+#if SB_GAME_CARBON
+        // A part where the editor has it: its box where the game puts it, sized about its centre and moved.
+        bool PartRect(const hud::PartState& st, const HudPlace& at, const FeMap& m, ImVec2& a, ImVec2& b)
+        {
+            if (!m.ok || !st.seen || st.x1 <= st.x0 || st.y1 <= st.y0)
+                return false;
+            float ax, ay;
+            hud::Anchor(st, ax, ay);
+            const float x0 = (st.x0 - ax) * at.k + ax + at.dx, x1 = (st.x1 - ax) * at.k + ax + at.dx;
+            const float y0 = (st.y0 - ay) * at.k + ay + at.dy, y1 = (st.y1 - ay) * at.k + ay + at.dy;
+            a = ImVec2(m.ox + x0 * m.sx, m.oy + y0 * m.sy);
+            b = ImVec2(m.ox + x1 * m.sx, m.oy + y1 * m.sy);
+            return true;
+        }
+
+        // Kept on the screen: two thirds of it at least, each way.
+        void KeepOnScreen(HudPlace& at, const hud::PartState& st, const FeMap& m)
+        {
+            ImVec2 a, b;
+            if (!PartRect(st, at, m, a, b))
+                return;
+            const float mx = std::min((b.x - a.x) * 0.66f, W() * 0.5f), my = std::min((b.y - a.y) * 0.66f, H() * 0.5f);
+            float shiftX = 0, shiftY = 0;
+            if (b.x < mx)
+                shiftX = mx - b.x;
+            if (a.x > W() - mx)
+                shiftX = W() - mx - a.x;
+            if (b.y < my)
+                shiftY = my - b.y;
+            if (a.y > H() - my)
+                shiftY = H() - my - a.y;
+            at.dx += shiftX / m.sx;
+            at.dy += shiftY / m.sy;
+        }
+#endif
+
+        // The editor's fingers on the game's HUD: one drags the part it lands on, a second one anywhere sizes it
+        // (a pinch).
+        bool HudEditorEvent(const SDL_Event& e, float px, float py, bool inBar)
+        {
+#if SB_GAME_CARBON
+            hud::PartState st[kHudParts];
+            hud::Parts(st);
+            const FeMap m = HudMap();
+            const SDL_FingerID id = e.tfinger.fingerID;
+            if (e.type == SDL_EVENT_FINGER_DOWN)
+            {
+                if (s_hudFinger && !s_hudPinch && s_hudSel >= 0)
+                {
+                    s_hudPinch = id;
+                    s_hudPinchD0 = std::max(std::hypot(px - s_hudLastX, py - s_hudLastY), 1.0f);
+                    s_hudPinchK0 = s_hud[s_hudSel].k;
+                    return true;
+                }
+                if (inBar)
+                    return false;
+                int best = -1;
+                float bestArea = 1e30f;
+                const float pad = 12.0f * S();
+                for (int p = 0; p < kHudParts; p++)
+                {
+                    ImVec2 a, b;
+                    if (!PartRect(st[p], s_hud[p], m, a, b))
+                        continue;
+                    if (px < a.x - pad || px > b.x + pad || py < a.y - pad || py > b.y + pad)
+                        continue;
+                    const float area = (b.x - a.x) * (b.y - a.y);
+                    if (area < bestArea)
+                    {
+                        bestArea = area;
+                        best = p;
+                    }
+                }
+                s_hudSel = best;
+                if (best >= 0)
+                {
+                    s_hudFinger = id;
+                    s_hudLastX = px;
+                    s_hudLastY = py;
+                }
+                return true;
+            }
+            if (e.type == SDL_EVENT_FINGER_MOTION)
+            {
+                if (s_hudSel < 0 || !m.ok)
+                    return !inBar;
+                if (id == s_hudPinch)
+                {
+                    const float d = std::hypot(px - s_hudLastX, py - s_hudLastY);
+                    HudPlace at = s_hud[s_hudSel];
+                    at.k = std::clamp(std::round(s_hudPinchK0 * d / s_hudPinchD0 * 20.0f) / 20.0f, 0.4f, 2.5f);
+                    KeepOnScreen(at, st[s_hudSel], m);
+                    HudSet(s_hudSel, at);
+                    return true;
+                }
+                if (id == s_hudFinger)
+                {
+                    if (!s_hudPinch)
+                    {
+                        HudPlace at = s_hud[s_hudSel];
+                        at.dx += (px - s_hudLastX) / m.sx;
+                        at.dy += (py - s_hudLastY) / m.sy;
+                        KeepOnScreen(at, st[s_hudSel], m);
+                        HudSet(s_hudSel, at);
+                    }
+                    s_hudLastX = px;
+                    s_hudLastY = py;
+                    return true;
+                }
+                return !inBar;
+            }
+            if (e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_CANCELED)
+            {
+                const bool ours = id == s_hudFinger || id == s_hudPinch;
+                if (id == s_hudPinch)
+                    s_hudPinch = 0;
+                if (id == s_hudFinger)
+                    s_hudFinger = s_hudPinch = 0;
+                return ours || !inBar;
+            }
+#else
+            (void)e, (void)px, (void)py;
+#endif
+            return !inBar;
+        }
+
+        // The editor's game-HUD layer: the game under a light veil, the race's controls faint (what the HUD must
+        // stay clear of), each part of the game's HUD a neon box with its name; the picked one with brackets and its
+        // size, a hidden one in the warm colour, struck through.
+        void DrawHudLayer(ImDrawList* d)
+        {
+            const float s = S(), t = Time();
+            d->AddRectFilled(ImVec2(0, 0), ImVec2(W(), H()), pal::Alpha(pal::VOID_, 0.28f));
+            for (const Control& c : s_controls)
+                if (c.visible && (c.layer == kRace || c.layer == kBoth) && c.style != kPadStyle && !c.extra)
+                    DrawControl(d, c, 0.28f);
+#if SB_GAME_CARBON
+            hud::PartState st[kHudParts];
+            hud::Parts(st);
+            const FeMap m = HudMap();
+            const bool es = P().lang == Lang::Es;
+            int shown = 0;
+            for (int p = 0; p < kHudParts; p++)
+            {
+                ImVec2 a, b;
+                if (!PartRect(st[p], s_hud[p], m, a, b))
+                    continue;
+                shown++;
+                const HudPlace& at = s_hud[p];
+                const bool sel = p == s_hudSel;
+                char tag[96];
+                a = ImVec2(a.x - 4 * s, a.y - 4 * s);
+                b = ImVec2(b.x + 4 * s, b.y + 4 * s);
+                if (sel)
+                {
+                    const float len = 14 * s + 4 * s * std::sin(t * 5.0f);
+                    d->AddRectFilled(a, b, pal::Alpha(pal::NEON, 0.10f));
+                    Brackets(d, a, b, len, pal::Alpha(pal::HALO, 0.6f), 5.0f * s);
+                    Brackets(d, a, b, len, at.hidden ? pal::WARM : pal::NEON, 2.2f * s);
+                    snprintf(tag, sizeof(tag), "%s  %.0f%%%s", hud::Name(p, es), at.k * 100.0f, at.hidden ? (es ? "  ·  OCULTO" : "  ·  HIDDEN") : "");
+                }
+                else if (at.hidden)
+                {
+                    Dashed(d, a, b, pal::Alpha(pal::WARM, 0.85f), 1.3f * s);
+                    NeonLine(d, a, b, pal::WARM, 2.0f * s, 0.8f, true);
+                    snprintf(tag, sizeof(tag), "%s  ·  %s", hud::Name(p, es), es ? "OCULTO" : "HIDDEN");
+                }
+                else
+                {
+                    d->AddRectFilled(a, b, pal::Alpha(pal::NEON, 0.05f));
+                    Dashed(d, a, b, pal::Alpha(pal::NEON, st[p].now ? 0.8f : 0.4f), 1.4f * s);
+                    snprintf(tag, sizeof(tag), "%s%s", hud::Name(p, es), st[p].now ? "" : (es ? "  (no está ahora)" : "  (not up now)"));
+                }
+                // Its name below the box, or above it near the bottom.
+                const ImVec2 te = HudExtent(13, tag, 0.08f);
+                const bool above = b.y + te.y + 10 * s > H();
+                const ImVec2 tp(std::clamp((a.x + b.x - te.x) * 0.5f, 4 * s, std::max(4 * s, W() - te.x - 4 * s)), above ? a.y - te.y - 6 * s : b.y + 4 * s);
+                d->AddRectFilled(ImVec2(tp.x - 5 * s, tp.y - 2 * s), ImVec2(tp.x + te.x + 5 * s, tp.y + te.y + 2 * s), pal::Alpha(pal::VOID_, 0.7f));
+                Hud(d, tp, 13, sel ? pal::NEON : at.hidden ? pal::WARM_SOFT : pal::TEXT, tag, sel ? 0.3f : 0.0f, 0.08f);
+            }
+            if (!shown)
+            {
+                const char* msg = L("El HUD del juego aparece en una carrera o en la ciudad: abrí el editor ahí para moverlo.",
+                    "The game's HUD shows in a race or in the city: open the editor there to move it.");
+                const ImVec2 te = HudExtent(16, msg, 0.06f);
+                const ImVec2 tp(std::max(8 * s, (W() - te.x) * 0.5f), H() * 0.5f - te.y * 0.5f);
+                d->AddRectFilled(ImVec2(tp.x - 16 * s, tp.y - 10 * s), ImVec2(tp.x + te.x + 16 * s, tp.y + te.y + 10 * s), pal::Alpha(pal::VOID_, 0.85f));
+                Hud(d, tp, 16, pal::TEXT, msg, 0.0f, 0.06f);
+            }
+#endif
+        }
+
         // --- The editor ---------------------------------------------------
         bool EditorEvent(const SDL_Event& e)
         {
@@ -664,6 +995,8 @@ namespace port::touch
                 return false;  // the question takes every touch (ImGui's)
             const float px = e.tfinger.x * W(), py = e.tfinger.y * H();
             const bool inBar = px >= s_barA.x && px <= s_barB.x && py >= s_barA.y && py <= s_barB.y;
+            if (s_editLayer == kGameHud)
+                return HudEditorEvent(e, px, py, inBar);
             if (e.type == SDL_EVENT_FINGER_DOWN)
             {
                 if (inBar)
@@ -1274,7 +1607,7 @@ namespace port::touch
 
         bool EditChanged()
         {
-            if (P().profile != s_editProfile)
+            if (P().profile != s_editProfile || s_hudSaved != s_hudEditSaved)
                 return true;
             std::lock_guard lock(s_mutex);
             if (s_controls.size() != s_editSaved.size())
@@ -1338,6 +1671,10 @@ namespace port::touch
             ImDrawList* d = ImGui::GetBackgroundDrawList();
             const float s = S(), t = Time();
             StepFx();
+            if (s_editLayer == kGameHud)
+                DrawHudLayer(d);
+            else
+            {
             d->AddRectFilled(ImVec2(0, 0), ImVec2(W(), H()), pal::Alpha(pal::VOID_, 0.86f));
             // A grid to line things up: every 4th line brighter, the centre lit.
             for (int i = 0; i <= 32; i++)
@@ -1383,16 +1720,18 @@ namespace port::touch
                 }
                 Caption(d, ImVec2((a.x + b.x) * 0.5f, b.y + 4 * s), tag, sel ? pal::NEON : !c.visible ? pal::WARM_SOFT : pal::TEXT_DIM, 1.0f);
             }
-            // The toolbar: two rows, at the top or the bottom (⇅), hidden while a
-            // control is dragged; the second row is the selected control's
-            // buttons or, with Profiles, the profiles'.
-            if (s_dragFinger)
+            }
+            // The toolbar, at the top or the bottom (⇅), hidden while something is dragged: the title on a line of its
+            // own (on a 20:9 screen it ran into the first button), the layers (the race's controls, the menus', the
+            // game's HUD) with Profiles, Cancel and Save, then the picked control's or part's buttons or, with
+            // Profiles, the profiles'.
+            if (s_dragFinger || (s_hudFinger && s_hudSel >= 0))
             {
                 s_barA = s_barB = ImVec2(-1, -1);
             }
             else
             {
-            const float bw = std::min(W() - 24 * s, 760 * s);
+            const float bw = std::min(W() - 24 * s, 860 * s);
             ImGui::SetNextWindowPos(ImVec2((W() - bw) * 0.5f, s_barBottom ? H() - 10 * s : 10 * s), ImGuiCond_Always,
                 ImVec2(0.0f, s_barBottom ? 1.0f : 0.0f));
             ImGui::SetNextWindowSize(ImVec2(bw, 0));
@@ -1404,20 +1743,44 @@ namespace port::touch
             const ImVec2 wa = ImGui::GetWindowPos();
             Plate(ImGui::GetWindowDrawList(), wa, ImVec2(wa.x + ImGui::GetWindowSize().x, wa.y + ImGui::GetWindowSize().y), 12 * s, true, 0.93f);
             const float inner = bw - 2 * ImGui::GetStyle().WindowPadding.x;
-            const ImVec2 bs((inner - 4 * 6 * s) / 5.0f, 40 * s);
-            Control* sel = s_selected >= 0 ? &s_controls[s_selected] : nullptr;
-            char title[96];
-            snprintf(title, sizeof(title), "%s  ·  %s", L("EDITOR", "EDITOR"),
-                s_profilesRow ? L("perfiles", "profiles") : sel ? Label(*sel) : L("tocá un control y arrastralo", "touch a control and drag it"));
-            Hud(ImGui::GetWindowDrawList(), ImVec2(ImGui::GetCursorScreenPos().x + 8 * s, ImGui::GetCursorScreenPos().y + 10 * s), 16, kText, title, 0.4f, 0.08f);
-            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + inner - 4 * bs.x - 18 * s);
-            ImGui::BeginDisabled(s_editAsk);
-            if (Button(s_editLayer == kRace ? L("Ver: menús", "Show: menus") : L("Ver: carrera", "Show: race"), bs))
+            const ImVec2 bs((inner - 5 * 6 * s) / 6.0f, 40 * s);
+            const bool hudLayer = s_editLayer == kGameHud;
+            Control* sel = !hudLayer && s_selected >= 0 ? &s_controls[s_selected] : nullptr;
+#if SB_GAME_CARBON
+            const char* hudName = hudLayer && s_hudSel >= 0 ? hud::Name(s_hudSel, P().lang == Lang::Es) : nullptr;
+#else
+            const char* hudName = nullptr;
+#endif
+            char title[160];
+            snprintf(title, sizeof(title), "%s  ·  %s", hudLayer ? L("HUD DEL JUEGO", "THE GAME'S HUD") : L("EDITOR", "EDITOR"),
+                s_profilesRow ? L("perfiles", "profiles")
+                : hudLayer   ? (hudName ? hudName : L("tocá un elemento y arrastralo; con dos dedos, su tamaño", "touch a part and drag it; two fingers size it"))
+                : sel        ? Label(*sel)
+                             : L("tocá un control y arrastralo", "touch a control and drag it"));
             {
-                s_editLayer = s_editLayer == kRace ? kMenu : kRace;
-                s_selected = -1;
+                const ImVec2 at = ImGui::GetCursorScreenPos();
+                Hud(ImGui::GetWindowDrawList(), ImVec2(at.x + 8 * s, at.y + 2 * s), 16, kText, title, 0.4f, 0.08f);
+                ImGui::Dummy(ImVec2(inner, HudExtent(16, title, 0.08f).y + 6 * s));
             }
-            ImGui::SameLine();
+            ImGui::BeginDisabled(s_editAsk);
+            {
+                static const char* const kLayerEs[3] = { "CARRERA", "MENÚS", "HUD JUEGO" };
+                static const char* const kLayerEn[3] = { "RACE", "MENUS", "GAME HUD" };
+                static const int kLayers[3] = { kRace, kMenu, kGameHud };
+                for (int i = 0; i < 3; i++)
+                {
+                    char label[48];
+                    snprintf(label, sizeof(label), "%s##layer%d", P().lang == Lang::Es ? kLayerEs[i] : kLayerEn[i], i);
+                    if (Button(label, bs, s_editLayer == kLayers[i]) && s_editLayer != kLayers[i])
+                    {
+                        s_editLayer = kLayers[i];
+                        s_selected = -1;
+                        s_hudSel = -1;
+                        s_profilesRow = false;
+                    }
+                    ImGui::SameLine();
+                }
+            }
             if (Button(s_profilesRow ? L("Controles", "Controls") : L("Perfiles", "Profiles"), bs))
                 s_profilesRow = !s_profilesRow;
             ImGui::SameLine();
@@ -1429,29 +1792,7 @@ namespace port::touch
                 EndEdit();
             ImGui::EndDisabled();
             ImGui::BeginDisabled(s_editAsk);
-            if (!s_profilesRow)
-            {
-                ImGui::BeginDisabled(!sel);
-                if (Button(L("Tamaño -", "Size -"), bs) && sel)
-                    sel->size = std::max(0.4f, sel->size - 0.1f);
-                ImGui::SameLine();
-                if (Button(L("Tamaño +", "Size +"), bs) && sel)
-                    sel->size = std::min(2.5f, sel->size + 0.1f);
-                ImGui::SameLine();
-                if (Button(L("Opac. -", "Opac. -"), bs) && sel)
-                    sel->alpha = std::max(0.1f, sel->alpha - 0.1f);
-                ImGui::SameLine();
-                if (Button(L("Opac. +", "Opac. +"), bs) && sel)
-                    sel->alpha = std::min(1.0f, sel->alpha + 0.1f);
-                ImGui::SameLine();
-                if (Button(sel && !sel->visible ? L("Mostrar", "Show") : L("Ocultar", "Hide"), bs) && sel)
-                    sel->visible = !sel->visible;
-                ImGui::EndDisabled();
-                ImGui::SameLine();
-                if (Button(s_barBottom ? L("Barra arriba", "Bar up") : L("Barra abajo", "Bar down"), bs))
-                    s_barBottom = !s_barBottom;
-            }
-            else
+            if (s_profilesRow)
             {
                 if (s_profileList.empty())
                     RefreshProfiles();
@@ -1490,6 +1831,66 @@ namespace port::touch
                 ImGui::SameLine();
                 if (Button(L("Importar", "Import"), bs))
                     jni::PickFile(jni::Pick::Layout);
+            }
+            else if (hudLayer)
+            {
+                const int p = s_hudSel;
+                const bool picked = p >= 0 && p < kHudParts;
+                HudPlace at = picked ? s_hud[p] : HudPlace{};
+                ImGui::BeginDisabled(!picked);
+                if (Button(L("Tamaño -##hk-", "Size -##hk-"), bs) && picked)
+                {
+                    at.k = std::max(0.4f, std::round(at.k * 20.0f - 2.0f) / 20.0f);
+                    HudSet(p, at);
+                }
+                ImGui::SameLine();
+                if (Button(L("Tamaño +##hk+", "Size +##hk+"), bs) && picked)
+                {
+                    at.k = std::min(2.5f, std::round(at.k * 20.0f + 2.0f) / 20.0f);
+                    HudSet(p, at);
+                }
+                ImGui::SameLine();
+                if (Button(picked && at.hidden ? L("Mostrar##hh", "Show##hh") : L("Ocultar##hh", "Hide##hh"), bs) && picked)
+                {
+                    at.hidden = !at.hidden;
+                    HudSet(p, at);
+                }
+                ImGui::SameLine();
+                if (Button(L("Restablecer##hr", "Reset##hr"), bs) && picked)
+                    HudSet(p, DefaultHud(float(atof(s_hudAspect.c_str())))[p]);
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                if (Button(L("Todo de fábrica##hra", "All default##hra"), bs))
+                {
+                    const HudPlaces def = DefaultHud(float(atof(s_hudAspect.c_str())));
+                    for (int i = 0; i < kHudParts; i++)
+                        HudSet(i, def[i]);
+                }
+                ImGui::SameLine();
+                if (Button(s_barBottom ? L("Barra arriba", "Bar up") : L("Barra abajo", "Bar down"), bs))
+                    s_barBottom = !s_barBottom;
+            }
+            else
+            {
+                ImGui::BeginDisabled(!sel);
+                if (Button(L("Tamaño -", "Size -"), bs) && sel)
+                    sel->size = std::max(0.4f, sel->size - 0.1f);
+                ImGui::SameLine();
+                if (Button(L("Tamaño +", "Size +"), bs) && sel)
+                    sel->size = std::min(2.5f, sel->size + 0.1f);
+                ImGui::SameLine();
+                if (Button(L("Opac. -", "Opac. -"), bs) && sel)
+                    sel->alpha = std::max(0.1f, sel->alpha - 0.1f);
+                ImGui::SameLine();
+                if (Button(L("Opac. +", "Opac. +"), bs) && sel)
+                    sel->alpha = std::min(1.0f, sel->alpha + 0.1f);
+                ImGui::SameLine();
+                if (Button(sel && !sel->visible ? L("Mostrar", "Show") : L("Ocultar", "Hide"), bs) && sel)
+                    sel->visible = !sel->visible;
+                ImGui::EndDisabled();
+                ImGui::SameLine();
+                if (Button(s_barBottom ? L("Barra arriba", "Bar up") : L("Barra abajo", "Bar down"), bs))
+                    s_barBottom = !s_barBottom;
             }
             ImGui::EndDisabled();
             s_barA = wa;
@@ -1579,12 +1980,22 @@ namespace port::touch
         s_editing = true;
         s_selected = -1;
         s_profileList.clear();
+        s_hudEditSaved = s_hudSaved;
+        s_hudSel = -1;
+        s_hudFinger = s_hudPinch = 0;
+        // Racing (or driving in the city) the editor opens on the game's HUD when it was used last.
+        if (s_editLayer == kGameHud && !Racing())
+            s_editLayer = kRace;
     }
 
     void EndEdit()
     {
         SaveProfile(P().profile);
         SavePrefs();
+        if (s_hudSaved != s_hudEditSaved)
+            fprintf(stderr, "[touch] the game's HUD saved for %s in profile %s\n", s_hudAspect.c_str(), P().profile.c_str());
+        s_hudSel = -1;
+        s_hudFinger = s_hudPinch = 0;
         s_editing = false;
         s_editAsk = false;
         s_selected = -1;
@@ -1599,6 +2010,10 @@ namespace port::touch
             s_controls = s_editSaved;
         }
         P().profile = s_editProfile;
+        s_hudSaved = s_hudEditSaved;
+        ApplyHud();  // (the game draws its HUD where it was again)
+        s_hudSel = -1;
+        s_hudFinger = s_hudPinch = 0;
         if (otherProfile)
         {
             SaveProfile(s_editProfile);  // (switching profiles wrote this one as it was edited: as it was again)
@@ -1829,6 +2244,8 @@ namespace port::touch
 
     void Draw()
     {
+        if (AspectKey() != s_hudAspect)
+            ApplyHud();  // (the first frame, a profile loaded, the screen turned or resized)
         if (s_editing)
         {
             SetNeonBoost(1.0f);
@@ -1859,6 +2276,16 @@ namespace port::touch
     }
 
     float CameraYaw() { return s_camYaw.load(std::memory_order_relaxed); }
+
+    bool HudPreviewRuns()
+    {
+        if (!s_editing || s_editLayer != kGameHud || !s_hudChangedMs)
+            return false;
+        const uint64_t now = SDL_GetTicks();
+        if (now - s_hudChangedMs > 350)
+            return false;  // (nothing moved just now: frozen)
+        return now % 100 < 50;
+    }
 
     // Racing and not paused (the game's own state and pause count): the renderer's 3D resolution applies.
     bool RacingUnpaused() { return Racing() && !GamePaused(); }
@@ -1910,6 +2337,19 @@ namespace port::touch
         o << "# nfsc touch layout v1: id x y size alpha visible\n";
         for (const Control& c : s_controls)
             o << c.id << ' ' << c.x << ' ' << c.y << ' ' << c.size << ' ' << c.alpha << ' ' << (c.visible ? 1 : 0) << '\n';
+#if SB_GAME_CARBON
+        // The game's HUD: a layout a screen shape, each part's offset (the front end's 640x480 units), size, hidden.
+        if (!s_hudSaved.empty())
+            o << "# the game's HUD: hud shape part dx dy size hidden\n";
+        for (const auto& [shape, places] : s_hudSaved)
+            for (int p = 0; p < kHudParts; p++)
+            {
+                char line[128];
+                snprintf(line, sizeof(line), "hud %s %s %.1f %.1f %.2f %d\n", shape.c_str(), hud::Key(p), places[p].dx, places[p].dy,
+                    places[p].k, places[p].hidden ? 1 : 0);
+                o << line;
+            }
+#endif
         return o.str();
     }
 
@@ -1920,10 +2360,32 @@ namespace port::touch
         std::istringstream in(text);
         std::string line;
         std::vector<Control> next = Defaults();
+        std::map<std::string, HudPlaces> hudNext;
         int n = 0;
         while (std::getline(in, line))
         {
             std::istringstream l(line);
+#if SB_GAME_CARBON
+            if (line.rfind("hud ", 0) == 0)
+            {
+                std::string tag, shape, key;
+                HudPlace at;
+                int hidden = 0;
+                if (!(l >> tag >> shape >> key >> at.dx >> at.dy >> at.k >> hidden) || atof(shape.c_str()) < 0.5)
+                    continue;
+                at.dx = std::clamp(at.dx, -900.0f, 900.0f);
+                at.dy = std::clamp(at.dy, -700.0f, 700.0f);
+                at.k = std::clamp(at.k, 0.4f, 2.5f);
+                at.hidden = hidden != 0;
+                auto it = hudNext.find(shape);
+                if (it == hudNext.end())
+                    it = hudNext.emplace(shape, DefaultHud(float(atof(shape.c_str())))).first;
+                for (int p = 0; p < kHudParts; p++)
+                    if (key == hud::Key(p))
+                        it->second[p] = at;
+                continue;
+            }
+#endif
             std::string id;
             float x, y, size, alpha;
             int vis;
@@ -1942,8 +2404,12 @@ namespace port::touch
         }
         if (n == 0)
             return false;
-        std::lock_guard lock(s_mutex);
-        s_controls = std::move(next);
+        {
+            std::lock_guard lock(s_mutex);
+            s_controls = std::move(next);
+        }
+        s_hudSaved = std::move(hudNext);
+        s_hudAspect.clear();  // (Draw takes this shape's from it)
         return true;
     }
 
@@ -1953,8 +2419,12 @@ namespace port::touch
         P().profile = name;
         if (!in)
         {
-            std::lock_guard lock(s_mutex);
-            s_controls = Defaults();
+            {
+                std::lock_guard lock(s_mutex);
+                s_controls = Defaults();
+            }
+            s_hudSaved.clear();
+            s_hudAspect.clear();
             return false;
         }
         std::stringstream ss;

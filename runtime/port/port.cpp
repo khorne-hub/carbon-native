@@ -102,9 +102,14 @@ namespace port
     // Closing the screen lets it go on where it stood. As the app's background suspension does
     // (video::SuspendGame), without holding the GPU. If the app goes to the background meanwhile, coming back resumes
     // the clocks: they are stopped again here.
+    // The editor's game-HUD layer lets it run a moment after a part moved (touch::HudPreviewRuns), its sound still
+    // paused and nothing logged: the game draws its HUD where the part now goes.
     void FreezeUnderOurScreens()
     {
-        const bool over = !s_menuInModal && (ui::SettingsOpen() || touch::Editing());
+        const bool screen = !s_menuInModal && (ui::SettingsOpen() || touch::Editing());
+        const bool preview = screen && touch::HudPreviewRuns();
+        const bool over = screen && !preview;
+        static bool previewing = false;
         if (over && (!s_frozen || !guesttime::Suspended()))
         {
             if (guesttime::Suspend())
@@ -113,13 +118,21 @@ namespace port
                 if (!s_frozen)
                     fprintf(stderr, "[port] the game frozen under our %s\n", touch::Editing() ? "controls' editor" : "settings");
                 s_frozen = true;
+                previewing = false;
             }
         }
-        else if (!over && s_frozen)
+        else if (preview && s_frozen && !previewing)
+        {
+            previewing = true;
+            guesttime::Resume();  // (the sound stays paused: apu::ResumeOutput only when the screen closes)
+        }
+        else if (!screen && s_frozen)
         {
             s_frozen = false;
-            if (guesttime::Resume())
-                apu::ResumeOutput();
+            previewing = false;
+            if (guesttime::Suspended())
+                guesttime::Resume();
+            apu::ResumeOutput();
             fprintf(stderr, "[port] the game goes on\n");
         }
     }
