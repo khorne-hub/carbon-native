@@ -215,6 +215,8 @@ namespace video
         std::vector<uint32_t> s_pending;
         uint32_t s_pendingWidth = 0, s_pendingHeight = 0;
         uint32_t s_pendingAspectW = 0, s_pendingAspectH = 0;  // the frame's shape (0: the image's)
+        // How to view a renderer image (SubmitFrontImage's `components`: 0 = RGBA8 as it is, alpha one).
+        uint32_t s_pendingComponents = 0, s_betweenComponents = 0, s_lastComponents = 0, s_frameComponents = 0;
         bool s_pendingNew = false;
         // Or a GPU image from the renderer (VK_IMAGE_LAYOUT_GENERAL, written by
         // an earlier queue submission).
@@ -1805,6 +1807,63 @@ void setSpan()
     spanHi = (vec2(sx.y, sy.y) - 0.5) / p.size;
 }
 
+// The anti-aliasing pass (kAaCs) for the pixel at uv, from src itself: at 1:1 the scale pass draws it straight
+// (bicubic 2, nfsc-gpu4) instead of the compute pass writing an image this pass then reads texel for texel.
+float aaLuma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+vec3 aaAt(vec2 aaUv)
+{
+    const float kEdgeMin = 0.0312, kEdgeRelative = 0.125, kSubpixel = 0.5;
+    vec2 texel = 1.0 / p.size;
+    vec2 uv = (floor(aaUv * p.size) + 0.5) * texel;
+    vec3 center = at(uv);
+    float lM = aaLuma(center);
+    float lN = aaLuma(at(uv + vec2(0.0, -texel.y))), lS = aaLuma(at(uv + vec2(0.0, texel.y)));
+    float lW = aaLuma(at(uv + vec2(-texel.x, 0.0))), lE = aaLuma(at(uv + vec2(texel.x, 0.0)));
+    float lMin = min(lM, min(min(lN, lS), min(lW, lE)));
+    float lMax = max(lM, max(max(lN, lS), max(lW, lE)));
+    float range = lMax - lMin;
+    if (range < max(kEdgeMin, lMax * kEdgeRelative))
+        return center;
+    float lNW = aaLuma(at(uv - texel)), lSE = aaLuma(at(uv + texel));
+    float lNE = aaLuma(at(uv + vec2(texel.x, -texel.y))), lSW = aaLuma(at(uv + vec2(-texel.x, texel.y)));
+    float acrossRows = abs(lNW + lSW - 2.0 * lW) + 2.0 * abs(lN + lS - 2.0 * lM) + abs(lNE + lSE - 2.0 * lE);
+    float acrossColumns = abs(lNW + lNE - 2.0 * lN) + 2.0 * abs(lW + lE - 2.0 * lM) + abs(lSW + lSE - 2.0 * lS);
+    bool horizontal = acrossRows >= acrossColumns;
+    float lBefore = horizontal ? lN : lW, lAfter = horizontal ? lS : lE;
+    float gBefore = abs(lBefore - lM), gAfter = abs(lAfter - lM);
+    bool before = gBefore >= gAfter;
+    float threshold = 0.25 * max(gBefore, gAfter);
+    float step = horizontal ? texel.y : texel.x;
+    float edgeLuma = 0.5 * ((before ? lBefore : lAfter) + lM);
+    if (before)
+        step = -step;
+    vec2 onEdge = uv;
+    if (horizontal) onEdge.y += 0.5 * step; else onEdge.x += 0.5 * step;
+    vec2 along = horizontal ? vec2(texel.x, 0.0) : vec2(0.0, texel.y);
+    vec2 uvA = onEdge - along, uvB = onEdge + along;
+    float dA = aaLuma(at(uvA)) - edgeLuma, dB = aaLuma(at(uvB)) - edgeLuma;
+    bool endA = abs(dA) >= threshold, endB = abs(dB) >= threshold;
+    const float strides[10] = float[](1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0);
+    for (int i = 0; i < 10 && !(endA && endB); i++)
+    {
+        if (!endA) { uvA -= along * strides[i]; dA = aaLuma(at(uvA)) - edgeLuma; endA = abs(dA) >= threshold; }
+        if (!endB) { uvB += along * strides[i]; dB = aaLuma(at(uvB)) - edgeLuma; endB = abs(dB) >= threshold; }
+    }
+    float distA = horizontal ? uv.x - uvA.x : uv.y - uvA.y;
+    float distB = horizontal ? uvB.x - uv.x : uvB.y - uv.y;
+    bool nearerA = distA < distB;
+    float offset = 0.5 - min(distA, distB) / (distA + distB);
+    if (((nearerA ? dA : dB) < 0.0) == (lM < edgeLuma))
+        offset = 0.0;
+    float average = (2.0 * (lN + lS + lW + lE) + lNW + lNE + lSW + lSE) / 12.0;
+    float sub = clamp(abs(average - lM) / range, 0.0, 1.0);
+    sub = (3.0 - 2.0 * sub) * sub * sub;
+    offset = max(offset, sub * sub * kSubpixel);
+    vec2 sampleUv = uv;
+    if (horizontal) sampleUv.y += offset * step; else sampleUv.x += offset * step;
+    return at(sampleUv);
+}
+
 // Catmull-Rom bicubic from 9 bilinear taps: the middle two weights of each
 // axis are folded into one bilinear fetch.
 vec3 catmullRom(vec2 t, vec2 texel)
@@ -1829,6 +1888,11 @@ void main()
     if (p.bicubic == 0u)
     {
         color = vec4(at(uv), 1.0);
+        return;
+    }
+    if (p.bicubic == 2u)
+    {
+        color = vec4(aaAt(uv), 1.0);
         return;
     }
     vec2 texel = 1.0 / p.size;
@@ -1872,6 +1936,64 @@ vec2 spanOf(float t, float lo, float hi, float size)
     return t < lo ? vec2(0.0, lo) : t < hi ? vec2(lo, hi) : vec2(hi, size);
 }
 
+// The anti-aliasing pass (kAaCs) for the pixel at uv, from src itself: at 1:1 the scale pass draws it straight
+// (bicubic 2, nfsc-gpu4) instead of the compute pass writing an image this pass then reads texel for texel.
+float aaLuma(vec3 c) { return dot(c, vec3(0.299, 0.587, 0.114)); }
+vec3 aaAt(vec2 aaUv)
+{
+    const float kEdgeMin = 0.0312, kEdgeRelative = 0.125, kSubpixel = 0.5;
+    vec2 texel = 1.0 / p.size;
+    vec2 uv = (floor(aaUv * p.size) + 0.5) * texel;
+    vec3 center = at(uv);
+    float lM = aaLuma(center);
+    float lN = aaLuma(at(uv + vec2(0.0, -texel.y))), lS = aaLuma(at(uv + vec2(0.0, texel.y)));
+    float lW = aaLuma(at(uv + vec2(-texel.x, 0.0))), lE = aaLuma(at(uv + vec2(texel.x, 0.0)));
+    float lMin = min(lM, min(min(lN, lS), min(lW, lE)));
+    float lMax = max(lM, max(max(lN, lS), max(lW, lE)));
+    float range = lMax - lMin;
+    if (range < max(kEdgeMin, lMax * kEdgeRelative))
+        return center;
+    float lNW = aaLuma(at(uv - texel)), lSE = aaLuma(at(uv + texel));
+    float lNE = aaLuma(at(uv + vec2(texel.x, -texel.y))), lSW = aaLuma(at(uv + vec2(-texel.x, texel.y)));
+    float acrossRows = abs(lNW + lSW - 2.0 * lW) + 2.0 * abs(lN + lS - 2.0 * lM) + abs(lNE + lSE - 2.0 * lE);
+    float acrossColumns = abs(lNW + lNE - 2.0 * lN) + 2.0 * abs(lW + lE - 2.0 * lM) + abs(lSW + lSE - 2.0 * lS);
+    bool horizontal = acrossRows >= acrossColumns;
+    float lBefore = horizontal ? lN : lW, lAfter = horizontal ? lS : lE;
+    float gBefore = abs(lBefore - lM), gAfter = abs(lAfter - lM);
+    bool before = gBefore >= gAfter;
+    float threshold = 0.25 * max(gBefore, gAfter);
+    float step = horizontal ? texel.y : texel.x;
+    float edgeLuma = 0.5 * ((before ? lBefore : lAfter) + lM);
+    if (before)
+        step = -step;
+    vec2 onEdge = uv;
+    if (horizontal) onEdge.y += 0.5 * step; else onEdge.x += 0.5 * step;
+    vec2 along = horizontal ? vec2(texel.x, 0.0) : vec2(0.0, texel.y);
+    vec2 uvA = onEdge - along, uvB = onEdge + along;
+    float dA = aaLuma(at(uvA)) - edgeLuma, dB = aaLuma(at(uvB)) - edgeLuma;
+    bool endA = abs(dA) >= threshold, endB = abs(dB) >= threshold;
+    const float strides[10] = float[](1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 2.0, 4.0, 8.0);
+    for (int i = 0; i < 10 && !(endA && endB); i++)
+    {
+        if (!endA) { uvA -= along * strides[i]; dA = aaLuma(at(uvA)) - edgeLuma; endA = abs(dA) >= threshold; }
+        if (!endB) { uvB += along * strides[i]; dB = aaLuma(at(uvB)) - edgeLuma; endB = abs(dB) >= threshold; }
+    }
+    float distA = horizontal ? uv.x - uvA.x : uv.y - uvA.y;
+    float distB = horizontal ? uvB.x - uv.x : uvB.y - uv.y;
+    bool nearerA = distA < distB;
+    float offset = 0.5 - min(distA, distB) / (distA + distB);
+    if (((nearerA ? dA : dB) < 0.0) == (lM < edgeLuma))
+        offset = 0.0;
+    float average = (2.0 * (lN + lS + lW + lE) + lNW + lNE + lSW + lSE) / 12.0;
+    float sub = clamp(abs(average - lM) / range, 0.0, 1.0);
+    sub = (3.0 - 2.0 * sub) * sub * sub;
+    offset = max(offset, sub * sub * kSubpixel);
+    vec2 sampleUv = uv;
+    if (horizontal) sampleUv.y += offset * step; else sampleUv.x += offset * step;
+    return at(sampleUv);
+}
+
+
 void main()
 {
     vec2 sx = vec2(0.0), sy = vec2(0.0);
@@ -1886,6 +2008,11 @@ void main()
     if (p.bicubic == 0u)
     {
         color = vec4(at(uv), 1.0);
+        return;
+    }
+    if (p.bicubic == 2u)
+    {
+        color = vec4(aaAt(uv), 1.0);
         return;
     }
     vec2 texel = 1.0 / p.size;
@@ -2209,6 +2336,8 @@ void main()
             VkImageView aaView = VK_NULL_HANDLE;
             uint32_t aaWidth = 0, aaHeight = 0;
         } s_post;
+        // This picture's anti-aliasing runs in the scale pass (bicubic 2 there: see aaAt in kScaleFs).
+        bool s_aaFusedNow = false;
 
         // HDR Output's offscreen targets: the game's picture (SDR, 8-bit,
         // sRGB-encoded) and the UI over it, composited into the HDR
@@ -3431,13 +3560,28 @@ void main()
             }
             else
             {
+                // At 1:1 (the picture at the screen's size, at whole pixels: the Galaxy's 1560x720 at 100 %) every
+                // pixel's centre is a texel's: Catmull-Rom's weights are 0, 1, 0, 0 and the sharpening is against
+                // that same texel, so bicubic gives the texel itself. The plain path's one fetch at the centre gives
+                // it too, instead of 14 (nfsc-gpu4). NFSMW_SCALE_ONE=0: bicubic anyway; =alt: odd 120-picture windows.
+                static const int scaleOne = [] {
+                    const char* v = std::getenv("NFSMW_SCALE_ONE");
+#ifdef __ANDROID__
+                    return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
+#else
+                    return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+#endif
+                }();
+                static uint64_t pictures = 0;
+                const bool one = dw == int32_t(w) && dh == int32_t(h) && (scaleOne == 1 || (scaleOne == 2 && pictures / 120 % 2 == 1));
+                pictures++;
                 struct
                 {
                     float width, height, sharpen;
                     uint32_t bicubic;
                     float band[4];
                     uint32_t bandOn;
-                } pc = { float(w), float(h), sharpen, pass == upscale::Pass::Bicubic ? 1u : 0u,
+                } pc = { float(w), float(h), sharpen, s_aaFusedNow ? 2u : pass == upscale::Pass::Bicubic && !one ? 1u : 0u,
                     { float(band.x0), float(band.x1), float(band.y0), float(band.y1) }, bandOn ? 1u : 0u };
                 static_assert(sizeof(pc) == 36);
                 vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
@@ -5462,6 +5606,7 @@ void main()
             {
                 gpuImage = s_betweenImage;
                 s_betweenImage = VK_NULL_HANDLE;
+                s_frameComponents = s_betweenComponents;
                 floatFrame = s_betweenFloat;
                 s_betweenFloat = {};
                 w = s_betweenWidth;
@@ -5478,6 +5623,7 @@ void main()
                 pixels.swap(s_pending);
                 gpuImage = s_pendingImage;
                 s_pendingImage = VK_NULL_HANDLE;
+                s_frameComponents = s_pendingComponents;
                 floatFrame = s_pendingFloat;
                 s_pendingFloat = {};
                 w = s_pendingWidth;
@@ -5497,6 +5643,7 @@ void main()
         if (upload || gpuImage)
         {
             s_lastImage = gpuImage;  // null: the CPU path's frame stays in s_source
+            s_lastComponents = s_frameComponents;
             s_lastFloat = floatFrame;
             s_lastWidth = w;
             s_lastHeight = h;
@@ -5550,6 +5697,7 @@ void main()
             }
 #endif
             gpuImage = s_lastImage;
+            s_frameComponents = s_lastComponents;
             floatFrame = s_lastFloat;
             w = s_lastWidth;
             h = s_lastHeight;
@@ -5851,6 +5999,16 @@ void main()
                 // (Opaque: the renderer's front image may hold the game's alpha, straight from its resolve.)
                 if (gpuImage)
                     vci.components.a = VK_COMPONENT_SWIZZLE_ONE;
+                // A renderer image of guest words (gpu/renderer.cpp's FrontHost, R32_UINT made mutable): their
+                // bytes as RGBA8, the word swap and the front buffer's swizzle as the view's components.
+                VkImageViewUsageCreateInfo viewUsage{ VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO };
+                if (gpuImage && s_frameComponents)
+                {
+                    vci.components = { VkComponentSwizzle(s_frameComponents & 0xFF), VkComponentSwizzle((s_frameComponents >> 8) & 0xFF),
+                        VkComponentSwizzle((s_frameComponents >> 16) & 0xFF), VkComponentSwizzle((s_frameComponents >> 24) & 0xFF) };
+                    viewUsage.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+                    vci.pNext = &viewUsage;
+                }
                 vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
                 vkCreateImageView(s_device, &vci, nullptr, &f.sourceView);
                 scaleInput = f.sourceView;
@@ -5862,7 +6020,27 @@ void main()
                     f.timed = true;
                 }
 
-                if (AaEnabled())
+                // At 1:1 the anti-aliasing runs in the scale pass itself (aaAt, nfsc-gpu4): no compute pass and no
+                // image between them (the same arithmetic on the same texels; the scale pass's plain fetch at 1:1
+                // read that image texel for texel). Not with the port's look (its own taps). NFSMW_AA_FUSED=0: as
+                // before; =alt: odd 120-picture windows.
+                static const int aaFusedMode = [] {
+                    const char* v = std::getenv("NFSMW_AA_FUSED");
+#ifdef __ANDROID__
+                    return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
+#else
+                    return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+#endif
+                }();
+                static uint64_t aaPictures = 0;
+                s_aaFusedNow = AaEnabled() && dw == int32_t(w) && dh == int32_t(h) &&
+                    (aaFusedMode == 1 || (aaFusedMode == 2 && aaPictures / 120 % 2 == 1))
+#ifdef __ANDROID__
+                    && !port::look::Current().active
+#endif
+                    ;
+                aaPictures++;
+                if (AaEnabled() && !s_aaFusedNow)
                 {
                     EnsureAaImage(w, h);
                     Barrier(cmd, s_post.aaImage, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT,
@@ -6598,7 +6776,7 @@ void main()
     }
 
     void SubmitFrontImage(VkImage image, uint32_t width, uint32_t height, uint32_t aspectWidth, uint32_t aspectHeight, float between,
-        float shift, int64_t target, VkImage hdrImage, VkImageView hdrView)
+        float shift, int64_t target, VkImage hdrImage, VkImageView hdrView, uint32_t components)
     {
         const FloatFrame floatFrame{ hdrImage, hdrView };
         if (between != 0.0f)
@@ -6608,6 +6786,7 @@ void main()
                 s_betweenDropped++;
             s_betweenSeq = ++s_submitSeq;
             s_betweenImage = image;
+            s_betweenComponents = components;
             s_betweenFloat = floatFrame;
             s_betweenWidth = width;
             s_betweenHeight = height;
@@ -6627,6 +6806,7 @@ void main()
         s_pendingSeq = ++s_submitSeq;
         s_pending.clear();
         s_pendingImage = image;
+        s_pendingComponents = components;
         s_pendingFloat = floatFrame;
         s_pendingWidth = width;
         s_pendingHeight = height;
@@ -6647,6 +6827,11 @@ void main()
     PresentStats GetPresentStats()
     {
         return { s_dropped.load(std::memory_order_relaxed), s_repeated.load(std::memory_order_relaxed), s_shown.load(std::memory_order_relaxed) };
+    }
+
+    bool PostProcessingReady()
+    {
+        return s_post.tried && s_post.ready;
     }
 
     bool HdrOutputActive()
