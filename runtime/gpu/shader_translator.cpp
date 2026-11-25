@@ -423,9 +423,11 @@ float xmul(float a, float b)
                     case AluVectorOpcode::kAdd: res[k] = NfAdd(a[k], b[k]); break;
                     case AluVectorOpcode::kMul: res[k] = uint8_t(a[k] | b[k]); break;
                     case AluVectorOpcode::kMad: res[k] = NfAdd(uint8_t(a[k] | b[k]), c[k]); break;
+                    // vmax/vmin select a when the comparison holds, else b: a NaN in a gives b; an infinity in either
+                    // can win.
                     case AluVectorOpcode::kMax:
                     case AluVectorOpcode::kMin:
-                    case AluVectorOpcode::kMaxA: res[k] = uint8_t(a[k] | b[k]); break;
+                    case AluVectorOpcode::kMaxA: res[k] = uint8_t(b[k] | (a[k] & kNfInf)); break;
                     case AluVectorOpcode::kSeq:
                     case AluVectorOpcode::kSgt:
                     case AluVectorOpcode::kSge:
@@ -545,7 +547,7 @@ float xmul(float a, float b)
                 case AluScalarOpcode::kMaxs:
                 case AluScalarOpcode::kMins:
                 case AluScalarOpcode::kMaxAs:
-                case AluScalarOpcode::kMaxAsf: return uint8_t(a | b);
+                case AluScalarOpcode::kMaxAsf: return uint8_t(b | (a & kNfInf));  // (as vmax/vmin)
                 case AluScalarOpcode::kSeqs:
                 case AluScalarOpcode::kSgts:
                 case AluScalarOpcode::kSges:
@@ -740,7 +742,8 @@ float xmul(float a, float b)
                     Line("ps = sres;");
                     nfPs = (unionMode || condDepth > 0) ? uint8_t(nfPs | snf) : snf;
                 }
-                auto clampNf = [](uint8_t v, bool c) { return c ? uint8_t(v & ~kNfInf) : v; };
+                // A saturated result is finite: clamp(x, 0, 1) is the GPUs' saturate, NaN to 0 (Mali, Adreno: as D3D10+).
+                auto clampNf = [](uint8_t v, bool c) { return c ? uint8_t(0) : v; };
 
                 auto clamp = [](std::string v, bool c) { return c ? "clamp(" + v + ", 0.0, 1.0)" : v; };
                 if (op.is_export())
