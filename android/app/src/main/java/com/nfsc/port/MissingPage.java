@@ -350,6 +350,7 @@ final class MissingPage extends FrameLayout {
                     "You can turn the screen off or use another app: it goes on in the background (see the notification)."));
             cancel.requestFocus();
         } else if (status.equals("done")) {
+            secondary(importIso);  // (what comes next is the main button: the build's, or PLAY)
             filesStatus(1, Look.L("Archivos del juego: listos", "The game's files: ready"));
             progress(false, -1, Look.L("Juego importado. Ahora se arma el código del juego en este teléfono.",
                     "Game imported. Now the game's code is built on this phone."), false);
