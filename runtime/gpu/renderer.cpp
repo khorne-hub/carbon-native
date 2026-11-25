@@ -2597,9 +2597,11 @@ namespace gpu::renderer
         // Mali's compiler can preload (its fast uniforms) instead of loading
         // through an index from the push constants at each read.
         // NFSMW_CONST_STATIC=0: as indexed from the push constants.
+        int s_constStaticOverride = -1;  // NFSMW_SHD_AB_CYCLE's :C<0/1> (-1: NFSMW_CONST_STATIC)
         std::string StaticConstants(const std::string& g)
         {
-            static const bool on = [] { const char* v = std::getenv("NFSMW_CONST_STATIC"); return !(v && v[0] == '0'); }();
+            static const bool env = [] { const char* v = std::getenv("NFSMW_CONST_STATIC"); return !(v && v[0] == '0'); }();
+            const bool on = s_constStaticOverride < 0 ? env : s_constStaticOverride != 0;
             if (!on)
                 return g;
             std::string out = g;
@@ -13703,7 +13705,7 @@ void main()
         // NFSMW_SHD_AB_CYCLE=<mode>;<mode>;... (round 2): instead of the two, the windows go through these modes in turn,
         // each L<translator level>[:<NFSMW_HAND value>[:S<NFSMW_SCALAR_REGS value>]] (e.g. "L1;L2:0;L2:9b7908b2f597f677;L2;
         // L2::S3"), one generation each.
-        struct AbMode { int level; std::string hand; int scalar; int quads; int handVs = -1; };
+        struct AbMode { int level; std::string hand; int scalar; int quads; int handVs = -1; int constStatic = -1; };
         const std::vector<AbMode>& ShaderAbCycle()
         {
             static const std::vector<AbMode> modes = [] {
@@ -13720,7 +13722,7 @@ void main()
                         {
                             const size_t colon = m.find(':');
                             std::string hand = colon == std::string::npos ? std::string() : m.substr(colon + 1);
-                            int scalar = -1, quads = -1, handVs = -1;
+                            int scalar = -1, quads = -1, handVs = -1, constStatic = -1;
                             if (const size_t c2 = hand.find(':'); c2 != std::string::npos)
                             {
                                 for (size_t at = c2; at != std::string::npos && at + 2 <= hand.size(); at = hand.find(':', at + 1))
@@ -13731,10 +13733,12 @@ void main()
                                         quads = std::atoi(hand.c_str() + at + 2) != 0;
                                     else if (hand[at + 1] == 'V')
                                         handVs = std::atoi(hand.c_str() + at + 2) != 0;
+                                    else if (hand[at + 1] == 'C')
+                                        constStatic = std::atoi(hand.c_str() + at + 2) != 0;
                                 }
                                 hand.resize(c2);
                             }
-                            out.push_back({ std::clamp(std::atoi(m.c_str() + 1), 0, 2), hand, scalar, quads, handVs });
+                            out.push_back({ std::clamp(std::atoi(m.c_str() + 1), 0, 2), hand, scalar, quads, handVs, constStatic });
                         }
                     }
                 }
@@ -17151,9 +17155,10 @@ void main()
                 gpu::SetScalarRegistersOverride(cycle[k].scalar);
                 gpu::SetVertexFetchQuadsOverride(cycle[k].quads);
                 s_handVsOverride = cycle[k].handVs;
+                s_constStaticOverride = cycle[k].constStatic;
                 RetranslateShaders(prev, k);
-                fprintf(stderr, "[shd-ab] frames %llu-%llu: M%u shaders (L%d:%s:S%d:Q%d:V%d)\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
-                    k, cycle[k].level, cycle[k].hand.c_str(), cycle[k].scalar, cycle[k].quads, cycle[k].handVs);
+                fprintf(stderr, "[shd-ab] frames %llu-%llu: M%u shaders (L%d:%s:S%d:Q%d:V%d:C%d)\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
+                    k, cycle[k].level, cycle[k].hand.c_str(), cycle[k].scalar, cycle[k].quads, cycle[k].handVs, cycle[k].constStatic);
             }
             else
             {
