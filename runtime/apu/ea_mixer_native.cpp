@@ -2,30 +2,39 @@
 //
 // NFS: Carbon: EA SND's mixer kernels done natively (C++, NEON on arm64).
 //
-// The game's sound thread spends ~0.5 of a phone's big core mixing (the
-// Moto g06: 520-545 ms of CPU a second in free roam), ~80% of it in EA's
-// recompiled DSP code: a few dozen small loops over 256-sample blocks
-// (gain, mix into a bus, linear resampling, one-pole/lattice filters,
-// PCM16 to float, the final clamp, memcpy). Recompiled, every guest
-// register lives in the context and every load/store is a volatile
-// byte-swapped access, so a loop of 4 PPC instructions per sample costs
-// 40-50 host ones. Here each of those kernels is written again from what it
-// computes, with the guest's buffers read and written in place.
+// The game's sound thread spends most of a phone core mixing (the Moto g06
+// in free roam: 520-770 ms of CPU a second), ~80% of it in EA's recompiled
+// DSP code: small loops over 256-sample blocks (gain, mix into a bus, linear
+// resampling, lattice/biquad/one-pole filters, PCM16 and EA-XA ADPCM to
+// float, the final interleave and clamp, memcpy) and the loops around them.
+// Recompiled, every guest register lives in the context and every
+// load/store is a volatile byte-swapped access, so a loop of 4 PPC
+// instructions per sample costs 40-50 host ones. Here each of those kernels
+// is written again from what it computes, with the guest's buffers read and
+// written in place; where a kernel calls the game (a voice's source, the
+// mix function, the ops of EA's parameter program), it calls the game's own
+// code with the registers its code passes.
 //
-// Same result, bit for bit: each kernel rounds as the recompiled code does
-// (single-precision PPC ops are float ops; fmadds/fnmsubs are computed in
-// double and rounded to float, as the recompiler emits them; VMX ops flush
-// denormals). A kernel that meets something it doesn't handle (overlapping
-// buffers, odd sizes) runs the recompiled function instead.
+// The same result: each kernel rounds as the recompiled code does
+// (single-precision PPC ops are float ops; fmadds/fnmsubs in double, then
+// rounded to float, as the recompiler emits them; VMX ops flush denormals),
+// except the recurrent filters and the decoders, which by default round
+// fmadds/fnmsubs once in single precision as the console's FPU does (see
+// s_fmaSingle). A kernel that meets something it doesn't handle
+// (overlapping buffers, odd sizes, misaligned VMX data) runs the recompiled
+// function instead.
 //
 // NFSMW_NATIVE_MIXER: 1 (default) native; 0 the recompiled code;
 //   check = run both on the same input (native first, then the game's on
-//   the restored buffers), keep the game's result and log any difference;
-//   alt = native and recompiled in turns of 5 s (with NFSMW_MIXER_STATS).
+//   the restored buffers; the double rounding), keep the game's result and
+//   log any difference; alt = native and recompiled in turns of 5 s.
+// NFSMW_MIXER_FMA=double: every kernel bit for bit as the recompiled code.
 // NFSMW_NATIVE_MIXER_SKIP=<kernel>,...: those stay recompiled (by name or
 //   address, e.g. mixadd or 826CD708).
-// NFSMW_MIXER_STATS=1: every 5 s, calls and time per kernel, native and
-//   recompiled apart.
+// NFSMW_MIXER_WORK=1: every 5 s the sound thread's work (CPU time in its two
+//   work functions, without its waits), native and recompiled apart (alt).
+// NFSMW_MIXER_STATS=1: also calls and time per kernel (costly: two clock
+//   reads a call) and the counts of the parameter program's ops.
 #include <stdafx.h>
 
 #ifdef SB_GAME_CARBON
@@ -39,6 +48,8 @@
 #endif
 
 extern "C" PPC_FUNC(__imp__sub_826CD708);
+extern "C" PPC_FUNC(__imp__sub_826AA250);
+extern "C" PPC_FUNC(__imp__sub_826C6818);
 extern "C" PPC_FUNC(__imp__sub_826CD360);
 extern "C" PPC_FUNC(__imp__sub_826BE968);
 extern "C" PPC_FUNC(__imp__sub_826BE9A0);
@@ -57,6 +68,8 @@ extern "C" PPC_FUNC(__imp__sub_822B6910);
 extern "C" PPC_FUNC(__imp__sub_826D0F90);
 extern "C" PPC_FUNC(__imp__sub_826D14B0);
 extern "C" PPC_FUNC(__imp__sub_826B54E0);
+extern "C" PPC_FUNC(__imp__sub_826AE8F0);
+extern "C" PPC_FUNC(__imp__sub_826CE578);
 namespace
 {
     // ---- guest memory (big-endian), plain accesses ----
@@ -140,13 +153,23 @@ namespace
         const char* v = std::getenv("NFSMW_MIXER_STATS");
         return v && v[0] == '1';
     }();
-    // NFSMW_MIXER_FMA=single: the recurrent filters and the ADPCM decoders
-    // round fmadds/fnmsubs once in single precision, as the console's FPU
-    // does; double (the default): as the recompiled code, bit for bit. Check
-    // mode always compares the double way.
+    // NFSMW_MIXER_WORK=1: only the sound thread's work (two clock reads a block), not every kernel's calls.
+    const bool s_work = [] {
+        const char* v = std::getenv("NFSMW_MIXER_WORK");
+        return (v && v[0] == '1') || s_stats;
+    }();
+    // The recurrent filters (lattice2, biquad, one-pole) and the ADPCM
+    // decoders round fmadds/fnmsubs once in single precision by default, as
+    // the console's FPU does (fused, one rounding): every sample waits on the
+    // last one, and the recompiler's way (in double, then to float) costs two
+    // conversions in that chain (2-4x slower). They differ from the
+    // recompiled code only where its double rounding lands on a float tie
+    // (an ulp, a few times in a billion) and in the sign of an exact zero.
+    // NFSMW_MIXER_FMA=double: as the recompiled code, bit for bit (check mode
+    // always compares that way).
     const bool s_fmaSingle = [] {
         const char* v = std::getenv("NFSMW_MIXER_FMA");
-        return v && strcmp(v, "single") == 0 && s_mode != Mode::Check;
+        return !(v && strcmp(v, "double") == 0) && s_mode != Mode::Check;
     }();
     inline bool FloatExact(std::initializer_list<double> values)
     {
@@ -189,6 +212,24 @@ namespace
     }
 
     void MaybeLog();
+
+    // NFSMW_MIXER_STATS: the sound thread's real work, apart from its waits (its CPU time in ms/s also counts
+    // the waits, which spin): thread CPU time inside sub_826AA250 (the voices) and sub_826C6818 (a mixer block),
+    // the outermost call only, split by whether the native kernels were on when it started.
+    std::atomic<uint64_t> s_workNative{ 0 }, s_workOriginal{ 0 }, s_workNativeWall{ 0 }, s_workOriginalWall{ 0 };
+    thread_local int t_workDepth = 0;
+    inline uint64_t ThreadCpuNs()
+    {
+#ifdef CLOCK_THREAD_CPUTIME_ID
+        timespec ts;
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+        return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+#else
+        return 0;
+#endif
+    }
+    bool NativeNow();
+    void Timed(PPCFunc* f, PPCContext& ctx, uint8_t* base);
 
     // In check mode: per thread scratch for the saved bytes.
     struct CheckScratch
@@ -305,11 +346,49 @@ namespace
         }
     }
 
+    uint64_t NowNs();
+    void Timed(PPCFunc* f, PPCContext& ctx, uint8_t* base)
+    {
+        if (!s_work || t_workDepth++ > 0)
+        {
+            f(ctx, base);
+            if (s_work)
+                t_workDepth--;
+            return;
+        }
+        const bool native = s_mode != Mode::Off && NativeNow();
+        const uint64_t c0 = ThreadCpuNs(), w0 = NowNs();
+        f(ctx, base);
+        const uint64_t c = ThreadCpuNs() - c0, w = NowNs() - w0;
+        (native ? s_workNative : s_workOriginal).fetch_add(c, std::memory_order_relaxed);
+        (native ? s_workNativeWall : s_workOriginalWall).fetch_add(w, std::memory_order_relaxed);
+        t_workDepth--;
+        static uint64_t lastLog = 0;
+        if (!s_stats && w0 - lastLog >= 5000000000ull)
+        {
+            if (lastLog != 0)
+            {
+                const double secs = double(w0 - lastLog) * 1e-9;
+                const uint64_t wn = s_workNative.exchange(0), wo = s_workOriginal.exchange(0);
+                const uint64_t wnw = s_workNativeWall.exchange(0), wow = s_workOriginalWall.exchange(0);
+                fprintf(stderr, "[mixer] sound thread work: %.1f ms/s CPU (%.1f wall) with native kernels, %.1f ms/s CPU (%.1f wall) recompiled\n",
+                    wn * 1e-6 / secs, wnw * 1e-6 / secs, wo * 1e-6 / secs, wow * 1e-6 / secs);
+            }
+            lastLog = w0;
+        }
+        if (s_stats)
+            MaybeLog();
+    }
+
     bool NativeNow()
     {
         if (s_mode != Mode::Alt)
             return s_mode == Mode::On;
-        return (uint64_t(report::SessionSeconds()) / 5) & 1;
+        static thread_local uint32_t calls = 0;
+        static thread_local bool native = false;
+        if ((calls++ & 1023) == 0)
+            native = (uint64_t(report::SessionSeconds()) / 5) & 1;
+        return native;
     }
 
     void Run(Kernel& k, PPCContext& ctx, uint8_t* base)
@@ -375,6 +454,28 @@ namespace
     }
 #endif
 
+#ifdef EA_NEON
+    // out[i] = fmadds(in[i], g, out[i]) for 4 samples, rounded as the recompiler does (double fma, then float).
+    inline float32x4_t Fmadds4(float32x4_t x, float64x2_t g, float32x4_t o)
+    {
+        const float64x2_t lo = vfmaq_f64(vcvt_f64_f32(vget_low_f32(o)), vcvt_f64_f32(vget_low_f32(x)), g);
+        const float64x2_t hi = vfmaq_f64(vcvt_high_f64_f32(o), vcvt_high_f64_f32(x), g);
+        return vcvt_high_f32_f64(vcvt_f32_f64(lo), hi);
+    }
+#endif
+    // Scalar mix-add (fmadds a sample at a time), in place or apart.
+    inline void MixAddRun(uint8_t* base, uint32_t out, uint32_t in, uint32_t bytes, double g)
+    {
+        uint32_t b = 0;
+#ifdef EA_NEON
+        const float64x2_t gv = vdupq_n_f64(g);
+        for (; b + 16 <= bytes; b += 16)
+            StF4(base, out + b, Fmadds4(LdF4(base, in + b), gv, LdF4(base, out + b)));
+#endif
+        for (; b < bytes; b += 4)
+            StF(base, out + b, Fmadds(LdF(base, in + b), g, LdF(base, out + b)));
+    }
+
     // sub_826CD708: out[i] += in[i] * gain. r3 out, r4 in, r6 count, f1 gain.
     // VMX when both are 128-byte aligned and the count is a multiple of 64
     // (vmulfp then vaddfp, denormals flushed, the gain as a float); else
@@ -412,9 +513,7 @@ namespace
             return true;
         }
         ctx.fpscr.disableFlushMode();
-        const double g = ctx.f1.f64;
-        for (uint32_t b = 0; b < bytes; b += 4)
-            StF(base, out + b, Fmadds(LdF(base, in + b), g, LdF(base, out + b)));
+        MixAddRun(base, out, in, bytes, ctx.f1.f64);
         return true;
     }
     int MixAddRanges(PPCContext& ctx, uint8_t*, Range* r)
@@ -479,9 +578,7 @@ namespace
         if (out != in && Overlap(out, bytes, in, bytes))
             return false;
         ctx.fpscr.disableFlushMode();
-        const double g = ctx.f1.f64;
-        for (uint32_t b = 0; b < bytes; b += 4)
-            StF(base, out + b, Fmadds(LdF(base, in + b), g, LdF(base, out + b)));
+        MixAddRun(base, out, in, bytes, ctx.f1.f64);
         return true;
     }
     int MixAddScalarRanges(PPCContext& ctx, uint8_t*, Range* r)
@@ -563,17 +660,23 @@ namespace
 
     // sub_82943000 and sub_8279C050: the CRT's memcpy (r3 dst, r4 src, r5
     // bytes; returns dst). Overlapping copies stay with the game's code.
-    bool Memcpy(PPCContext& ctx, uint8_t* base)
+    // (sub_82943000 zeroes whole destination lines with dcbzl on long copies, so a long copy onto itself isn't a no-op
+    // there: those stay with the game's code.)
+    template<uint32_t kSelfMax>
+    bool MemcpyT(PPCContext& ctx, uint8_t* base)
     {
         const uint32_t dst = ctx.r3.u32, src = ctx.r4.u32, n = ctx.r5.u32;
-        if (n == 0 || n > (64u << 20) || uint64_t(dst) + n > 0x100000000ull || uint64_t(src) + n > 0x100000000ull)
+        if (n == 0 || (dst == src && n <= kSelfMax))
+            return true;  // nothing changes
+        if (n > (64u << 20) || uint64_t(dst) + n > 0x100000000ull || uint64_t(src) + n > 0x100000000ull)
             return false;
         if (Overlap(dst, n, src, n))
             return false;
-        memcpy(base + dst, base + src, n);
-        ctx.r3.u64 = dst;
+        memcpy(base + dst, base + src, n);  // r3 (dst, as the caller passed it) is what both return
         return true;
     }
+    bool Memcpy(PPCContext& ctx, uint8_t* base) { return MemcpyT<64>(ctx, base); }
+    bool Memcpy2(PPCContext& ctx, uint8_t* base) { return MemcpyT<0xFFFFFFFFu>(ctx, base); }
     int MemcpyRanges(PPCContext& ctx, uint8_t*, Range* r)
     {
         const uint32_t n = ctx.r5.u32;
@@ -720,7 +823,37 @@ namespace
         ctx.fpscr.disableFlushMode();
         const float k = LdF(base, kDenormGuard);
         const double c1 = ctx.f1.f64, c2 = ctx.f2.f64;
-        for (uint32_t b = 0; b < bytes; b += 4)
+        uint32_t b0 = 0;
+#ifdef EA_NEON
+        // Four at a time: the double steps in two float64x2 halves, each rounded to float as the scalar code does
+        // (the negation after the rounding, so a zero keeps the game's sign).
+        {
+            const float32x4_t kv = vdupq_n_f32(k);
+            const float64x2_t c1v = vdupq_n_f64(c1), c2v = vdupq_n_f64(c2);
+            auto lo = [](float32x4_t v) { return vcvt_f64_f32(vget_low_f32(v)); };
+            auto hi = [](float32x4_t v) { return vcvt_high_f64_f32(v); };
+            auto narrow = [](float64x2_t l, float64x2_t h) { return vcvt_high_f32_f64(vcvt_f32_f64(l), h); };
+            for (; b0 + 16 <= bytes; b0 += 16)
+            {
+                const float32x4_t sv = vsubq_f32(vaddq_f32(LdF4(base, s + b0), kv), kv);
+                StF4(base, s + b0, sv);
+                const float32x4_t inv = LdF4(base, in + b0);
+                float32x4_t m = narrow(vfmaq_f64(vnegq_f64(lo(inv)), lo(sv), c1v), vfmaq_f64(vnegq_f64(hi(inv)), hi(sv), c1v));
+                __asm__("" : "+w"(m));  // keep the negation after the rounding
+                const float32x4_t tv = vsubq_f32(vaddq_f32(vnegq_f32(m), kv), kv);
+                StF4(base, t + b0, tv);
+                const float32x4_t u = narrow(vfmaq_f64(lo(sv), lo(tv), c1v), vfmaq_f64(hi(sv), hi(tv), c1v));
+                if (add)
+                {
+                    const float32x4_t o = LdF4(base, out + b0);
+                    StF4(base, out + b0, narrow(vfmaq_f64(lo(o), lo(u), c2v), vfmaq_f64(hi(o), hi(u), c2v)));
+                }
+                else
+                    StF4(base, out + b0, narrow(vmulq_f64(lo(u), c2v), vmulq_f64(hi(u), c2v)));
+            }
+        }
+#endif
+        for (uint32_t b = b0; b < bytes; b += 4)
         {
             const float sv = (LdF(base, s + b) + k) - k;
             StF(base, s + b, sv);
@@ -1382,6 +1515,251 @@ namespace
         return 2;
     }
 
+    // sub_826AE8F0: one block of EA's mixer (r3 the output channels' buffer
+    // pointers, r4 the block's samples). With the mixer's globals (the state at
+    // 0x82C61960, the buses at 0x82C61BAC, the bus count at 0x82B69C60): the
+    // buses' and channels' buffers cleared/primed (memset, sub_826ADAC0), each
+    // playing voice (92-byte records, type 2) pulled from its source and mixed
+    // into the channels and buses through the mixer's mix function, the
+    // after-mix callback, then every channel copied out and scaled by the
+    // master gain (a global, 2^-15 for 16-bit-range buses). The calls are the
+    // game's own, with the arguments its code passes; the loops, the copy and
+    // the scaling (11% of the sound thread recompiled) are native.
+    constexpr uint32_t kMix = 0x82C61960, kMixBuses = 0x82C61BAC, kMixBusCount = 0x82B69C60;
+    constexpr uint32_t kMixZero = 0x8205E0D0, kMixMaster = 0x820C8490;
+    void CallGuest(PPCContext& ctx, uint8_t* base, uint32_t target, uint32_t lr)
+    {
+        ctx.lr = lr;
+        PPCCallIndirect(ctx, base, target);
+    }
+    bool MixBlock(PPCContext& ctx, uint8_t* base)
+    {
+        const uint32_t outs = ctx.r3.u32;
+        const uint64_t nReg = ctx.r4.u64;
+        const int32_t n = ctx.r4.s32;
+        if (n < 0 || n > 4096)
+            return false;
+        // What the game's code keeps across its calls, as it has it (restored at the end).
+        const PPCRegister r19 = ctx.r19, r20 = ctx.r20, r22 = ctx.r22, r23 = ctx.r23, r31 = ctx.r31;
+        const uint64_t f31 = ctx.f31.u64, lr = ctx.lr;
+        const uint32_t sp = ctx.r1.u32;
+        const uint32_t frame = sp - 208;
+        StU32(base, frame, sp);  // the back chain
+        ctx.r1.u32 = frame;
+        ctx.r19.u64 = ctx.r3.u64;
+        ctx.r20.u64 = nReg;
+        ctx.r22.s64 = int64_t(-2100953088) + 7084;   // lis -32058 (0x82C60000) / addi 7084
+        ctx.r23.s64 = int64_t(-2101936128);          // lis -32073
+        ctx.r31.s64 = int64_t(-2100953088) + 6496;
+        ctx.fpscr.disableFlushMode();
+        const float zero = LdF(base, kMixZero);
+        ctx.f31.f64 = zero;
+        const uint32_t m = kMix;
+        const uint32_t bytes = uint32_t(n) * 4;
+        // A: the buses with a level of their own.
+        {
+            const int32_t buses = int32_t(LdU32(base, kMixBusCount));
+            const uint32_t busPtrs = LdU32(base, kMixBuses);
+            for (int32_t i = 0; i < buses; i++)
+            {
+                if (LdU32(base, LdU32(base, m + 20) + 4 * i) == 0)
+                    continue;
+                const uint32_t level = LdU32(base, m + 256) + 4 * i;
+                if (LdF(base, level) == zero)
+                    continue;
+                ctx.r3.u64 = level;
+                ctx.r4.u64 = LdU32(base, busPtrs + 4 * i);
+                CallGuest(ctx, base, 0x826ADAC0, 0x826AE968);
+            }
+        }
+        // B: the channels cleared, then primed with their own level.
+        for (uint32_t c = 0; c < base[m + 9]; c++)
+        {
+            const uint32_t level = m + 232 + 4 * c;
+            ctx.r3.u64 = LdU32(base, level - 24);
+            ctx.r4.u64 = 0;
+            ctx.r5.u64 = bytes;
+            CallGuest(ctx, base, 0x8279C520, 0x826AE99C);
+            if (LdF(base, level) != zero)
+            {
+                ctx.r3.u64 = level;
+                ctx.r4.u64 = LdU32(base, level - 24);
+                CallGuest(ctx, base, 0x826ADAC0, 0x826AE9B4);
+            }
+        }
+        // C: the voices.
+        for (uint32_t v = 0; v < base[m + 8]; v++)
+        {
+            const uint32_t rec = LdU32(base, m + 260) + 92 * v;
+            if (base[rec] != 2)
+                continue;
+            uint32_t skip = 0;
+            uint64_t want = nReg;
+            if (base[rec + 1] != 0)
+            {
+                ctx.r3.u64 = rec;
+                CallGuest(ctx, base, 0x826ADE20, 0x826AEA04);
+                skip = ctx.r3.u32;
+                want = nReg - ctx.r3.u64;
+                base[rec + 1] = 0;
+            }
+            if (uint32_t(want) == 0)
+                continue;
+            const uint32_t source = LdU32(base, rec + 64);
+            ctx.r3.u64 = source;
+            ctx.r4.u64 = want;
+            ctx.r5.u64 = LdU32(base, m + 176);
+            ctx.r6.u64 = LdU32(base, m + 180);
+            ctx.r7.u64 = 0;
+            ctx.r11.u64 = LdU32(base, source);
+            ctx.ctr.u64 = ctx.r11.u64;
+            CallGuest(ctx, base, ctx.r11.u32, 0x826AEA44);
+            const int32_t got = ctx.r3.s32;
+            const uint64_t gotReg = ctx.r3.u64;
+            if (got < 0)
+            {
+                ctx.r3.u64 = v;
+                CallGuest(ctx, base, 0x826AE748, 0x826AEA54);
+                continue;
+            }
+            if (got == 0)
+                continue;
+            StF(base, rec + 60, LdF(base, LdU32(base, m + 180) + 4 * uint32_t(got) - 4));
+            for (uint32_t c = 0; c < base[m + 9]; c++)
+            {
+                const float gain = LdF(base, rec + 28 + 4 * c);
+                if (gain == zero)
+                    continue;
+                ctx.f1.f64 = gain;
+                ctx.r3.u64 = gotReg;
+                ctx.r5.u64 = LdU32(base, m + 180);
+                ctx.r6.u64 = LdU32(base, m + 208 + 4 * c) + 4 * skip;
+                ctx.r11.u64 = LdU32(base, m + 264);
+                ctx.ctr.u64 = ctx.r11.u64;
+                CallGuest(ctx, base, ctx.r11.u32, 0x826AEABC);
+            }
+            for (int32_t i = 0; i < int32_t(LdU32(base, kMixBusCount)); i++)
+            {
+                if (LdU32(base, LdU32(base, m + 20) + 4 * i) == 0)
+                    continue;
+                const float gain = LdF(base, LdU32(base, rec + 56) + 4 * i);
+                if (gain == zero)
+                    continue;
+                ctx.f1.f64 = gain;
+                ctx.r3.u64 = gotReg;
+                ctx.r5.u64 = LdU32(base, m + 180);
+                ctx.r6.u64 = LdU32(base, LdU32(base, kMixBuses) + 4 * i) + 4 * skip;
+                ctx.r11.u64 = LdU32(base, m + 264);
+                ctx.ctr.u64 = ctx.r11.u64;
+                CallGuest(ctx, base, ctx.r11.u32, 0x826AEB28);
+                StU32(base, kMixBuses + 4, 0);
+            }
+        }
+        // The after-mix callback.
+        if (const uint32_t cb = LdU32(base, m + 16))
+        {
+            ctx.r3.u64 = nReg;
+            ctx.r11.u64 = cb;
+            ctx.ctr.u64 = cb;
+            CallGuest(ctx, base, cb, 0x826AEB74);
+        }
+        // D + E: each channel copied out, then scaled by the master gain (fmuls: a float multiply). With the
+        // buffers apart (or a channel copied onto itself), in one pass: out = bus * master.
+        ctx.fpscr.disableFlushMode();
+        const float master = LdF(base, kMixMaster);
+        const uint32_t nch = base[m + 9];
+        bool apart = true;
+        for (uint32_t c = 0; c < nch && apart; c++)
+        {
+            const uint32_t dc = LdU32(base, outs + 4 * c), sc = LdU32(base, m + 208 + 4 * c);
+            if (dc != sc && Overlap(dc, bytes, sc, bytes))
+                apart = false;
+            for (uint32_t d = 0; d < nch && apart; d++)
+                if (d != c && (Overlap(dc, bytes, LdU32(base, outs + 4 * d), bytes) || Overlap(dc, bytes, LdU32(base, m + 208 + 4 * d), bytes)))
+                    apart = false;
+        }
+        auto scale = [&](uint32_t dst, uint32_t src) {
+            uint32_t b = 0;
+#ifdef EA_NEON
+            const float32x4_t g = vdupq_n_f32(master);
+            for (; b + 16 <= bytes; b += 16)
+                StF4(base, dst + b, vmulq_f32(LdF4(base, src + b), g));
+#endif
+            for (; b < bytes; b += 4)
+                StF(base, dst + b, LdF(base, src + b) * master);
+        };
+        if (apart)
+        {
+            for (uint32_t c = 0; c < nch; c++)
+            {
+                const uint32_t dst = LdU32(base, outs + 4 * c);
+                scale(dst, LdU32(base, m + 208 + 4 * c));
+                ctx.r3.u64 = dst;
+            }
+        }
+        else
+        {
+            for (uint32_t c = 0; c < base[m + 9]; c++)
+            {
+                const uint32_t dst = LdU32(base, outs + 4 * c), src = LdU32(base, m + 208 + 4 * c);
+                ctx.r3.u64 = dst;
+                ctx.r4.u64 = src;
+                ctx.r5.u64 = bytes;
+                CallGuest(ctx, base, 0x8279C050, 0x826AEBA4);
+            }
+            ctx.fpscr.disableFlushMode();
+            for (uint32_t c = 0; c < base[m + 9]; c++)
+            {
+                const uint32_t p = LdU32(base, outs + 4 * c);
+                scale(p, p);
+            }
+        }
+        ctx.r1.u32 = sp;
+        ctx.r19 = r19;
+        ctx.r20 = r20;
+        ctx.r22 = r22;
+        ctx.r23 = r23;
+        ctx.r31 = r31;
+        ctx.f31.u64 = f31;
+        ctx.lr = lr;
+        return true;
+    }
+
+    // sub_826CE578: the mix's channel planes (r4: +4 the data, +14 the stride
+    // in floats) interleaved into the final 5.1 buffer (the global the clamp
+    // reads), 256 frames, in the console's channel order: planes 0 2 1 5 3 4.
+    // r5 the channel count: 6 here; 4, 2 and 1 stay with the game's code.
+    // Leaves r3 = the buffer (sign-extended, as its lis/addi make it) and, as
+    // the game's code does, r3 in the caller's home slot.
+    bool Interleave(PPCContext& ctx, uint8_t* base)
+    {
+        if (ctx.r5.u32 != 6)
+            return false;
+        const uint32_t desc = ctx.r4.u32;
+        const uint32_t stride = LdU16(base, desc + 14) * 4, data = LdU32(base, desc + 4);
+        if (Overlap(kFinalMix, kFinalMixBytes, data, stride * 5 + 1024) || Overlap(kFinalMix, kFinalMixBytes, ctx.r1.u32 + 20, 4))
+            return false;
+        StU32(base, ctx.r1.u32 + 20, ctx.r3.u32);
+        static constexpr uint32_t kPlane[6] = { 0, 2, 1, 5, 3, 4 };
+        uint32_t* out = reinterpret_cast<uint32_t*>(base + kFinalMix);
+        const uint8_t* p[6];
+        for (int s = 0; s < 6; s++)
+            p[s] = base + data + stride * kPlane[s];
+        for (uint32_t i = 0; i < 256; i++)
+            for (int s = 0; s < 6; s++)
+                memcpy(out + 6 * i + s, p[s] + 4 * i, 4);
+        ctx.r3.s64 = int64_t(-2100953088) + 7168;
+        return true;
+    }
+    int InterleaveRanges(PPCContext& ctx, uint8_t*, Range* r)
+    {
+        if (ctx.r5.u32 != 6)
+            return -1;
+        r[0] = { kFinalMix, kFinalMixBytes };
+        r[1] = { ctx.r1.u32 + 20, 4 };
+        return 2;
+    }
+
     // ---- the table ----
     Kernel s_kernels[] = {
         { "mixadd", 0x826CD708, __imp__sub_826CD708, MixAdd, MixAddRanges, 0 },
@@ -1390,7 +1768,7 @@ namespace
         { "pcm16", 0x826BE9A0, __imp__sub_826BE9A0, Pcm16, Pcm16Ranges, 0 },
         { "clamp", 0x826CE528, __imp__sub_826CE528, Clamp, ClampRanges, 0 },
         { "memcpy", 0x82943000, __imp__sub_82943000, Memcpy, MemcpyRanges, kOutR3 },
-        { "memcpy2", 0x8279C050, __imp__sub_8279C050, Memcpy, MemcpyRanges, kOutR3 },
+        { "memcpy2", 0x8279C050, __imp__sub_8279C050, Memcpy2, MemcpyRanges, kOutR3 },
         { "resample", 0x826CB010, __imp__sub_826CB010, Resample, ResampleRanges, 0 },
         { "resample2", 0x826D1408, __imp__sub_826D1408, Resample2, Resample2Ranges, kOutR3 },
         { "lattice", 0x826B3CF8, __imp__sub_826B3CF8, Lattice, LatticeRanges, 0 },
@@ -1402,6 +1780,8 @@ namespace
         { "xa", 0x826D0F90, __imp__sub_826D0F90, XaFrames, XaFramesRanges, 0 },
         { "ramp", 0x826D14B0, __imp__sub_826D14B0, RampGain, RampGainRanges, 0 },
         { "planes", 0x826B54E0, __imp__sub_826B54E0, Planes, PlanesRanges, 0 },
+        { "mixblock", 0x826AE8F0, __imp__sub_826AE8F0, MixBlock, nullptr, 0 },
+        { "interleave", 0x826CE578, __imp__sub_826CE578, Interleave, InterleaveRanges, 0 },
     };
     enum KernelId
     {
@@ -1423,6 +1803,8 @@ namespace
         kXa,
         kRamp,
         kPlanes,
+        kMixBlock,
+        kInterleave,
         kKernelCount
     };
     static_assert(std::size(s_kernels) == kKernelCount);
@@ -1450,7 +1832,7 @@ namespace
             if (!k.enabled)
                 skipped += std::string(skipped.empty() ? "" : ", ") + k.name;
         fprintf(stderr, "[mixer] EA's mixer kernels natively (NFSMW_NATIVE_MIXER): %s, %zu kernels, filters rounded %s%s%s%s\n", mode,
-            std::size(s_kernels), s_fmaSingle ? "in single precision as the console (NFSMW_MIXER_FMA=single)" : "as the recompiled code",
+            std::size(s_kernels), s_fmaSingle ? "in single precision as the console" : "as the recompiled code (NFSMW_MIXER_FMA=double)",
             skipped.empty() ? "" : "; recompiled: ", skipped.c_str(), s_stats ? "; stats every 5 s" : "");
         return true;
     }();
@@ -1471,7 +1853,8 @@ namespace
             return;
         std::lock_guard lock(s_logMutex);
         const double secs = double(now - last) * 1e-9;
-        std::string line;
+        // One line per kernel (the log cuts long lines).
+        std::vector<std::string> lines;
         double totalNative = 0, totalOriginal = 0;
         for (auto& k : s_kernels)
         {
@@ -1483,17 +1866,29 @@ namespace
             totalNative += nn * 1e-6 / secs;
             totalOriginal += no * 1e-6 / secs;
             if (s_mode == Mode::Check)
-                line += std::format(" {} {}/{}{}", k.name, mm, ch, mm ? std::format(" ({} words, max {:.3g})", mw, k.maxDiff) : "");
+                lines.push_back(std::format("{} {}/{}{}", k.name, mm, ch, mm ? std::format(" ({} words, max {:.3g})", mw, k.maxDiff) : ""));
             else
-                line += std::format(" {} n{:.0f}/s {:.2f}ms/s{} o{:.0f}/s {:.2f}ms/s{};", k.name, cn / secs, nn * 1e-6 / secs,
-                    cn ? std::format(" ({:.2f}us)", nn * 1e-3 / cn) : "", co / secs, no * 1e-6 / secs,
-                    co ? std::format(" ({:.2f}us)", no * 1e-3 / co) : "") + (fb ? std::format(" fb{}", fb) : "");
+                lines.push_back(std::format("{} native {:.0f}/s {:.3f} ms/s {:.2f} us, recompiled {:.0f}/s {:.3f} ms/s {:.2f} us, fallbacks {:.0f}/s",
+                    k.name, cn / secs, nn * 1e-6 / secs, cn ? nn * 1e-3 / cn : 0.0, co / secs, no * 1e-6 / secs, co ? no * 1e-3 / co : 0.0,
+                    fb / secs));
         }
         if (s_mode == Mode::Check)
-            fprintf(stderr, "[mixer] check (mismatched calls/checked):%s\n", line.c_str());
+        {
+            std::string all;
+            for (auto& l : lines)
+                all += " " + l;
+            fprintf(stderr, "[mixer] check (mismatched calls/checked):%s\n", all.c_str());
+        }
         else
-            fprintf(stderr, "[mixer] %.1f s: native %.2f ms/s, recompiled %.2f ms/s:%s\n", secs, totalNative, totalOriginal,
-                line.c_str());
+        {
+            fprintf(stderr, "[mixer] %.1f s: native %.2f ms/s, recompiled %.2f ms/s\n", secs, totalNative, totalOriginal);
+            const uint64_t wn = s_workNative.exchange(0), wo = s_workOriginal.exchange(0);
+            const uint64_t wnw = s_workNativeWall.exchange(0), wow = s_workOriginalWall.exchange(0);
+            fprintf(stderr, "[mixer] sound thread work: %.1f ms/s CPU (%.1f wall) with native kernels, %.1f ms/s CPU (%.1f wall) recompiled\n",
+                wn * 1e-6 / secs, wnw * 1e-6 / secs, wo * 1e-6 / secs, wow * 1e-6 / secs);
+            for (auto& l : lines)
+                fprintf(stderr, "[mixer]   %s\n", l.c_str());
+        }
         // The program runner's ops, the busiest first.
         std::vector<std::pair<uint64_t, uint32_t>> ops;
         for (uint32_t i = 0; i < 256; i++)
@@ -1513,6 +1908,8 @@ namespace
 #define EA_HOOK(addr, id) \
     PPC_FUNC(sub_##addr) { Run(s_kernels[id], ctx, base); }
 
+PPC_FUNC(sub_826AA250) { Timed(__imp__sub_826AA250, ctx, base); }
+PPC_FUNC(sub_826C6818) { Timed(__imp__sub_826C6818, ctx, base); }
 EA_HOOK(826CD708, kMixAdd)
 EA_HOOK(826CD360, kScale)
 EA_HOOK(826BE968, kMixAdd1)
@@ -1532,4 +1929,6 @@ EA_HOOK(822B6910, kXas)
 EA_HOOK(826D0F90, kXa)
 EA_HOOK(826D14B0, kRamp)
 EA_HOOK(826B54E0, kPlanes)
+EA_HOOK(826AE8F0, kMixBlock)
+EA_HOOK(826CE578, kInterleave)
 #endif
