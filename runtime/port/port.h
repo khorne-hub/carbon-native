@@ -16,6 +16,8 @@ namespace port
 {
     // main.cpp, after the runtime's settings load.
     void Init();
+    // The app's version (android/version.properties), "1.0.0".
+    const char* Version();
     // ui::ProcessEvent, first: true when the event was ours (a finger on a
     // touch control, the editor, Android's Back) and the UI must not see it.
     bool ProcessEvent(const SDL_Event& e);

@@ -5,6 +5,20 @@ plugins {
 // nfsc-android. The .so files come already built (our build script copies them into
 // jniLibs): Gradle only packs them. The APK never carries the game's code: libspeedbreaker.so (the runtime with the
 // code recompiled from the player's own default.xex) is built on a PC and copied to the phone.
+
+// The version: ../version.properties, the one place it is set (the runtime reads it too).
+def version = new Properties()
+rootProject.file('version.properties').withInputStream { version.load(it) }
+
+// The signing key, never in git: a keystore.properties (storeFile, storePassword, keyAlias, keyPassword; storeFile is
+// relative to it) given as the Gradle property nfscSigning (in ~/.gradle/gradle.properties) or as
+// android/keystore.properties. Release and debug builds are both signed with it, so a test APK installs over the
+// published one. Without it, or with NFSC_DEBUG_KEY=1 in the environment, the APK is signed with Android's debug key.
+def signing = new Properties()
+def signingFile = project.hasProperty('nfscSigning') ? file(project.property('nfscSigning')) : rootProject.file('keystore.properties')
+def signed = signingFile.exists() && System.getenv('NFSC_DEBUG_KEY') != '1'
+if (signed) signingFile.withInputStream { signing.load(it) }
+
 android {
     namespace = "com.nfsc.port"
     compileSdk 35
@@ -13,10 +27,30 @@ android {
         applicationId "com.nfsc.native"
         minSdk 28
         targetSdk 35
-        versionCode 1
-        versionName "0.0.1"
+        versionCode Integer.parseInt(version['versionCode'])
+        versionName version['versionName']
         ndk {
             abiFilters 'arm64-v8a'
+        }
+    }
+    signingConfigs {
+        local {
+            if (signed) {
+                def store = new File(signing['storeFile'])
+                storeFile store.isAbsolute() ? store : new File(signingFile.parentFile, signing['storeFile'])
+                storePassword signing['storePassword']
+                keyAlias signing['keyAlias']
+                keyPassword signing['keyPassword']
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (signed) signingConfig signingConfigs.local
+        }
+        debug {
+            if (signed) signingConfig signingConfigs.local
         }
     }
     packagingOptions {

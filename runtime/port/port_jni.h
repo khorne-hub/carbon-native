@@ -15,6 +15,8 @@ namespace port::jni
     void ShareText(const std::string& subject, const std::string& text);
     void ShareFile(const std::string& path, const std::string& mime);
     void PickFile(Pick kind);
+    // A page in the browser (the releases, the Discord).
+    void OpenUrl(const std::string& url);
     // The app again, on its import page (to bring a new libspeedbreaker.so or the game's files): it restarts.
     void OpenImportPage();
     // Iso: fd >= 0 open on the picked image (path "/proc/self/fd/N"); Folder:

@@ -131,6 +131,8 @@ public class NfscActivity extends SDLActivity {
                 Os.setenv("XDG_DATA_HOME", data.getAbsolutePath(), true);
             }
             Os.setenv("HOME", getFilesDir().getAbsolutePath(), true);
+            // The app's version (android/version.properties): the runtime logs it beside its own and says when they differ.
+            Os.setenv("NFSC_APP_VERSION", Notices.version(this), true);
             Os.setenv("XDG_CACHE_HOME", getCacheDir().getAbsolutePath(), true);
             if (ext != null) {
                 // Development: files/env.txt (KEY=VALUE lines) for the runtime's NFSMW_* switches, and
@@ -203,6 +205,21 @@ public class NfscActivity extends SDLActivity {
         fullscreen();
         if (!hasGame)
             showMissingPage();
+        // A copy signed by someone else, a new version out (asked of GitHub at most once a day): said over the start.
+        Notices.atStart(this);
+        Notices.checkInBackground(this);
+    }
+
+    /** From the native menu (Settings > Credits): a page in the browser (the releases, the Discord). */
+    public void openUrl(String url) {
+        runOnUiThread(() -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+            } catch (Exception e) {
+                jlog("open " + url + ": " + e);
+                android.widget.Toast.makeText(this, url, android.widget.Toast.LENGTH_LONG).show();
+            }
+        });
     }
 
     boolean hasGame;

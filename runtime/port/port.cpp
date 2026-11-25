@@ -19,10 +19,17 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 
 // The version of the APK's side this code goes with: the APK checks it when the code is imported
 // (NfscActivity.PORT_ABI). Raise both together when the JNI between them changes.
 extern "C" __attribute__((used, visibility("default"))) const char nfsc_port_abi[] = "NFSC_PORT_ABI=3";
+
+#ifndef SB_PORT_VERSION
+#define SB_PORT_VERSION "0.0.0"  // (runtime/CMakeLists.txt sets it from android/version.properties)
+#endif
+// The app's version this code was built for, as "NFSC_PORT_VERSION=<x.y.z>": the app may read it from the file.
+extern "C" __attribute__((used, visibility("default"))) const char nfsc_port_version[] = "NFSC_PORT_VERSION=" SB_PORT_VERSION;
 
 namespace port
 {
@@ -36,8 +43,15 @@ namespace port
     void MenuInModal(bool on) { s_menuInModal = on; }
     bool MenuInModal() { return s_menuInModal; }
 
+    const char* Version() { return SB_PORT_VERSION; }
+
     void Init()
     {
+        // The version, and the app's (NfscActivity sets NFSC_APP_VERSION from the APK's versionName): the two come from
+        // android/version.properties, so they differ only when this code was built for another version of the app.
+        const char* app = std::getenv("NFSC_APP_VERSION");
+        fprintf(stderr, "[port] NFS Carbon for Android %s (app %s%s)\n", SB_PORT_VERSION, app && *app ? app : "?",
+            app && *app && std::string_view(app) != SB_PORT_VERSION ? ": this game's code was built for another version" : "");
         LoadPrefs();
         // Safe mode (the app saw the last start end before the game got going: NfscActivity): 60 FPS at most, the
         // low-end mode, no Smooth Motion, the renderer's compatible path (port_fps.cpp, hfr.cpp read it too). Quiet:
