@@ -9357,6 +9357,20 @@ void main()
             }
         }
 
+        // A new owed part; past 256 owed (destinations never resolved again the same way), the oldest run now,
+        // so the list stays short (every resolve and guest read walks it).
+        void ScaledLendPush(const ScaledLend& L)
+        {
+            if (s_scaledLends.size() >= 256)
+            {
+                for (size_t i = 0; i < 64 && i < s_scaledLends.size(); i++)
+                    ScaledGuestRun(s_scaledLends[i]);
+                ScaledCollect();
+                LogOnce(0x410C, "lean resolves: over 256 owed parts: the oldest run");
+            }
+            s_scaledLends.push_back(L);
+        }
+
         void ScaledSupersede(const gpu::shadow_lend::WriteSet& next)
         {
             for (ScaledLend& L : s_scaledLends)
@@ -10525,7 +10539,7 @@ void main()
                         L.destPitch = rc.destPitch;
                         L.endian = rc.endian;
                         L.scale = source->scale;
-                        s_scaledLends.push_back(L);
+                        ScaledLendPush(L);
                         s_frontHostCounts.resolves++;
                         LogOnce(0x410A, "front buffers at host resolution: the first resolve %ux%u to %08X into its own %ux%u image",
                             rc.width, rc.height, rc.destBase, f.width, f.height);
@@ -10569,7 +10583,7 @@ void main()
                         L.fused = fused;
                         L.texX = texX;
                         L.texY = texY;
-                        s_scaledLends.push_back(L);
+                        ScaledLendPush(L);
                         s_leanCounts.lean++;
                         LogOnce(0x4101, "lean scaled resolves: into the scaled texture alone, guest memory owed (the first: %ux%u to %08X)",
                             rc.width, rc.height, rc.destBase);
@@ -10604,7 +10618,7 @@ void main()
                             L.destPitch = rc.destPitch;
                             L.endian = rc.endian;
                             L.scale = source->scale;
-                            s_scaledLends.push_back(L);
+                            ScaledLendPush(L);
                             s_leanCounts.lean++;
                             LogOnce(0x4105, "lean front buffer resolves: into the scaled memory alone, guest memory owed (the first: %ux%u to %08X)",
                                 rc.width, rc.height, rc.destBase);
@@ -10626,7 +10640,7 @@ void main()
                             L.destPitch = rc.destPitch;
                             L.endian = rc.endian;
                             L.scale = source->scale;
-                            s_scaledLends.push_back(L);
+                            ScaledLendPush(L);
                             s_leanCounts.lean++;
                             LogOnce(0x4106, "lean 1x resolves: into the cached texture alone, guest memory owed (the first: %ux%u to %08X)",
                                 rc.width, rc.height, rc.destBase);
