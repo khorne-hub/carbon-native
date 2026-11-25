@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <format>
+#include <memory>
 #include <set>
 
 // gpuSwap(v, endian): a guest word in the given Xenos endianness (0 none,
@@ -168,6 +169,31 @@ float xmul(float a, float b)
     {
         const char* kComp = "xyzw";
 
+        // The 32-bit words a vertex fetch of this format reads (0: a format the translator rejects).
+        int VertexFormatWords(xenos::VertexFormat f)
+        {
+            switch (f)
+            {
+            case xenos::VertexFormat::k_8_8_8_8:
+            case xenos::VertexFormat::k_2_10_10_10:
+            case xenos::VertexFormat::k_10_11_11:
+            case xenos::VertexFormat::k_11_11_10:
+            case xenos::VertexFormat::k_16_16:
+            case xenos::VertexFormat::k_16_16_FLOAT:
+            case xenos::VertexFormat::k_32:
+            case xenos::VertexFormat::k_32_FLOAT: return 1;
+            case xenos::VertexFormat::k_16_16_16_16:
+            case xenos::VertexFormat::k_16_16_16_16_FLOAT:
+            case xenos::VertexFormat::k_32_32:
+            case xenos::VertexFormat::k_32_32_FLOAT: return 2;
+            case xenos::VertexFormat::k_32_32_32_FLOAT: return 3;
+            case xenos::VertexFormat::k_32_32_32_32:
+            case xenos::VertexFormat::k_32_32_32_32_FLOAT: return 4;
+            default: return 0;
+            }
+        }
+        bool VertexFetchBlock();
+
         struct Translator
         {
             ShaderStage stage;
@@ -183,6 +209,86 @@ float xmul(float a, float b)
             VertexFetchInstruction lastFullFetch{};
             // r0 (a vertex shader's incoming vertex index) written so far.
             bool r0Written = false;
+
+            // Android port (SmartXmul): which register components may hold an infinity or a NaN (kNf* bits), so
+            // Shader Model 3's multiply (+-0 * anything = +0) is kept only where it can change a product: with two
+            // operands that can't be infinite or NaN it is the plain product (but for a zero's sign), with one the
+            // other is zeroed where that one is 0 (xmulL), with two the full rule. Constants, interpolators,
+            // fetched vertices and texels count as finite; infinities and NaNs come from rcp/rsq/log/exp/sqrt and
+            // spread through the arithmetic. Flat programs follow the order of the code (a write under a
+            // condition joins the state before it); the others use the union of every write (unionMode), iterated
+            // to a fixpoint before the real pass. Shaders with relative register addressing keep the rule everywhere.
+            static constexpr uint8_t kNfInf = 1, kNfNan = 2, kNfAll = 3;
+            bool smart = false;
+            bool blockFetch = false;  // VertexFetchBlock() for this shader
+            std::vector<uint32_t> vfRecords;  // (fetch constant << 8) | stride of each vrec<N> in vfPrologue
+            std::string vfPrologue;
+            bool unionMode = false;
+            int condDepth = 0;
+            bool flatProgram = false;
+            uint8_t nf[128][4] = {};
+            uint8_t nfPs = 0;
+
+            // The state of source i's component that output component `comp` reads (after its swizzle).
+            uint8_t SrcNf(const AluInstruction& op, uint32_t i, uint32_t comp) const
+            {
+                if (!op.src_is_temp(i))
+                    return 0;
+                const uint32_t reg = op.src_reg(i);
+                if (AluInstruction::is_src_temp_relative(reg))
+                    return kNfAll;
+                return nf[AluInstruction::src_temp_reg(reg) & 127][AluInstruction::GetSwizzledComponentIndex(op.src_swizzle(i), comp)];
+            }
+            bool SrcAbs(const AluInstruction& op, uint32_t i) const
+            {
+                return op.src_is_temp(i) ? AluInstruction::is_src_temp_value_absolute(op.src_reg(i)) : op.abs_constants();
+            }
+            void SetNf(uint32_t reg, bool relative, uint32_t c, uint8_t v)
+            {
+                if (relative)
+                {
+                    for (auto& r : nf)
+                        r[c] |= v;
+                    return;
+                }
+                uint8_t& s = nf[reg & 127][c];
+                s = (unionMode || condDepth > 0) ? uint8_t(s | v) : v;
+            }
+            static uint8_t NfAdd(uint8_t a, uint8_t b)
+            {
+                return uint8_t(a | b | (((a & b) & kNfInf) ? kNfNan : 0));  // inf - inf
+            }
+            // a * b: the SM3 rule where it can matter (see above). na/nb: the operands' states (the components used).
+            // (A value times itself is the same under both rules: 0 * 0, inf * inf, NaN.)
+            std::string Mul(const std::string& a, const std::string& b, uint8_t na, uint8_t nb)
+            {
+                if (smart && a == b)
+                    return "(" + a + " * " + b + ")";
+                if (!smart || (na && nb))
+                    return "xmul(" + a + ", " + b + ")";
+                if (!na && !nb)
+                    return "(" + a + " * " + b + ")";
+                return na ? "xmulL(" + a + ", " + b + ")" : "xmulL(" + b + ", " + a + ")";
+            }
+            // A dot product of the first n components (4, 3 or 2), SM3 products.
+            std::string Dot(const AluInstruction& op, const std::string& a, const std::string& b, uint32_t n, uint8_t& res)
+            {
+                uint8_t na = 0, nb = 0;
+                for (uint32_t c = 0; c < n; c++)
+                {
+                    na |= SrcNf(op, 1, c);
+                    nb |= SrcNf(op, 2, c);
+                }
+                res = uint8_t(na | nb | (((na | nb) & kNfInf) ? kNfNan : 0));
+                const char* f = n == 4 ? "dp4" : n == 3 ? "dp3" : "dp2";
+                if (smart && a == b)
+                    na = nb = 0;  // a vector's dot with itself: its squares, the same under both rules
+                if (!smart || (na && nb))
+                    return n == 2 ? "" : std::format("{}({}, {})", f, a, b);
+                if (!na && !nb)
+                    return n == 4 ? std::format("dot({}, {})", a, b) : std::format("dot(({}).{}, ({}).{})", a, n == 3 ? "xyz" : "xy", b, n == 3 ? "xyz" : "xy");
+                return na ? std::format("{}L({}, {})", f, a, b) : std::format("{}L({}, {})", f, b, a);
+            }
 
             void Error(const std::string& message)
             {
@@ -303,16 +409,90 @@ float xmul(float a, float b)
                 }
             }
 
-            std::string VectorOp(const AluInstruction& op)
+            // The vector result's state per component (SmartXmul): from the operands' (swizzled) states.
+            void VectorNf(const AluInstruction& op, uint8_t res[4])
+            {
+                uint8_t a[4], b[4], c[4], all1 = 0;
+                for (uint32_t k = 0; k < 4; k++)
+                {
+                    a[k] = SrcNf(op, 1, k);
+                    b[k] = SrcNf(op, 2, k);
+                    c[k] = SrcNf(op, 3, k);
+                    all1 |= a[k];
+                }
+                auto spread = [](uint8_t v) { return uint8_t(v | ((v & kNfInf) ? kNfNan : 0)); };
+                for (uint32_t k = 0; k < 4; k++)
+                {
+                    switch (op.vector_opcode())
+                    {
+                    case AluVectorOpcode::kAdd: res[k] = NfAdd(a[k], b[k]); break;
+                    case AluVectorOpcode::kMul: res[k] = uint8_t(a[k] | b[k]); break;
+                    case AluVectorOpcode::kMad: res[k] = NfAdd(uint8_t(a[k] | b[k]), c[k]); break;
+                    // vmax/vmin select a when the comparison holds, else b: a NaN in a gives b; an infinity in either
+                    // can win.
+                    case AluVectorOpcode::kMax:
+                    case AluVectorOpcode::kMin:
+                    case AluVectorOpcode::kMaxA: res[k] = uint8_t(b[k] | (a[k] & kNfInf)); break;
+                    case AluVectorOpcode::kSeq:
+                    case AluVectorOpcode::kSgt:
+                    case AluVectorOpcode::kSge:
+                    case AluVectorOpcode::kSne:
+                    case AluVectorOpcode::kKillEq:
+                    case AluVectorOpcode::kKillGt:
+                    case AluVectorOpcode::kKillGe:
+                    case AluVectorOpcode::kKillNe: res[k] = 0; break;
+                    case AluVectorOpcode::kFrc: res[k] = (a[k] & kNfAll) ? kNfNan : 0; break;
+                    case AluVectorOpcode::kTrunc:
+                    case AluVectorOpcode::kFloor: res[k] = a[k]; break;
+                    case AluVectorOpcode::kCndEq:
+                    case AluVectorOpcode::kCndGe:
+                    case AluVectorOpcode::kCndGt: res[k] = uint8_t(b[k] | c[k]); break;
+                    case AluVectorOpcode::kDp4: res[k] = spread(uint8_t(a[0] | a[1] | a[2] | a[3] | b[0] | b[1] | b[2] | b[3])); break;
+                    case AluVectorOpcode::kDp3: res[k] = spread(uint8_t(a[0] | a[1] | a[2] | b[0] | b[1] | b[2])); break;
+                    case AluVectorOpcode::kDp2Add: res[k] = NfAdd(spread(uint8_t(a[0] | a[1] | b[0] | b[1])), c[0]); break;
+                    case AluVectorOpcode::kCube:
+                    case AluVectorOpcode::kMax4: res[k] = spread(all1); break;
+                    case AluVectorOpcode::kSetpEqPush:
+                    case AluVectorOpcode::kSetpNePush:
+                    case AluVectorOpcode::kSetpGtPush:
+                    case AluVectorOpcode::kSetpGePush: res[k] = a[0]; break;
+                    case AluVectorOpcode::kDst: res[k] = k == 0 ? 0 : k == 1 ? uint8_t(a[1] | b[1]) : k == 2 ? a[2] : b[3]; break;
+                    default: res[k] = kNfAll; break;
+                    }
+                }
+            }
+
+            // vecMask: the components the result is written to (the only ones a product's rule has to hold for).
+            std::string VectorOp(const AluInstruction& op, uint32_t vecMask)
             {
                 auto s = [&](uint32_t i) { return AluVector(op, i); };
+                // Operand states over the written components (SmartXmul).
+                auto used = [&](uint32_t i) {
+                    uint8_t v = 0;
+                    for (uint32_t k = 0; k < 4; k++)
+                        if (vecMask & (1u << k))
+                            v |= SrcNf(op, i, k);
+                    return v;
+                };
+                uint8_t dres = 0;
                 switch (op.vector_opcode())
                 {
                 case AluVectorOpcode::kAdd: return "(" + s(1) + " + " + s(2) + ")";
-                case AluVectorOpcode::kMul: return "xmul(" + s(1) + ", " + s(2) + ")";
-                case AluVectorOpcode::kMad: return "(xmul(" + s(1) + ", " + s(2) + ") + " + s(3) + ")";
-                case AluVectorOpcode::kMax: return "vmax(" + s(1) + ", " + s(2) + ")";
-                case AluVectorOpcode::kMin: return "vmin(" + s(1) + ", " + s(2) + ")";
+                case AluVectorOpcode::kMul: return Mul(s(1), s(2), used(1), used(2));
+                case AluVectorOpcode::kMad: return "(" + Mul(s(1), s(2), used(1), used(2)) + " + " + s(3) + ")";
+                case AluVectorOpcode::kMax:
+                case AluVectorOpcode::kMin:
+                {
+                    // max(a, a) is Xenos' move (the D3D compiler's mov): a itself, NaN included.
+                    const std::string a = s(1), b = s(2);
+                    const bool isMax = op.vector_opcode() == AluVectorOpcode::kMax;
+                    if (smart && a == b)
+                        return a;
+                    // Without NaN operands the select is the GPU's own max/min.
+                    if (smart && !((used(1) | used(2)) & kNfNan))
+                        return (isMax ? "max(" : "min(") + a + ", " + b + ")";
+                    return (isMax ? "vmax(" : "vmin(") + a + ", " + b + ")";
+                }
                 case AluVectorOpcode::kMaxA:
                     return "maxa(" + s(1) + ", " + s(2) + ")";
                 case AluVectorOpcode::kSeq: return "vec4(equal(" + s(1) + ", " + s(2) + "))";
@@ -325,9 +505,13 @@ float xmul(float a, float b)
                 case AluVectorOpcode::kCndEq: return "mix(" + s(3) + ", " + s(2) + ", equal(" + s(1) + ", vec4(0.0)))";
                 case AluVectorOpcode::kCndGe: return "mix(" + s(3) + ", " + s(2) + ", greaterThanEqual(" + s(1) + ", vec4(0.0)))";
                 case AluVectorOpcode::kCndGt: return "mix(" + s(3) + ", " + s(2) + ", greaterThan(" + s(1) + ", vec4(0.0)))";
-                case AluVectorOpcode::kDp4: return "vec4(dp4(" + s(1) + ", " + s(2) + "))";
-                case AluVectorOpcode::kDp3: return "vec4(dp3(" + s(1) + ", " + s(2) + "))";
-                case AluVectorOpcode::kDp2Add: return "vec4(dp2add(" + s(1) + ", " + s(2) + ", " + s(3) + "))";
+                case AluVectorOpcode::kDp4: return "vec4(" + Dot(op, s(1), s(2), 4, dres) + ")";
+                case AluVectorOpcode::kDp3: return "vec4(" + Dot(op, s(1), s(2), 3, dres) + ")";
+                case AluVectorOpcode::kDp2Add:
+                {
+                    const std::string d = Dot(op, s(1), s(2), 2, dres);
+                    return d.empty() ? "vec4(dp2add(" + s(1) + ", " + s(2) + ", " + s(3) + "))" : "vec4(" + d + " + (" + s(3) + ").x)";
+                }
                 case AluVectorOpcode::kCube: return "cubeop(" + s(1) + ")";
                 case AluVectorOpcode::kMax4: return "vec4(max4(" + s(1) + "))";
                 case AluVectorOpcode::kSetpEqPush: return "setpPush(" + s(1) + ", " + s(2) + ", 0)";
@@ -344,6 +528,74 @@ float xmul(float a, float b)
                 return "vec4(0.0)";
             }
 
+            // The temporary operand's state in mulsc/addsc/subsc (the constant is finite).
+            uint8_t ScalarConstTempNf(const AluInstruction& op) const
+            {
+                return nf[op.scalar_const_reg_op_src_temp_reg() & 127][AluInstruction::GetSwizzledComponentIndex(op.src_swizzle(3), 0)];
+            }
+
+            // The scalar result's state (SmartXmul).
+            uint8_t ScalarNf(const AluInstruction& op) const
+            {
+                const uint8_t a = SrcNf(op, 3, 3), b = SrcNf(op, 3, 0);
+                const bool absA = SrcAbs(op, 3);
+                const uint8_t negNan = absA ? 0 : kNfNan;  // a negative operand: NaN
+                switch (op.scalar_opcode())
+                {
+                case AluScalarOpcode::kAdds:
+                case AluScalarOpcode::kSubs: return NfAdd(a, b);
+                case AluScalarOpcode::kAddsPrev:
+                case AluScalarOpcode::kSubsPrev: return NfAdd(a, nfPs);
+                case AluScalarOpcode::kMuls: return uint8_t(a | b);
+                case AluScalarOpcode::kMulsPrev: return uint8_t(a | nfPs);
+                case AluScalarOpcode::kMulsPrev2: return uint8_t(a | nfPs);
+                case AluScalarOpcode::kMaxs:
+                case AluScalarOpcode::kMins:
+                case AluScalarOpcode::kMaxAs:
+                case AluScalarOpcode::kMaxAsf: return uint8_t(b | (a & kNfInf));  // (as vmax/vmin)
+                case AluScalarOpcode::kSeqs:
+                case AluScalarOpcode::kSgts:
+                case AluScalarOpcode::kSges:
+                case AluScalarOpcode::kSnes: return 0;
+                case AluScalarOpcode::kFrcs: return (a & kNfAll) ? kNfNan : 0;
+                case AluScalarOpcode::kTruncs:
+                case AluScalarOpcode::kFloors: return a;
+                case AluScalarOpcode::kExp: return uint8_t(kNfInf | (a & kNfNan));            // overflow
+                case AluScalarOpcode::kLog: return uint8_t(kNfInf | (a & kNfNan) | negNan);    // log2(0) = -inf
+                case AluScalarOpcode::kLogc: return uint8_t((a & kNfAll) | negNan);
+                case AluScalarOpcode::kRcp: return uint8_t(kNfInf | (a & kNfNan));            // 1/0
+                case AluScalarOpcode::kRcpc:
+                case AluScalarOpcode::kRcpf: return uint8_t(a & kNfNan);
+                case AluScalarOpcode::kRsq: return uint8_t(kNfInf | (a & kNfNan) | negNan);
+                case AluScalarOpcode::kRsqc:
+                case AluScalarOpcode::kRsqf: return uint8_t((a & kNfNan) | negNan);
+                case AluScalarOpcode::kSqrt: return uint8_t((a & kNfAll) | negNan);
+                case AluScalarOpcode::kSin:
+                case AluScalarOpcode::kCos: return (a & kNfAll) ? kNfNan : 0;
+                case AluScalarOpcode::kSetpEq:
+                case AluScalarOpcode::kSetpNe:
+                case AluScalarOpcode::kSetpGt:
+                case AluScalarOpcode::kSetpGe:
+                case AluScalarOpcode::kSetpClr:
+                case AluScalarOpcode::kKillsEq:
+                case AluScalarOpcode::kKillsGt:
+                case AluScalarOpcode::kKillsGe:
+                case AluScalarOpcode::kKillsNe:
+                case AluScalarOpcode::kKillsOne: return 0;
+                case AluScalarOpcode::kSetpInv:
+                case AluScalarOpcode::kSetpPop:
+                case AluScalarOpcode::kSetpRstr: return a;
+                case AluScalarOpcode::kMulsc0:
+                case AluScalarOpcode::kMulsc1: return ScalarConstTempNf(op);
+                case AluScalarOpcode::kAddsc0:
+                case AluScalarOpcode::kAddsc1:
+                case AluScalarOpcode::kSubsc0:
+                case AluScalarOpcode::kSubsc1: return ScalarConstTempNf(op);
+                case AluScalarOpcode::kRetainPrev: return nfPs;
+                }
+                return kNfAll;
+            }
+
             std::string ScalarOp(const AluInstruction& op)
             {
                 auto a = [&]() { return AluScalarComponent(op, 3, 3); };
@@ -355,11 +607,20 @@ float xmul(float a, float b)
                 case AluScalarOpcode::kSubs: return "(" + a() + " - " + b() + ")";
                 case AluScalarOpcode::kAddsPrev: return "(" + a() + " + ps)";
                 case AluScalarOpcode::kSubsPrev: return "(" + a() + " - ps)";
-                case AluScalarOpcode::kMuls: return "xmul(" + a() + ", " + b() + ")";
-                case AluScalarOpcode::kMulsPrev: return "xmul(" + a() + ", ps)";
+                case AluScalarOpcode::kMuls: return Mul(a(), b(), SrcNf(op, 3, 3), SrcNf(op, 3, 0));
+                case AluScalarOpcode::kMulsPrev: return Mul(a(), "ps", SrcNf(op, 3, 3), nfPs);
                 case AluScalarOpcode::kMulsPrev2: return "mulsprev2(" + a() + ", " + b() + ")";
-                case AluScalarOpcode::kMaxs: return "smax(" + a() + ", " + b() + ")";
-                case AluScalarOpcode::kMins: return "smin(" + a() + ", " + b() + ")";
+                case AluScalarOpcode::kMaxs:
+                case AluScalarOpcode::kMins:
+                {
+                    const bool isMax = op.scalar_opcode() == AluScalarOpcode::kMaxs;
+                    const std::string x = a(), y = b();
+                    if (smart && x == y)
+                        return x;
+                    if (smart && !((SrcNf(op, 3, 3) | SrcNf(op, 3, 0)) & kNfNan))
+                        return (isMax ? "max(" : "min(") + x + ", " + y + ")";
+                    return (isMax ? "smax(" : "smin(") + x + ", " + y + ")";
+                }
                 case AluScalarOpcode::kMaxAs: return "maxas(" + a() + ", " + b() + ", true)";
                 case AluScalarOpcode::kMaxAsf: return "maxas(" + a() + ", " + b() + ", false)";
                 case AluScalarOpcode::kSeqs: return "((" + a() + " == 0.0) ? 1.0 : 0.0)";
@@ -397,7 +658,7 @@ float xmul(float a, float b)
                 case AluScalarOpcode::kMulsc0:
                 case AluScalarOpcode::kMulsc1:
                     ScalarConstTemp(op, ca, cb);
-                    return "xmul(" + ca + ", " + cb + ")";
+                    return Mul(ca, cb, 0, ScalarConstTempNf(op));
                 case AluScalarOpcode::kAddsc0:
                 case AluScalarOpcode::kAddsc1:
                     ScalarConstTemp(op, ca, cb);
@@ -467,18 +728,27 @@ float xmul(float a, float b)
                 {
                     Line(std::format("if (p0 == {}) {{", op.predicate_condition() ? "true" : "false"));
                     indent++;
+                    condDepth++;
                 }
                 // Both operations read the registers as they were before the
                 // instruction: compute into temporaries, then store.
                 Line("{");
                 indent++;
+                // (SmartXmul) the results' states, from the operands as they were.
+                uint8_t vnf[4] = { 0, 0, 0, 0 };
                 if (vecNeeded)
-                    Line("vec4 vres = " + VectorOp(op) + ";");
+                    VectorNf(op, vnf);
+                const uint8_t snf = scaNeeded ? ScalarNf(op) : nfPs;
+                if (vecNeeded)
+                    Line("vec4 vres = " + VectorOp(op, vecMask) + ";");
                 if (scaNeeded)
                 {
                     Line("float sres = " + ScalarOp(op) + ";");
                     Line("ps = sres;");
+                    nfPs = (unionMode || condDepth > 0) ? uint8_t(nfPs | snf) : snf;
                 }
+                // A saturated result is finite: clamp(x, 0, 1) is the GPUs' saturate, NaN to 0 (Mali, Adreno: as D3D10+).
+                auto clampNf = [](uint8_t v, bool c) { return c ? uint8_t(0) : v; };
 
                 auto clamp = [](std::string v, bool c) { return c ? "clamp(" + v + ", 0.0, 1.0)" : v; };
                 if (op.is_export())
@@ -507,14 +777,20 @@ float xmul(float a, float b)
                         std::string dst = Reg(op.vector_dest(), op.is_vector_dest_relative());
                         for (uint32_t c = 0; c < 4; c++)
                             if (vecMask & (1u << c))
+                            {
                                 Line(dst + "." + kComp[c] + " = " + clamp(std::string("vres.") + kComp[c], op.vector_clamp()) + ";");
+                                SetNf(op.vector_dest(), op.is_vector_dest_relative(), c, clampNf(vnf[c], op.vector_clamp()));
+                            }
                     }
                     if (scaMask)
                     {
                         std::string dst = Reg(op.scalar_dest(), op.is_scalar_dest_relative());
                         for (uint32_t c = 0; c < 4; c++)
                             if (scaMask & (1u << c))
+                            {
                                 Line(dst + "." + kComp[c] + " = " + clamp(scaNeeded ? "sres" : "ps", op.scalar_clamp()) + ";");
+                                SetNf(op.scalar_dest(), op.is_scalar_dest_relative(), c, clampNf(snf, op.scalar_clamp()));
+                            }
                     }
                 }
                 indent--;
@@ -523,11 +799,13 @@ float xmul(float a, float b)
                 {
                     indent--;
                     Line("}");
+                    condDepth--;
                 }
             }
 
             // Destination swizzle for fetches: 3 bits per component.
-            void StoreFetchResult(uint32_t dest, bool destRelative, uint32_t swizzle, const std::string& value)
+            // valueNf: the fetched value's state (SmartXmul: vertices and texels count as finite).
+            void StoreFetchResult(uint32_t dest, bool destRelative, uint32_t swizzle, const std::string& value, uint8_t valueNf = 0)
             {
                 if (dest == 0 || destRelative)
                     r0Written = true;
@@ -539,6 +817,7 @@ float xmul(float a, float b)
                         continue;  // keep
                     std::string v = s < 4 ? value + "." + kComp[s] : (s == 4 ? "0.0" : "1.0");
                     Line(dst + "." + kComp[c] + " = " + v + ";");
+                    SetNf(dest, destRelative, c, s < 4 ? valueNf : 0);
                 }
             }
 
@@ -551,8 +830,9 @@ float xmul(float a, float b)
                 out.vertexFetchMask |= 1u << (slot / 3);
                 out.vertexFetchConstants[slot / 32] |= 1u << (slot % 32);
                 // The vertices this fetch reads (see vertexStride).
-                if (stage != ShaderStage::Vertex || full.src() != 0 || full.is_src_relative() || (full.src_swizzle() & 3) != 0 || r0Written ||
-                    op.offset() < 0 || op.offset() > 251)
+                const bool indexOther = stage != ShaderStage::Vertex || full.src() != 0 || full.is_src_relative() ||
+                    (full.src_swizzle() & 3) != 0 || r0Written || op.offset() < 0 || op.offset() > 251;
+                if (indexOther)
                     out.vertexIndexOther[slot / 32] |= 1u << (slot % 32);
                 else
                 {
@@ -564,6 +844,7 @@ float xmul(float a, float b)
                 {
                     Line(std::format("if (p0 == {}) {{", op.predicate_condition() ? "true" : "false"));
                     indent++;
+                    condDepth++;
                 }
                 Line("{");
                 indent++;
@@ -582,7 +863,43 @@ float xmul(float a, float b)
                 xenos::VertexFormat format = op.data_format();
                 bool isSigned = op.is_signed();
                 bool normalized = op.is_normalized();
-                auto word = [&](int i) { return std::format("gpuSwap(vmem(vbase + {}u), vendian)", i * 4); };
+                // Android port (VertexFetchBlock): a fetch of the vertex's own record (the index as it comes in)
+                // looks for its snapshot once (vredirect) and loads its words from there or from memory, instead of
+                // every word checking the draw's four snapshot ranges (vmem): the renderer's snapshots hold whole
+                // records (vertexExtent), so the record's words share the answer. Mali-G52 (malioc), the world's
+                // vertex shader: 40 -> ~24 load/store cycles a vertex.
+                const int words = VertexFormatWords(format);
+                const bool block = blockFetch && !indexOther && words > 0;
+                if (block)
+                {
+                    std::string decl = "uint vm0", loadMem = "vm0 = memLoad(vw);", loadRing = "vm0 = g_ring[vr];";
+                    for (int i = 1; i < words; i++)
+                    {
+                        decl += std::format(", vm{}", i);
+                        loadMem += std::format(" vm{0} = memLoad(vw + {0}u);", i);
+                        loadRing += std::format(" vm{0} = g_ring[vr + {0}u];", i);
+                    }
+                    // The record's start and its snapshot, once per vertex for each fetch constant and stride (the
+                    // index is the vertex's own: r0.x as it came in), at the start of runVertex (vfPrologue).
+                    const uint32_t key = (slot << 8) | full.stride();
+                    size_t rec = 0;
+                    while (rec < vfRecords.size() && vfRecords[rec] != key)
+                        rec++;
+                    if (rec == vfRecords.size())
+                    {
+                        vfRecords.push_back(key);
+                        vfPrologue += std::format("    uint vrec{0} = (fetchDword({1}u, {2}u) & 0xFFFFFFFCu) + uint(int(floor(r[0].x)) * {3}) * 4u;\n"
+                                                  "    uint vrw{0} = (vrec{0} & 0x1FFFFFFFu) >> 2, vrr{0} = vredirect(vrec{0});\n",
+                            rec, fetchSlot, sub * 2, int(full.stride()));
+                    }
+                    Line(std::format("uint vw = vrw{0} + {1}u, vr = vrr{0} == 0xFFFFFFFFu ? 0xFFFFFFFFu : vrr{0} + {1}u;", rec, int(op.offset())));
+                    Line(decl + ";");
+                    Line("if (vr == 0xFFFFFFFFu) { " + loadMem + " }");
+                    Line("else { " + loadRing + " }");
+                }
+                auto word = [&](int i) {
+                    return block ? std::format("gpuSwap(vm{}, vendian)", i) : std::format("gpuSwap(vmem(vbase + {}u), vendian)", i * 4);
+                };
                 std::string value;
                 // Packed integer formats: widths/offsets per component.
                 auto packed = [&](std::initializer_list<std::pair<int, int>> comps, int words) {
@@ -677,6 +994,7 @@ float xmul(float a, float b)
                 {
                     indent--;
                     Line("}");
+                    condDepth--;
                 }
             }
 
@@ -696,11 +1014,14 @@ float xmul(float a, float b)
                     {
                         Line(std::format("if (p0 == {}) {{", op.predicate_condition() ? "true" : "false"));
                         indent++;
+                        condDepth++;
                     }
                     Line("{");
                     indent++;
                     std::string src = Reg(op.src(), op.is_src_relative());
                     uint32_t sw = op.src_swizzle();
+                    // (SmartXmul) derivatives of an infinite or NaN source are NaN.
+                    const uint8_t gnf = (op.is_src_relative() || nf[op.src() & 127][sw & 3] || nf[op.src() & 127][(sw >> 2) & 3]) ? kNfAll : 0;
                     if (stage == ShaderStage::Pixel)
                     {
                         Line(std::format("vec2 gsrc = vec2({}.{}, {}.{});", src, kComp[sw & 3], src, kComp[(sw >> 2) & 3]));
@@ -711,13 +1032,14 @@ float xmul(float a, float b)
                     {
                         Line("vec4 tdata = vec4(0.0);");
                     }
-                    StoreFetchResult(op.dest(), op.is_dest_relative(), op.dest_swizzle(), "tdata");
+                    StoreFetchResult(op.dest(), op.is_dest_relative(), op.dest_swizzle(), "tdata", gnf);
                     indent--;
                     Line("}");
                     if (op.is_predicated())
                     {
                         indent--;
                         Line("}");
+                        condDepth--;
                     }
                     return;
                 }
@@ -731,6 +1053,7 @@ float xmul(float a, float b)
                 {
                     Line(std::format("if (p0 == {}) {{", op.predicate_condition() ? "true" : "false"));
                     indent++;
+                    condDepth++;
                 }
                 Line("{");
                 indent++;
@@ -804,6 +1127,7 @@ float xmul(float a, float b)
                 {
                     indent--;
                     Line("}");
+                    condDepth--;
                 }
             }
 
@@ -872,6 +1196,7 @@ float xmul(float a, float b)
                         break;
                     }
                 }
+                flatProgram = flat;
 
                 // Android port (Mali): counted loops nested cleanly (each LOOP_START's skip lands right after its
                 // LOOP_END, each LOOP_END jumps back right after its LOOP_START, no other jumps or calls, the
@@ -984,7 +1309,9 @@ float xmul(float a, float b)
                     Line(std::format("if (boolConst({}u) == {}) {{", c.cond_exec.bool_address(),
                         c.cond_exec.condition() ? "true" : "false"));
                     indent++;
+                    condDepth++;
                     Exec(c.cond_exec);
+                    condDepth--;
                     indent--;
                     Line("}");
                     return c.opcode() != ControlFlowOpcode::kCondExecEnd &&
@@ -993,7 +1320,9 @@ float xmul(float a, float b)
                 case ControlFlowOpcode::kCondExecPredEnd:
                     Line(std::format("if (p0 == {}) {{", c.cond_exec_pred.condition() ? "true" : "false"));
                     indent++;
+                    condDepth++;
                     Exec(c.cond_exec_pred);
+                    condDepth--;
                     indent--;
                     Line("}");
                     return c.opcode() != ControlFlowOpcode::kCondExecPredEnd;
@@ -1132,6 +1461,13 @@ float dp4(vec4 a, vec4 b) { float r = xmul(a.x, b.x) + xmul(a.y, b.y) + xmul(a.z
 float dp3(vec4 a, vec4 b) { float r = xmul(a.x, b.x) + xmul(a.y, b.y) + xmul(a.z, b.z); return r; }
 float dp2add(vec4 a, vec4 b, vec4 c) { float r = xmul(a.x, b.x) + xmul(a.y, b.y) + c.x; return r; }
 float max4(vec4 a) { return max(max(a.x, a.y), max(a.z, a.w)); }
+// (SmartXmul) a * b where b can't be infinite or NaN: a zeroed where b is 0 keeps 0 * anything = 0 (a product
+// left alone can fuse with an add).
+vec4 xmulL(vec4 a, vec4 b) { return mix(a, vec4(0.0), equal(b, vec4(0.0))) * b; }
+float xmulL(float a, float b) { return (b == 0.0 ? 0.0 : a) * b; }
+float dp4L(vec4 a, vec4 b) { return dot(mix(a, vec4(0.0), equal(b, vec4(0.0))), b); }
+float dp3L(vec4 a, vec4 b) { return dot(mix(a.xyz, vec3(0.0), equal(b.xyz, vec3(0.0))), b.xyz); }
+float dp2L(vec4 a, vec4 b) { return dot(mix(a.xy, vec2(0.0), equal(b.xy, vec2(0.0))), b.xy); }
 float clampInf(float v) { return isinf(v) ? (v > 0.0 ? 3.402823466e+38 : -3.402823466e+38) : v; }
 float clampNegInf(float v) { return (isinf(v) && v < 0.0) ? -3.402823466e+38 : v; }
 float flushInf(float v) { return isinf(v) ? (v > 0.0 ? 0.0 : -0.0) : v; }
@@ -1222,6 +1558,21 @@ vec3 cubeDirection(vec3 c)
         return forced >= 0 ? forced != 0 : s_safeSamplingDefault.load(std::memory_order_relaxed);
     }
 
+    // NFSMW_VFETCH_BLOCK=0/1 (default: on with the smart SM3 multiply, Android's defaults): see VertexFetch.
+    static std::atomic<bool> s_vfetchBlockDefault{ false };
+    void SetVertexFetchBlockDefault(bool on) { s_vfetchBlockDefault.store(on, std::memory_order_relaxed); }
+    namespace
+    {
+        bool VertexFetchBlock()
+        {
+            static const int forced = [] {
+                const char* v = std::getenv("NFSMW_VFETCH_BLOCK");
+                return v && *v ? int(v[0] == '1') : -1;
+            }();
+            return forced >= 0 ? forced != 0 : s_vfetchBlockDefault.load(std::memory_order_relaxed);
+        }
+    }
+
     bool StructuredLoops()
     {
         static const int forced = [] {
@@ -1287,6 +1638,15 @@ vec3 cubeDirection(vec3 c)
 
     static std::atomic<int> s_xmulDefault{ 0 };
     void SetXmulDefault(int mode) { s_xmulDefault.store(mode, std::memory_order_relaxed); }
+    // NFSMW_SHD_AB (renderer.cpp): shaders translated from then on as before this round (the SM3 multiply's old
+    // default, per-word vertex snapshot checks) or as now.
+    static std::atomic<bool> s_translatorLegacy{ false };
+    static std::atomic<int> s_legacyXmul{ 0 };
+    void SetTranslatorLegacy(bool on, int legacyXmul)
+    {
+        s_legacyXmul.store(legacyXmul, std::memory_order_relaxed);
+        s_translatorLegacy.store(on, std::memory_order_relaxed);
+    }
 
     namespace
     {
@@ -1299,6 +1659,9 @@ vec3 cubeDirection(vec3 c)
         //     is NaN the exact terms again (any 0 * inf inside it makes the dot NaN). Moto g06, a race at
         //     25 %: the main pass ~19.9 -> 16.9 ms with the constants at fixed offsets.
         //   ieee: plain products (measurement only: 0 * inf is NaN).
+        //   smart (Android's default): the rule only where an operand may be infinite or NaN (Translator::smart):
+        //     the same products but for a zero's sign. Moto g06 (Mali-G52, malioc): the world's pixel shader
+        //     9.9 -> ~4-5 arithmetic cycles a pixel (plain products: 3.9).
         // NFSMW_VMEM_FLAG=0: vertex words check the draw's four snapshot ranges always, as before
         //   (else only when the draw has snapshots, push constant flag 0x10).
         int XmulMode()
@@ -1307,9 +1670,9 @@ vec3 cubeDirection(vec3 c)
                 const char* v = std::getenv("NFSMW_XMUL");
                 int m = s_xmulDefault.load(std::memory_order_relaxed);
                 if (v)
-                    m = std::strcmp(v, "nan") == 0 ? 1 : std::strcmp(v, "dot") == 0 ? 2 : std::strcmp(v, "ieee") == 0 ? 3 : 0;
-                if (m)
-                    fprintf(stderr, "[shaders] SM3 multiply: %s\n", m == 1 ? "nan" : m == 2 ? "dot" : "ieee");
+                    m = std::strcmp(v, "nan") == 0 ? 1 : std::strcmp(v, "dot") == 0 ? 2 : std::strcmp(v, "ieee") == 0 ? 3
+                        : std::strcmp(v, "smart") == 0 ? 4 : 0;
+                fprintf(stderr, "[shaders] SM3 multiply: %s\n", m == 1 ? "nan" : m == 2 ? "dot" : m == 3 ? "ieee" : m == 4 ? "smart" : "exact");
                 return m;
             }();
             return mode;
@@ -1327,7 +1690,7 @@ vec3 cubeDirection(vec3 c)
                 g.replace(at, std::strlen(from), to);
         }
 
-        void ApplyMaliVariants(std::string& g, ShaderStage stage)
+        void ApplyMaliVariants(std::string& g, ShaderStage stage, int mode)
         {
             static const char* kExactVec = R"(vec4 xmul(vec4 a, vec4 b)
 {
@@ -1341,7 +1704,6 @@ float xmul(float a, float b)
     return (abs(a) == 0.0 || abs(b) == 0.0) ? 0.0 : r;
 }
 )";
-            const int mode = XmulMode();
             if (mode == 1 || mode == 2)
                 ReplaceOnce(g, kExactVec, R"(vec4 xmul(vec4 a, vec4 b)
 {
@@ -1382,12 +1744,56 @@ float xmul(float a, float b) { return a * b; }
         }
     }
 
+    bool SmartXmulActive()
+    {
+        return !s_translatorLegacy.load(std::memory_order_relaxed) && XmulMode() == 4;
+    }
+
     TranslatedShader TranslateShader(ShaderStage stage, const uint32_t* ucode, size_t dwordCount)
     {
         Translator t;
         t.stage = stage;
         t.ucode = ucode;
         t.dwords = dwordCount;
+        const bool legacy = s_translatorLegacy.load(std::memory_order_relaxed);
+        const int xmulMode = legacy ? s_legacyXmul.load(std::memory_order_relaxed) : XmulMode();
+        t.smart = xmulMode == 4;
+        t.blockFetch = !legacy && VertexFetchBlock();
+        if (t.smart)
+        {
+            // A dry run for the program's shape; programs with loops, jumps or calls: the union of every write,
+            // iterated to a fixpoint, is the state every read sees (the real pass starts from it).
+            auto dry = [&](bool unionMode) {
+                auto d = std::make_unique<Translator>();
+                d->stage = stage;
+                d->ucode = ucode;
+                d->dwords = dwordCount;
+                d->smart = true;
+                d->blockFetch = t.blockFetch;
+                d->unionMode = unionMode;
+                std::memcpy(d->nf, t.nf, sizeof(t.nf));
+                d->nfPs = t.nfPs;
+                d->Translate();
+                return d;
+            };
+            auto first = dry(false);
+            if (first->usesRelativeRegisters)
+                t.smart = false;
+            else if (!first->flatProgram)
+            {
+                t.unionMode = true;
+                bool stable = false;
+                for (int pass = 0; pass < 16 && !stable; pass++)
+                {
+                    auto u = dry(true);
+                    stable = std::memcmp(u->nf, t.nf, sizeof(t.nf)) == 0 && u->nfPs == t.nfPs;
+                    std::memcpy(t.nf, u->nf, sizeof(t.nf));
+                    t.nfPs = u->nfPs;
+                }
+                if (!stable)
+                    t.smart = false;
+            }
+        }
         t.Translate();
 
         TranslatedShader result = std::move(t.out);
@@ -1398,7 +1804,7 @@ float xmul(float a, float b) { return a * b; }
 
         std::string g = ShaderCommonGlsl();
         g += kHelpers;
-        ApplyMaliVariants(g, stage);
+        ApplyMaliVariants(g, stage, xmulMode);
         g += std::format("#define R_COUNT {}\n", regCount);
         for (uint32_t n = 0; n < 32; n++)
         {
@@ -1489,6 +1895,21 @@ vec4 constRel(int index, int rel)
             // The shader body runs as a function so main() can run it for
             // several source vertices (rectangle lists synthesise a 4th corner).
             g += R"(
+// A vertex record's first word in the ring when the draw has a snapshot of it, else 0xFFFFFFFF (see
+// VertexFetchBlock).
+uint vredirect(uint byteAddress)
+{
+    uint a = byteAddress & 0x1FFFFFFFu;
+    if ((pc.flags & 0x10u) != 0u)
+        for (int r = 0; r < 4; r++)
+        {
+            uint d = a - pc.vfRedirect[r].x;
+            if (d < pc.vfRedirect[r].y)
+                return (pc.vfRedirect[r].z + d) >> 2;
+        }
+    return 0xFFFFFFFFu;
+}
+
 uint fetchIndex(uint i)
 {
     if (pc.indexAddress == 0u)
@@ -1513,6 +1934,7 @@ void runVertex(uint logicalIndex)
     o_position = vec4(0.0, 0.0, 0.0, 1.0);
     r[0].x = float(fetchIndex(logicalIndex) + pc.indexOffset);
 )";
+            g += t.vfPrologue;
             g += t.body;
             g += R"(}
 

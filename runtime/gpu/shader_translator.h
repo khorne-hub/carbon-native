@@ -81,8 +81,16 @@ namespace gpu
     // Texture lookups kept finite (Adreno's default, NFSMW_SAFE_SAMPLING=0/1 overrides): a cube direction with an
     // infinite or NaN component becomes +Z, a 3D coordinate's NaN 0, a LOD or bias NaN 0 and within +-32.
     void SetSafeSamplingDefault(bool on);
-    // SM3 multiplies: 0 exact, 1 nan, 2 dot, 3 ieee (NFSMW_XMUL=exact|nan|dot|ieee overrides; see shader_translator.cpp).
+    // SM3 multiplies: 0 exact, 1 nan, 2 dot, 3 ieee, 4 smart (NFSMW_XMUL=exact|nan|dot|ieee|smart overrides; see
+    // shader_translator.cpp).
     void SetXmulDefault(int mode);
+    // A vertex fetch of the vertex's own record looks for its snapshot once, not at every word (NFSMW_VFETCH_BLOCK=0/1).
+    void SetVertexFetchBlockDefault(bool on);
+    // Shaders translated from now on as before the smart multiply and the block fetches (legacyXmul: the SM3
+    // multiply's old mode, 0 exact or 2 dot), or as now: NFSMW_SHD_AB's alternation (renderer.cpp).
+    void SetTranslatorLegacy(bool on, int legacyXmul);
+    // The smart SM3 multiply is what shaders are translated with now (hand-written replacements follow it).
+    bool SmartXmulActive();
     bool SafeSampling();
     uint32_t ScalarRegisters();
 

@@ -4302,6 +4302,27 @@ void main()
         s_hdrMetadataExt = hdrMetadata;
         if (hdrMetadata)
             devExts.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
+        // NFSMW_PIPE_STATS=1 (measurement): the driver's statistics of each game pipeline (instructions, registers)
+        // in the log, where the device has VK_KHR_pipeline_executable_properties (gpu/renderer.cpp).
+        VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pipeStats{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR };
+        if (const char* v = std::getenv("NFSMW_PIPE_STATS"); v && v[0] == '1')
+        {
+            bool has = false;
+            for (auto& e : avail)
+                has |= strcmp(e.extensionName, VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME) == 0;
+            if (has)
+            {
+                VkPhysicalDeviceFeatures2 features2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+                features2.pNext = &pipeStats;
+                vkGetPhysicalDeviceFeatures2(s_physical, &features2);
+                pipeStats.pNext = nullptr;
+            }
+            if (pipeStats.pipelineExecutableInfo)
+                devExts.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+            fprintf(stderr, "[video] pipeline statistics (NFSMW_PIPE_STATS): %s\n",
+                pipeStats.pipelineExecutableInfo ? "on" : has ? "the device has the extension without the feature" : "the device hasn't the extension");
+        }
         // Present timing (the guest vblank lock), where the device has it.
         // NFSMW_PRESENT_TIMING=0 leaves it off, should a driver object to the
         // waits beside presents: no lock, and no repeat counts.
@@ -4450,6 +4471,11 @@ void main()
         {
             hostQueryReset.pNext = const_cast<void*>(dci.pNext);
             dci.pNext = &hostQueryReset;
+        }
+        if (pipeStats.pipelineExecutableInfo)
+        {
+            pipeStats.pNext = const_cast<void*>(dci.pNext);
+            dci.pNext = &pipeStats;
         }
         dci.pEnabledFeatures = &features;
         dci.queueCreateInfoCount = 1;
