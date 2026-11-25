@@ -29,6 +29,18 @@ namespace gpu
 {
     namespace
     {
+        // How long the command processor polls with yields, when idle or in a WAIT_REG_MEM, before short sleeps
+        // (2 ms). NFSMW_CP_SPIN_US=<us> sets it; NFSMW_CP_SPIN_ALT=1: only in odd 120-frame windows (A/B in one
+        // run). On the Moto g06 the yields were ~13 % of the command processor's samples on a big core.
+        std::chrono::microseconds SpinWindow()
+        {
+            static const int64_t us = [] { const char* v = std::getenv("NFSMW_CP_SPIN_US"); return v ? int64_t(std::atoll(v)) : 2000; }();
+            static const bool alt = [] { const char* v = std::getenv("NFSMW_CP_SPIN_ALT"); return v && v[0] == '1'; }();
+            if (alt && renderer::FrameCount() / 120 % 2 == 0)
+                return std::chrono::microseconds(2000);
+            return std::chrono::microseconds(us);
+        }
+
         // Registers the sync logic touches (Xenia's register_table.inc).
         constexpr uint32_t REG_CP_RB_WPTR = 0x01C5;
         constexpr uint32_t REG_SCRATCH_UMSK = 0x01DC;
@@ -853,7 +865,7 @@ namespace gpu
                     // or more to every wait. Spin with yields for 2 ms, then
                     // back off to short sleeps.
                     (void)wait;
-                    if (std::chrono::steady_clock::now() - waitStart < std::chrono::milliseconds(2))
+                    if (std::chrono::steady_clock::now() - waitStart < SpinWindow())
                         std::this_thread::yield();
                     else
                         std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -1187,7 +1199,7 @@ namespace gpu
                         lastWork = std::chrono::steady_clock::now();
                         continue;
                     }
-                    if (std::chrono::steady_clock::now() - lastWork < std::chrono::milliseconds(2))
+                    if (std::chrono::steady_clock::now() - lastWork < SpinWindow())
                         std::this_thread::yield();
                     else
                         std::this_thread::sleep_for(std::chrono::microseconds(100));

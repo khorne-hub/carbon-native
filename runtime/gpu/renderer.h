@@ -93,6 +93,8 @@ namespace gpu::renderer
 
     // After each swap (NFSMW_PASS_PROFILE=<frame> prints that frame's passes).
     void OnSwap(uint64_t frame);
+    // The renderer's frame count (A/B tests elsewhere: NFSMW_*_ALT windows of 120 frames).
+    uint64_t FrameCount();
 
     // Counters for the periodic log line.
     struct Stats

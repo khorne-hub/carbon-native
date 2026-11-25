@@ -2,6 +2,7 @@
 #include <stdafx.h>
 #include "write_watch.h"
 #include "memory.h"
+#include <condition_variable>
 
 #include <cpu/guest_time.h>
 #ifndef _WIN32
@@ -1238,6 +1239,102 @@ namespace writewatch
         return BlocksWrittenAfter(physical, size, sequence);
     }
 
+    namespace
+    {
+        // A burst of pages new to the GPU's copy (a streaming zone's textures: ~20 MB in one frame on a Moto g06,
+        // ~190 ms copied by the command processor alone, preempted on and off its core) is copied by helper
+        // threads too, a few pages at a time each, the caller with them. NFSMW_SHADOW_COPY_THREADS=<n> (default 3
+        // on Android, 0 elsewhere; 0: the caller alone, as before). Only for 32 pages or more at once.
+        const uint32_t s_copyThreads = [] {
+            const char* v = std::getenv("NFSMW_SHADOW_COPY_THREADS");
+#ifdef __ANDROID__
+            return uint32_t(v ? std::clamp(std::atoi(v), 0, 7) : 3);
+#else
+            return uint32_t(v ? std::clamp(std::atoi(v), 0, 7) : 0);
+#endif
+        }();
+        struct CopyJob
+        {
+            const uint32_t* pages = nullptr;
+            uint32_t count = 0;
+            std::atomic<uint32_t> next{ 0 };
+        };
+        std::mutex s_copyMutex;
+        std::condition_variable s_copyCv, s_copyDoneCv;
+        CopyJob* s_copyJob = nullptr;
+        uint64_t s_copyGen = 0;
+        uint32_t s_copyActive = 0;
+        std::once_flag s_copyStarted;
+
+        void CopyJobPages(CopyJob& j)
+        {
+            for (;;)
+            {
+                const uint32_t i = j.next.fetch_add(8);
+                if (i >= j.count)
+                    return;
+                for (uint32_t k = i, e = std::min(i + 8, j.count); k < e; k++)
+                    memcpy(s_shadow + (uint64_t(j.pages[k]) << s_pageShift), GuestPage(j.pages[k]), s_pageSize);
+            }
+        }
+
+        void CopyWorker(uint32_t index)
+        {
+#ifdef __ANDROID__
+            char name[16];
+            snprintf(name, sizeof(name), "nfsmw-copy%u", index);
+            pthread_setname_np(pthread_self(), name);
+#endif
+            uint64_t seen = 0;
+            for (;;)
+            {
+                CopyJob* j;
+                {
+                    std::unique_lock lock(s_copyMutex);
+                    s_copyCv.wait(lock, [&] { return s_copyGen != seen; });
+                    seen = s_copyGen;
+                    j = s_copyJob;
+                    if (!j)
+                        continue;
+                    s_copyActive++;
+                }
+                CopyJobPages(*j);
+                std::lock_guard lock(s_copyMutex);
+                if (--s_copyActive == 0)
+                    s_copyDoneCv.notify_all();
+            }
+        }
+
+        // The pages' copies, with the helpers when there are enough of them.
+        void CopyPagesToShadow(const uint32_t* pages, uint32_t count)
+        {
+            if (s_copyThreads == 0 || count < 32)
+            {
+                for (uint32_t i = 0; i < count; i++)
+                    memcpy(s_shadow + (uint64_t(pages[i]) << s_pageShift), GuestPage(pages[i]), s_pageSize);
+                return;
+            }
+            std::call_once(s_copyStarted, [] {
+                for (uint32_t t = 0; t < s_copyThreads; t++)
+                    std::thread(CopyWorker, t).detach();
+                fprintf(stderr, "[watch] new pages of the GPU's copy: %u helper threads copy bursts of them\n", s_copyThreads);
+            });
+            CopyJob j;
+            j.pages = pages;
+            j.count = count;
+            {
+                std::lock_guard lock(s_copyMutex);
+                s_copyJob = &j;
+                s_copyGen++;
+            }
+            s_copyCv.notify_all();
+            CopyJobPages(j);
+            std::unique_lock lock(s_copyMutex);
+            s_copyDoneCv.wait(lock, [] { return s_copyActive == 0; });
+            s_copyJob = nullptr;
+        }
+    }
+
     uint64_t SyncShadow(uint32_t physical, uint32_t size, uint64_t since)
     {
         if (!s_shadow || !s_pageCount || size == 0)
@@ -1256,11 +1353,11 @@ namespace writewatch
             if (pendingCount == 0 && s_ranges)
                 return;  // most calls copy nothing: no clock reads
             auto copyStart = std::chrono::steady_clock::now();
+            CopyPagesToShadow(pending, pendingCount);
             for (uint32_t i = 0; i < pendingCount; i++)
             {
                 if (s_shadowSeq[pending[i]].load() == 0)
                     s_firstUploadBytes += s_pageSize;
-                memcpy(s_shadow + (uint64_t(pending[i]) << s_pageShift), GuestPage(pending[i]), s_pageSize);
                 Put(s_shadowSeq[pending[i]], sequence);
             }
             s_uploadNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - copyStart).count());
