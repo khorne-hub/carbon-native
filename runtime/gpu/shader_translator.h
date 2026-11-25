@@ -103,6 +103,8 @@ namespace gpu
     bool SmartXmulActive();
     bool SafeSampling();
     uint32_t ScalarRegisters();
+    // NFSMW_SHD_AB_CYCLE's S<n>: ScalarRegisters() from now on (-1: back to the default and NFSMW_SCALAR_REGS).
+    void SetScalarRegistersOverride(int stageMask);
 
     // `ucode` is in host byte order (swap the guest's big-endian words first).
     TranslatedShader TranslateShader(ShaderStage stage, const uint32_t* ucode, size_t dwordCount);

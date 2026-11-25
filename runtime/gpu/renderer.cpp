@@ -12571,11 +12571,13 @@ void main()
         // Two generations, swapped at each switch: the other mode's shaders and pipelines are kept for its next turn
         // (no growth), the shaders in use now are translated in the new mode if that generation hasn't them yet.
         // NFSMW_SHD_AB_CYCLE=<mode>;<mode>;... (round 2): instead of the two, the windows go through these modes in turn,
-        // each L<translator level>[:<NFSMW_HAND value>] (e.g. "L1;L2:0;L2:9b7908b2f597f677;L2"), one generation each.
-        const std::vector<std::pair<int, std::string>>& ShaderAbCycle()
+        // each L<translator level>[:<NFSMW_HAND value>[:S<NFSMW_SCALAR_REGS value>]] (e.g. "L1;L2:0;L2:9b7908b2f597f677;L2;
+        // L2::S3"), one generation each.
+        struct AbMode { int level; std::string hand; int scalar; };
+        const std::vector<AbMode>& ShaderAbCycle()
         {
-            static const std::vector<std::pair<int, std::string>> modes = [] {
-                std::vector<std::pair<int, std::string>> out;
+            static const std::vector<AbMode> modes = [] {
+                std::vector<AbMode> out;
                 if (const char* v = std::getenv("NFSMW_SHD_AB_CYCLE"))
                 {
                     std::string all = v;
@@ -12587,7 +12589,15 @@ void main()
                         if (m.size() >= 2 && m[0] == 'L')
                         {
                             const size_t colon = m.find(':');
-                            out.push_back({ std::clamp(std::atoi(m.c_str() + 1), 0, 2), colon == std::string::npos ? std::string() : m.substr(colon + 1) });
+                            std::string hand = colon == std::string::npos ? std::string() : m.substr(colon + 1);
+                            int scalar = -1;
+                            if (const size_t c2 = hand.find(':'); c2 != std::string::npos)
+                            {
+                                if (hand.size() > c2 + 2 && hand[c2 + 1] == 'S')
+                                    scalar = std::clamp(std::atoi(hand.c_str() + c2 + 2), 0, 3);
+                                hand.resize(c2);
+                            }
+                            out.push_back({ std::clamp(std::atoi(m.c_str() + 1), 0, 2), hand, scalar });
                         }
                     }
                 }
@@ -15925,11 +15935,12 @@ void main()
             if (!cycle.empty())
             {
                 const uint32_t k = uint32_t(frame / ab % cycle.size()), prev = uint32_t((frame / ab + cycle.size() - 1) % cycle.size());
-                gpu::SetTranslatorLevel(cycle[k].first, s_legacyXmulMode);
-                gpu::SetHandOverride(cycle[k].second);
+                gpu::SetTranslatorLevel(cycle[k].level, s_legacyXmulMode);
+                gpu::SetHandOverride(cycle[k].hand);
+                gpu::SetScalarRegistersOverride(cycle[k].scalar);
                 RetranslateShaders(prev, k);
-                fprintf(stderr, "[shd-ab] frames %llu-%llu: M%u shaders (L%d:%s)\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
-                    k, cycle[k].first, cycle[k].second.c_str());
+                fprintf(stderr, "[shd-ab] frames %llu-%llu: M%u shaders (L%d:%s:S%d)\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
+                    k, cycle[k].level, cycle[k].hand.c_str(), cycle[k].scalar);
             }
             else
             {

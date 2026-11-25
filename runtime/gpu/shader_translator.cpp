@@ -1653,8 +1653,12 @@ vec3 cubeDirection(vec3 c)
         s_scalarRegistersDefault.store(stageMask & 3u, std::memory_order_relaxed);
     }
 
+    static std::atomic<int> s_scalarRegistersOverride{ -1 };
+    void SetScalarRegistersOverride(int stageMask) { s_scalarRegistersOverride.store(stageMask, std::memory_order_relaxed); }
     uint32_t ScalarRegisters()
     {
+        if (const int o = s_scalarRegistersOverride.load(std::memory_order_relaxed); o >= 0)
+            return uint32_t(o) & 3u;
         static const int forced = [] {
             const char* v = std::getenv("NFSMW_SCALAR_REGS");
             return v && *v ? int(strtoul(v, nullptr, 0) & 3u) : -1;
