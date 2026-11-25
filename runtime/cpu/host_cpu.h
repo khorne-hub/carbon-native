@@ -27,4 +27,9 @@ namespace hostcpu
     // Linux: a 1 us timer slack for the calling thread (the default 50 us
     // turns a 50 us sleep into ~100 us). Cheap to call again.
     void TightenTimerSlack();
+
+    // Android's thread placement (the big-core balancer) learns which guest threads load: bytes the calling thread
+    // read from the game's files (NtReadFile), and the base priority the game gave a guest thread (its g<N> id).
+    void NoteFileRead(uint64_t bytes);
+    void NoteGuestPriority(uint32_t guestId, int priority);
 }

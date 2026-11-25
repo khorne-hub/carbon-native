@@ -9,6 +9,7 @@
 #include <cpu/ppc_context.h>
 #include <cpu/guest_thread.h>
 #include <cpu/guest_time.h>
+#include <cpu/host_cpu.h>
 #include "dispatcher.h"
 #include "critical_section.h"
 #include "function.h"
@@ -228,10 +229,17 @@ uint32_t RtlUnicodeToMultiByteN(char* MultiByteString, uint32_t MaxBytesInMultiB
     return STATUS_SUCCESS;
 }
 
-// SpeedBreaker: a no-op on every platform (Unleashed set the host thread's
-// priority on Windows only); thread priorities are PLAN.md P4's.
+// SpeedBreaker: no host priority from here (Unleashed set the host thread's
+// priority on Windows only); thread priorities are PLAN.md P4's. Android's
+// placement (cpu/host_cpu.cpp) takes a priority below normal as a loader.
 void KeSetBasePriorityThread(GuestThreadHandle* hThread, int priority)
 {
+    if (!hThread)
+        return;
+    hostcpu::NoteGuestPriority(hThread->GetThreadId(), priority);
+    static std::atomic<int> logged{ 0 };
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 40)
+        fprintf(stderr, "[thread] g%u: the game's base priority %d\n", hThread->GetThreadId(), priority);
 }
 
 uint32_t ObReferenceObjectByHandle(uint32_t handle, uint32_t objectType, be<uint32_t>* object)
@@ -252,6 +260,9 @@ uint32_t NtSuspendThread(GuestThreadHandle* hThread, uint32_t* suspendCount)
 
 uint32_t KeSetAffinityThread(uint32_t Thread, uint32_t Affinity, be<uint32_t>* lpPreviousAffinity)
 {
+    static std::atomic<int> logged{ 0 };
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 40)
+        fprintf(stderr, "[thread] g%u: affinity %X asked (handle %08X)\n", GuestThread::GetCurrentThreadId(), Affinity, Thread);
     if (lpPreviousAffinity)
         *lpPreviousAffinity = 2;
 
@@ -464,6 +475,8 @@ uint32_t ExCreateThread(be<uint32_t>* handle, uint32_t stackSize, be<uint32_t>* 
         ? GuestThreadParams{ xApiThreadStartup, startAddress, creationFlags, startContext }
         : GuestThreadParams{ startAddress, startContext, creationFlags };
     *handle = GetKernelHandle(GuestThread::Start(params, &hostThreadId));
+    fprintf(stderr, "[thread] g%u started by g%u: entry %08X (context %08X), stack %u KB, flags %X\n", hostThreadId,
+        GuestThread::GetCurrentThreadId(), startAddress, startContext, stackSize >> 10, creationFlags);
 
     if (threadId != nullptr)
         *threadId = hostThreadId;

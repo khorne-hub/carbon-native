@@ -25,6 +25,11 @@ namespace gpu
     // Frames completed (XE_SWAP packets executed).
     uint64_t FrameCount();
 
+    // Wakes the command processor when it sleeps for work (idle, or polling a WAIT_REG_MEM): the game kicked the
+    // ring (game/carbon/d3d_waits.cpp), a vblank interrupt ran, or a deferred store landed. Any thread.
+    enum class WorkSource { Kick, Vblank, Store };
+    void NotifyWork(WorkSource source);
+
     // For the hang watchdog (report/watchdog.cpp), any thread: since when
     // (steady clock, ns) the command processor has been polling one
     // WAIT_REG_MEM past its first check; 0 when it isn't.

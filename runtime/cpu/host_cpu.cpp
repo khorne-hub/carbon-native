@@ -8,8 +8,13 @@
 #endif
 #ifdef __ANDROID__
 #include <dirent.h>
+#include <mutex>
+#include <sys/resource.h>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
+#include <unistd.h>
+#include <gpu/command_processor.h>
 #endif
 
 namespace hostcpu
@@ -71,16 +76,64 @@ namespace hostcpu
             return OursHeavyCandidate(name) || name.rfind("nfsmw-", 0) == 0 || name == "SDLThread" || name == "SDLAudioP1";
         }
 
+        // What the game's threads do, for placement and priorities (NoteFileRead, NoteGuestPriority).
+        std::mutex s_noteMutex;
+        std::unordered_map<int, uint64_t> s_fileBytes;       // host tid -> bytes read from the game's files
+        std::unordered_map<uint32_t, int> s_guestPriority;   // guest thread id (g<N>) -> the game's base priority
+
+        // Priorities (NFSMW_NICE=1, the default; =0 off; =alt only in even 120-frame windows, for an A/B in one run):
+        // the frame's chain gets the big cores first when they're short (the Moto g06's two A75 for ~2.6 cores of
+        // work): the command processor nice -10, the game's render thread (g2) -8, its main thread and our Vulkan
+        // recording thread -4; the threads that load (a guest thread that read 1 MB or more of the game's files in
+        // the last 2 s, or that the game itself gave a priority below normal) +10, and on the little cores. Their
+        // zone loads took the command processor's core for 110-140 ms at a time (frames of 268-668 ms).
+        int NiceMode()
+        {
+            static const int mode = [] {
+                const char* v = std::getenv("NFSMW_NICE");
+                return !v ? 1 : strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+            }();
+            return mode;
+        }
+
+        // The nice values of the command processor, the render thread (g2) and the main thread (with our Vulkan
+        // recording thread): NFSMW_NICE_VALUES="cp,g2,main" (default -10,-8,-4). NFSMW_NICE_B="cp,g2,main": with
+        // NFSMW_NICE=alt, the odd 120-frame windows use these instead of no priorities (an A/B of two sets).
+        struct NiceSet { int cp = -10, g2 = -8, main = -4; };
+        NiceSet ParseNice(const char* v, NiceSet d)
+        {
+            if (v)
+                sscanf(v, "%d,%d,%d", &d.cp, &d.g2, &d.main);
+            return d;
+        }
+        const NiceSet s_niceA = ParseNice(std::getenv("NFSMW_NICE_VALUES"), {});
+        const char* const s_niceBText = std::getenv("NFSMW_NICE_B");
+        const NiceSet s_niceB = ParseNice(s_niceBText, s_niceA);
+
+        bool GuestThreadName(const std::string& name, uint32_t& id)
+        {
+            if (name.size() < 3 || name[0] != 'g' || name[1] < '0' || name[1] > '9' || name.find('-') == std::string::npos)
+                return false;
+            id = uint32_t(strtoul(name.c_str() + 1, nullptr, 10));
+            return true;
+        }
+
         void BalanceLoop()
         {
             pthread_setname_np(pthread_self(), "nfsmw-cores");
-            std::unordered_map<int, uint64_t> last;
+            std::unordered_map<int, uint64_t> last, lastLog, lastWait, lastFile, lastFileLog;
             std::unordered_map<int, int> placed;  // tid -> 1 big, 0 little
-            int logged = 0;
-            for (;;)
+            std::unordered_map<int, int> niceSet, niceOriginal;
+            std::unordered_map<int, uint64_t> loaderUntil;
+            std::unordered_set<int> loaders;
+            int logged = 0, loaderLogged = 0;
+            static const bool threadLog = [] { const char* v = std::getenv("NFSMW_THREAD_LOG"); return v && v[0] == '1'; }();
+            for (uint64_t tick = 1;; tick++)
             {
-                std::this_thread::sleep_for(std::chrono::seconds(2));
-                struct Seen { int tid; uint64_t delta; std::string name; };
+                // 250 ms ticks: priorities follow the A/B windows closely; placement every 2 s as before.
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                const bool placeTick = tick % 8 == 0, logTick = threadLog && tick % 4 == 0;
+                struct Seen { int tid; uint64_t delta, ticks; std::string name; };
                 std::vector<Seen> seen;
                 if (DIR* d = opendir("/proc/self/task"))
                 {
@@ -107,59 +160,212 @@ namespace hostcpu
                         if (sscanf(close + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &utime, &stime) != 2)
                             continue;
                         const uint64_t ticks = utime + stime;
-                        auto it = last.find(tid);
-                        const uint64_t delta = it == last.end() ? 0 : ticks - it->second;
-                        last[tid] = ticks;
-                        if (Ours(name))
-                            seen.push_back({ tid, delta, name });
+                        uint64_t delta = 0;
+                        if (placeTick)
+                        {
+                            auto it = last.find(tid);
+                            delta = it == last.end() ? 0 : ticks - it->second;
+                            last[tid] = ticks;
+                        }
+                        if (Ours(name) || threadLog)
+                            seen.push_back({ tid, delta, ticks, name });
                     }
                     closedir(d);
                 }
-                std::sort(seen.begin(), seen.end(), [](const Seen& a, const Seen& b) { return a.delta > b.delta; });
-                // As many as there are big cores, and one more (the three of a two-big-core phone add up to ~1.7
-                // cores of work at 30 fps), each busy at least 15 % of a core (30 of 200 ticks).
-                // NFSMW_BIG_THREADS=<name>,...: exactly those on the big cores (a guest thread by its "g<N>"
-                // prefix: g2 is g2-<entry>), every other one of ours on the little ones (to compare placements).
-                static const std::vector<std::string> fixed = [] {
-                    std::vector<std::string> names;
-                    if (const char* v = std::getenv("NFSMW_BIG_THREADS"))
-                        for (const char* p = v; *p;)
-                        {
-                            const char* e = strchr(p, ',');
-                            names.emplace_back(p, e ? size_t(e - p) : strlen(p));
-                            p = e ? e + 1 : p + strlen(p);
-                        }
-                    return names;
-                }();
-                auto fixedBig = [&](const std::string& name) {
-                    for (const std::string& f : fixed)
-                        if (name == f || (name.size() > f.size() && name.compare(0, f.size(), f) == 0 && name[f.size()] == '-'))
-                            return true;
-                    return false;
-                };
-                int heavy = 0;
-                std::string text;
-                for (const Seen& s : seen)
+                std::unordered_map<int, uint64_t> files;
                 {
-                    const bool big = !fixed.empty() ? fixedBig(s.name)
-                                                    : OursHeavyCandidate(s.name) && heavy < s_bigCount + 1 && s.delta >= 30;
-                    if (big)
-                        heavy++;
-                    const int want = big ? 1 : 0;
-                    auto p = placed.find(s.tid);
-                    if (p != placed.end() && p->second == want)
-                        continue;
-                    if (sched_setaffinity(s.tid, sizeof(cpu_set_t), big ? &s_bigSet : &s_littleSet) == 0)
+                    std::lock_guard lock(s_noteMutex);
+                    files = s_fileBytes;
+                }
+                if (placeTick)
+                {
+                    // Loaders: guest threads (not g2, the render thread) that read 1 MB or more in the last 2 s, or
+                    // that the game gave a priority below normal; they stay loaders for 10 s after their last read.
+                    for (const Seen& s : seen)
                     {
-                        placed[s.tid] = want;
-                        if (big)
-                            text += std::format(" {} ({}%)", s.name, s.delta / 2);
+                        uint32_t id = 0;
+                        if (!GuestThreadName(s.name, id) || id == 2)
+                            continue;
+                        const uint64_t bytes = files.count(s.tid) ? files[s.tid] : 0;
+                        const uint64_t read = bytes - (lastFile.count(s.tid) ? lastFile[s.tid] : 0);
+                        lastFile[s.tid] = bytes;
+                        int priority = 0;
+                        {
+                            std::lock_guard lock(s_noteMutex);
+                            auto p = s_guestPriority.find(id);
+                            priority = p == s_guestPriority.end() ? 0 : p->second;
+                        }
+                        if (read >= (1u << 20) || priority < 0)
+                            loaderUntil[s.tid] = tick + 40;
+                    }
+                    loaders.clear();
+                    for (auto& [tid, until] : loaderUntil)
+                        if (until > tick)
+                            loaders.insert(tid);
+                }
+                const int mode = NiceMode();
+                const bool oddWindow = gpu::FrameCount() / 120 % 2 == 1;
+                // With NFSMW_NICE_B, =alt alternates two sets of priorities (B in the odd windows), never none.
+                const bool niceOn = mode == 1 || (mode == 2 && (oddWindow || s_niceBText));
+                const NiceSet& nice = mode == 2 && s_niceBText && oddWindow ? s_niceB : s_niceA;
+                static bool niceWas = false;
+                static std::vector<Seen> ours;  // ranked at the last placement tick
+                if (placeTick || niceOn != niceWas)
+                {
+                    niceWas = niceOn;
+                    if (placeTick)
+                    {
+                        ours.clear();
+                        for (const Seen& s : seen)
+                            if (Ours(s.name))
+                                ours.push_back(s);
+                        std::sort(ours.begin(), ours.end(), [](const Seen& a, const Seen& b) { return a.delta > b.delta; });
+                    }
+                    // As many as there are big cores, and one more (the three of a two-big-core phone add up to ~1.7
+                    // cores of work at 30 fps), each busy at least 15 % of a core (30 of 200 ticks).
+                    // NFSMW_BIG_THREADS=<name>,...: exactly those on the big cores (a guest thread by its "g<N>"
+                    // prefix: g2 is g2-<entry>), every other one of ours on the little ones (to compare placements).
+                    static const std::vector<std::string> fixed = [] {
+                        std::vector<std::string> names;
+                        if (const char* v = std::getenv("NFSMW_BIG_THREADS"))
+                            for (const char* p = v; *p;)
+                            {
+                                const char* e = strchr(p, ',');
+                                names.emplace_back(p, e ? size_t(e - p) : strlen(p));
+                                p = e ? e + 1 : p + strlen(p);
+                            }
+                        return names;
+                    }();
+                    auto fixedBig = [&](const std::string& name) {
+                        for (const std::string& f : fixed)
+                            if (name == f || (name.size() > f.size() && name.compare(0, f.size(), f) == 0 && name[f.size()] == '-'))
+                                return true;
+                        return false;
+                    };
+                    int heavy = 0;
+                    std::string text;
+                    // With priorities on, the frame's chain (the command processor, the render thread g2) has the
+                    // big cores; the other busy ones (the audio thread g10, the main thread) may run on any core, so
+                    // the scheduler moves them to a little one when the big ones are taken (round 4: CP + g2 on the
+                    // A75s, g10 on an A55, was the best placement, 29.0 fps against 25.1); a loader, the little ones.
+                    static cpu_set_t allSet = [] {
+                        cpu_set_t a;
+                        CPU_ZERO(&a);
+                        CPU_OR(&a, &s_bigSet, &s_littleSet);
+                        return a;
+                    }();
+                    for (const Seen& s : ours)
+                    {
+                        const bool loader = niceOn && loaders.count(s.tid);
+                        uint32_t id = 0;
+                        const bool chain = s.name == "nfsmw-cp" || (GuestThreadName(s.name, id) && id == 2);
+                        int want = 0;  // 0 little, 1 big, 2 any
+                        if (!fixed.empty())
+                            want = fixedBig(s.name) ? 1 : 0;
+                        else if (niceOn)
+                            want = loader ? 0 : chain ? 1 : OursHeavyCandidate(s.name) && heavy++ < s_bigCount + 1 && s.delta >= 30 ? 2 : 0;
+                        else
+                            want = OursHeavyCandidate(s.name) && heavy++ < s_bigCount + 1 && s.delta >= 30 ? 1 : 0;
+                        auto p = placed.find(s.tid);
+                        if (p != placed.end() && p->second == want)
+                            continue;
+                        if (sched_setaffinity(s.tid, sizeof(cpu_set_t), want == 1 ? &s_bigSet : want == 2 ? &allSet : &s_littleSet) == 0)
+                        {
+                            placed[s.tid] = want;
+                            if (want)
+                                text += std::format(" {}{} ({}%)", s.name, want == 2 ? " (any core)" : "", s.delta / 2);
+                        }
+                    }
+                    if (!text.empty() && logged < 20)
+                    {
+                        logged++;
+                        fprintf(stderr, "[cpu] big cores now for:%s\n", text.c_str());
                     }
                 }
-                if (!text.empty() && logged < 20)
+                // Priorities, every tick (they follow NFSMW_NICE=alt's windows).
+                if (mode != 0)
+                    for (const Seen& s : seen)
+                    {
+                        if (!Ours(s.name))
+                            continue;
+                        uint32_t id = 0;
+                        int want = 0;
+                        if (niceOn)
+                        {
+                            if (s.name == "nfsmw-cp")
+                                want = nice.cp;
+                            else if (GuestThreadName(s.name, id) && id == 2)
+                                want = nice.g2;
+                            else if (s.name == "nfsmw-main" || s.name.rfind("nfsmw-rec", 0) == 0)
+                                want = nice.main;
+                            else if (loaders.count(s.tid))
+                                want = 10;
+                            else if (niceSet.find(s.tid) == niceSet.end())
+                                continue;  // never changed: left as it is
+                            else
+                                want = niceOriginal[s.tid];  // was a loader
+                        }
+                        auto set = niceSet.find(s.tid);
+                        if (!niceOn && set == niceSet.end())
+                            continue;
+                        if (niceOriginal.find(s.tid) == niceOriginal.end())
+                        {
+                            errno = 0;
+                            const int now = getpriority(PRIO_PROCESS, id_t(s.tid));
+                            niceOriginal[s.tid] = errno ? 0 : now;
+                        }
+                        if (!niceOn)
+                            want = niceOriginal[s.tid];
+                        if (set != niceSet.end() && set->second == want)
+                            continue;
+                        if (setpriority(PRIO_PROCESS, id_t(s.tid), want) == 0)
+                        {
+                            niceSet[s.tid] = want;
+                            if (loaders.count(s.tid) && want > 0 && loaderLogged++ < 20)
+                                fprintf(stderr, "[cpu] %s loads the game's files: nice %d, little cores\n", s.name.c_str(), want);
+                        }
+                        else
+                        {
+                            static int failed = 0;
+                            if (failed++ < 4)
+                                fprintf(stderr, "[cpu] nice %d for %s refused: %s\n", want, s.name.c_str(), strerror(errno));
+                        }
+                    }
+                if (logTick)
                 {
-                    logged++;
-                    fprintf(stderr, "[cpu] big cores now for:%s\n", text.c_str());
+                    // [threads] every second (NFSMW_THREAD_LOG=1): every thread of the process busy 5 % or more,
+                    // with its time waiting for a core (schedstat, w<ms>) and what it read from the game's files;
+                    // * = a loader.
+                    struct Row { uint64_t cpu; std::string text; };
+                    std::vector<Row> rows;
+                    for (const Seen& s : seen)
+                    {
+                        const uint64_t cpu = s.ticks - (lastLog.count(s.tid) ? lastLog[s.tid] : s.ticks);
+                        lastLog[s.tid] = s.ticks;
+                        uint64_t waitNs = 0;
+                        char path[64];
+                        snprintf(path, sizeof(path), "/proc/self/task/%d/schedstat", s.tid);
+                        if (FILE* f = fopen(path, "r"))
+                        {
+                            unsigned long long run = 0, wait = 0;
+                            if (fscanf(f, "%llu %llu", &run, &wait) == 2)
+                                waitNs = wait;
+                            fclose(f);
+                        }
+                        const uint64_t waitDelta = waitNs - (lastWait.count(s.tid) ? lastWait[s.tid] : waitNs);
+                        lastWait[s.tid] = waitNs;
+                        const uint64_t file = files.count(s.tid) ? files[s.tid] : 0;
+                        const uint64_t fileDelta = file - (lastFileLog.count(s.tid) ? lastFileLog[s.tid] : 0);
+                        lastFileLog[s.tid] = file;
+                        if (cpu >= 5 || waitDelta >= 50'000'000 || fileDelta)
+                            rows.push_back({ cpu, std::format(" {}{} {}% w{}{}", s.name, loaders.count(s.tid) ? "*" : "", cpu,
+                                waitDelta / 1'000'000, fileDelta ? std::format(" f{}k", fileDelta >> 10) : std::string()) });
+                    }
+                    std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.cpu > b.cpu; });
+                    std::string line;
+                    for (const Row& r : rows)
+                        line += r.text;
+                    fprintf(stderr, "[threads] %s:%s\n", !niceOn ? "plain" : &nice == &s_niceB ? "nice-b" : "nice", line.c_str());
                 }
             }
         }
@@ -317,6 +523,28 @@ namespace hostcpu
 #ifdef __linux__
         if (s_reserving)
             sched_setaffinity(0, sizeof(s_shared), &s_shared);
+#endif
+    }
+
+    void NoteFileRead(uint64_t bytes)
+    {
+#ifdef __ANDROID__
+        const int tid = int(gettid());
+        std::lock_guard lock(s_noteMutex);
+        s_fileBytes[tid] += bytes;
+#else
+        (void)bytes;
+#endif
+    }
+
+    void NoteGuestPriority(uint32_t guestId, int priority)
+    {
+#ifdef __ANDROID__
+        std::lock_guard lock(s_noteMutex);
+        s_guestPriority[guestId] = priority;
+#else
+        (void)guestId;
+        (void)priority;
 #endif
     }
 

@@ -396,6 +396,25 @@ namespace pushfb
         return r;
     }
 
+    VkResult BeginCommandBufferExtra(VkCommandBuffer cmd, const VkCommandBufferBeginInfo* info)
+    {
+        if (s_emulated)
+        {
+            std::lock_guard lock(s_mutex);
+            auto it = s_cmdPools.find(cmd);
+            if (it != s_cmdPools.end())
+            {
+                for (VkDescriptorPool pool : it->second.used)
+                {
+                    vkResetDescriptorPool(s_device, pool, 0);
+                    s_free.push_back(pool);
+                }
+                it->second.used.clear();
+            }
+        }
+        return vkBeginCommandBuffer(cmd, info);
+    }
+
     VkResult BeginCommandBuffer(VkCommandBuffer cmd, const VkCommandBufferBeginInfo* info)
     {
         if (s_emulated)

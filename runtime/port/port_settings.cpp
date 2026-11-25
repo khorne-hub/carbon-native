@@ -67,6 +67,16 @@ namespace port
             fprintf(stderr, "[port] low-end mode: the game's detail lowered (once): world %d, cars' reflections %d\n",
                 P().gameWorldDetail, P().gameCarReflections);
         }
+        if (s_lowEndChosen && !P().lowEndSmallMaliApplied && SmallMali())
+        {
+            // Once more on the smallest Malis (Moto g06, Mali-G52 MC2): the cars' reflection cube a face a frame
+            // instead of two (its two faces were ~5 ms of the GPU's ~36 and ~365 draws a frame in the city,
+            // MALI.md round 6). The player can raise it again.
+            P().gameCarReflections = std::min(P().gameCarReflections, 1);
+            P().lowEndSmallMaliApplied = true;
+            SavePrefs();
+            fprintf(stderr, "[port] low-end mode on a 1-2 core Mali: the cars' reflections %d (once)\n", P().gameCarReflections);
+        }
         // The cars' reflection cube is thinned in the game now (Settings > Graphics, game/carbon/graphics_options.cpp:
         // the faces left out are not drawn at all); the renderer's own throttle (it drew them and skipped their
         // copies) stays off unless env.txt asks for it.
@@ -74,6 +84,13 @@ namespace port
     }
 
     bool LowEndActive() { return s_lowEnd == 1; }
+
+    // Two cores or fewer of the small Bifrost GPUs (the Moto g06's Mali-G52 MC2).
+    bool SmallMali()
+    {
+        return (std::strstr(s_gpu, "G52") || std::strstr(s_gpu, "G51") || std::strstr(s_gpu, "G31")) &&
+            (std::strstr(s_gpu, "MC1") || std::strstr(s_gpu, "MC2"));
+    }
 
     bool LowEndChosen() { return s_lowEnd == 1 && s_lowEndChosen; }
 
@@ -219,6 +236,7 @@ namespace port
             else if (k == "game_road_reflection") p.gameRoadReflection = i != 0;
             else if (k == "game_mirror") p.gameMirror = i != 0;
             else if (k == "low_end_detail_applied") p.lowEndDetailApplied = i != 0;
+            else if (k == "low_end_small_mali_applied") p.lowEndSmallMaliApplied = i != 0;
             else if (k.rfind("pad_", 0) == 0)
             {
                 const int target = std::atoi(k.c_str() + 4);
@@ -260,7 +278,7 @@ namespace port
           << "\ngame_motion_blur=" << p.gameMotionBlur << "\ngame_bloom=" << p.gameBloom << "\ngame_particles=" << p.gameParticles
           << "\ngame_world_detail=" << p.gameWorldDetail << "\ngame_car_reflections=" << p.gameCarReflections
           << "\ngame_road_reflection=" << p.gameRoadReflection << "\ngame_mirror=" << p.gameMirror
-          << "\nlow_end_detail_applied=" << p.lowEndDetailApplied << "\n";
+          << "\nlow_end_detail_applied=" << p.lowEndDetailApplied << "\nlow_end_small_mali_applied=" << p.lowEndSmallMaliApplied << "\n";
         for (int t = 0; t < kPadButtons; t++)
             if (p.padMap[t] != t)
                 o << "pad_" << t << "=" << int(p.padMap[t]) << "\n";

@@ -8,6 +8,7 @@
 
 #include "xenos/ucode.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cfloat>
@@ -207,8 +208,9 @@ float xmul(float a, float b)
 
             // Previous vfetch_full, for vfetch_mini.
             VertexFetchInstruction lastFullFetch{};
-            // r0 (a vertex shader's incoming vertex index) written so far.
+            // r0.x (a vertex shader's incoming vertex index) written so far (round 1: any component of r0).
             bool r0Written = false;
+            bool r0AnyComponent = false;
 
             // Android port (SmartXmul): which register components may hold an infinity or a NaN (kNf* bits), so
             // Shader Model 3's multiply (+-0 * anything = +0) is kept only where it can change a product: with two
@@ -223,6 +225,10 @@ float xmul(float a, float b)
             bool blockFetch = false;  // VertexFetchBlock() for this shader
             std::vector<uint32_t> vfRecords;  // (fetch constant << 8) | stride of each vrec<N> in vfPrologue
             std::string vfPrologue;
+            // Round 2 (VertexFetchQuads): each record's words loaded as 16-byte vectors once in the prologue
+            // (vq<rec>_<k>), as many as the shader's fetches of it reach (vfWords, in words).
+            bool quadFetch = false;
+            std::vector<uint32_t> vfWords;
             bool unionMode = false;
             int condDepth = 0;
             bool flatProgram = false;
@@ -769,8 +775,11 @@ float xmul(float a, float b)
                 }
                 else
                 {
-                    if ((vecMask && (op.vector_dest() == 0 || op.is_vector_dest_relative())) ||
-                        (scaMask && (op.scalar_dest() == 0 || op.is_scalar_dest_relative())))
+                    // Only r0.x is the incoming index (round 2: the fetches after a write of r0.yzw still read the
+                    // vertex's own record).
+                    const uint32_t r0Mask = r0AnyComponent ? 0xFu : 1u;
+                    if (((vecMask & r0Mask) && op.vector_dest() == 0) || (vecMask && op.is_vector_dest_relative()) ||
+                        ((scaMask & r0Mask) && op.scalar_dest() == 0) || (scaMask && op.is_scalar_dest_relative()))
                         r0Written = true;
                     if (vecMask)
                     {
@@ -807,7 +816,7 @@ float xmul(float a, float b)
             // valueNf: the fetched value's state (SmartXmul: vertices and texels count as finite).
             void StoreFetchResult(uint32_t dest, bool destRelative, uint32_t swizzle, const std::string& value, uint8_t valueNf = 0)
             {
-                if (dest == 0 || destRelative)
+                if (destRelative || (dest == 0 && (r0AnyComponent || (swizzle & 7) != 7)))
                     r0Written = true;
                 std::string dst = Reg(dest, destRelative);
                 for (uint32_t c = 0; c < 4; c++)
@@ -819,6 +828,38 @@ float xmul(float a, float b)
                     Line(dst + "." + kComp[c] + " = " + v + ";");
                     SetNf(dest, destRelative, c, s < 4 ? valueNf : 0);
                 }
+            }
+
+            // VertexFetchQuads: records up to this many words (8 vectors) are loaded whole.
+            static constexpr int kQuadFetchMaxWords = 32;
+            static std::string QuadWord(size_t rec, int word) { return std::format("vq{}_{}.{}", rec, word / 4, kComp[word % 4]); }
+            // The prologue's loads of each record's vectors: 16-byte loads where the record's first word is 16-byte
+            // aligned (in guest memory or in its snapshot), else word by word into the same vectors.
+            std::string QuadPrologue() const
+            {
+                std::string g;
+                for (size_t rec = 0; rec < vfWords.size(); rec++)
+                {
+                    const uint32_t n = (vfWords[rec] + 3) / 4;
+                    if (!n)
+                        continue;
+                    std::string decl, aligned[2], words[2];
+                    for (uint32_t k = 0; k < n; k++)
+                    {
+                        decl += std::format("{}vq{}_{}", k ? ", " : "uvec4 ", rec, k);
+                        aligned[0] += std::format(" vq{}_{} = memLoadQ(q + {}u);", rec, k, k);
+                        aligned[1] += std::format(" vq{}_{} = g_ringq[q + {}u];", rec, k, k);
+                        words[0] += std::format(" vq{0}_{1} = uvec4(memLoad(w + {2}u), memLoad(w + {3}u), memLoad(w + {4}u), memLoad(w + {5}u));",
+                            rec, k, 4 * k, 4 * k + 1, 4 * k + 2, 4 * k + 3);
+                        words[1] += std::format(" vq{0}_{1} = uvec4(g_ring[w + {2}u], g_ring[w + {3}u], g_ring[w + {4}u], g_ring[w + {5}u]);",
+                            rec, k, 4 * k, 4 * k + 1, 4 * k + 2, 4 * k + 3);
+                    }
+                    g += "    " + decl + ";\n    {\n";
+                    g += std::format("        bool ring = vrr{0} != 0xFFFFFFFFu;\n        uint w = ring ? vrr{0} : vrw{0}, q = w >> 2;\n", rec);
+                    g += "        if ((w & 3u) == 0u) { if (ring) {" + aligned[1] + " } else {" + aligned[0] + " } }\n";
+                    g += "        else { if (ring) {" + words[1] + " } else {" + words[0] + " } }\n    }\n";
+                }
+                return g;
             }
 
             void VertexFetch(const VertexFetchInstruction& op)
@@ -888,14 +929,28 @@ float xmul(float a, float b)
                     if (rec == vfRecords.size())
                     {
                         vfRecords.push_back(key);
+                        vfWords.push_back(0);
                         vfPrologue += std::format("    uint vrec{0} = (fetchDword({1}u, {2}u) & 0xFFFFFFFCu) + uint(int(floor(r[0].x)) * {3}) * 4u;\n"
                                                   "    uint vrw{0} = (vrec{0} & 0x1FFFFFFFu) >> 2, vrr{0} = vredirect(vrec{0});\n",
                             rec, fetchSlot, sub * 2, int(full.stride()));
                     }
-                    Line(std::format("uint vw = vrw{0} + {1}u, vr = vrr{0} == 0xFFFFFFFFu ? 0xFFFFFFFFu : vrr{0} + {1}u;", rec, int(op.offset())));
-                    Line(decl + ";");
-                    Line("if (vr == 0xFFFFFFFFu) { " + loadMem + " }");
-                    Line("else { " + loadRing + " }");
+                    // Round 2: the words from the record's 16-byte vectors (VertexFetchQuads), loaded once.
+                    const int end = int(op.offset()) + words;
+                    if (quadFetch && end <= kQuadFetchMaxWords)
+                    {
+                        vfWords[rec] = std::max<uint32_t>(vfWords[rec], uint32_t(end));
+                        std::string q = "uint vm0 = " + QuadWord(rec, int(op.offset()));
+                        for (int i = 1; i < words; i++)
+                            q += std::format(", vm{} = {}", i, QuadWord(rec, int(op.offset()) + i));
+                        Line(q + ";");
+                    }
+                    else
+                    {
+                        Line(std::format("uint vw = vrw{0} + {1}u, vr = vrr{0} == 0xFFFFFFFFu ? 0xFFFFFFFFu : vrr{0} + {1}u;", rec, int(op.offset())));
+                        Line(decl + ";");
+                        Line("if (vr == 0xFFFFFFFFu) { " + loadMem + " }");
+                        Line("else { " + loadRing + " }");
+                    }
                 }
                 auto word = [&](int i) {
                     return block ? std::format("gpuSwap(vm{}, vendian)", i) : std::format("gpuSwap(vmem(vbase + {}u), vendian)", i * 4);
@@ -1571,6 +1626,22 @@ vec3 cubeDirection(vec3 c)
             }();
             return forced >= 0 ? forced != 0 : s_vfetchBlockDefault.load(std::memory_order_relaxed);
         }
+        // NFSMW_VFETCH_QUADS=1 (off by default): each record's words as 16-byte vector loads once (VertexFetchQuads in
+        // VertexFetch), and the fetches after a write of r0.yzw still from the vertex's own record. Mali-G52 (malioc),
+        // the world's vertex shader: 27 -> 18 load/store cycles a vertex; but measured on the Anbernic (Mali-G57, the
+        // city paused, NFSMW_SHD_AB_CYCLE) the GPU took 0.5 ms MORE a frame (26.6 -> 27.1 ms), the r0.yzw part alone
+        // as much: off until it pays somewhere (the Galaxy's Adreno runs each vertex shader twice: to try there).
+        std::atomic<int> s_vfetchQuadsOverride{ -1 };
+        bool VertexFetchQuads()
+        {
+            if (const int o = s_vfetchQuadsOverride.load(std::memory_order_relaxed); o >= 0)
+                return o != 0;
+            static const int forced = [] {
+                const char* v = std::getenv("NFSMW_VFETCH_QUADS");
+                return v && *v ? int(v[0] == '1') : -1;
+            }();
+            return forced >= 0 && forced != 0;
+        }
     }
 
     bool StructuredLoops()
@@ -1587,8 +1658,13 @@ vec3 cubeDirection(vec3 c)
         s_scalarRegistersDefault.store(stageMask & 3u, std::memory_order_relaxed);
     }
 
+    void SetVertexFetchQuadsOverride(int on) { s_vfetchQuadsOverride.store(on, std::memory_order_relaxed); }
+    static std::atomic<int> s_scalarRegistersOverride{ -1 };
+    void SetScalarRegistersOverride(int stageMask) { s_scalarRegistersOverride.store(stageMask, std::memory_order_relaxed); }
     uint32_t ScalarRegisters()
     {
+        if (const int o = s_scalarRegistersOverride.load(std::memory_order_relaxed); o >= 0)
+            return uint32_t(o) & 3u;
         static const int forced = [] {
             const char* v = std::getenv("NFSMW_SCALAR_REGS");
             return v && *v ? int(strtoul(v, nullptr, 0) & 3u) : -1;
@@ -1638,15 +1714,18 @@ vec3 cubeDirection(vec3 c)
 
     static std::atomic<int> s_xmulDefault{ 0 };
     void SetXmulDefault(int mode) { s_xmulDefault.store(mode, std::memory_order_relaxed); }
-    // NFSMW_SHD_AB (renderer.cpp): shaders translated from then on as before this round (the SM3 multiply's old
-    // default, per-word vertex snapshot checks) or as now.
-    static std::atomic<bool> s_translatorLegacy{ false };
+    // NFSMW_SHD_AB (renderer.cpp): shaders translated from then on as in an earlier round (0: before the smart SM3
+    // multiply, the old default and per-word vertex snapshot checks; 1: the first round, no record vectors nor
+    // hand-written replacements) or as now (2).
+    static std::atomic<int> s_translatorLevel{ 2 };
     static std::atomic<int> s_legacyXmul{ 0 };
-    void SetTranslatorLegacy(bool on, int legacyXmul)
+    void SetTranslatorLegacy(bool on, int legacyXmul) { SetTranslatorLevel(on ? 0 : 2, legacyXmul); }
+    void SetTranslatorLevel(int level, int legacyXmul)
     {
         s_legacyXmul.store(legacyXmul, std::memory_order_relaxed);
-        s_translatorLegacy.store(on, std::memory_order_relaxed);
+        s_translatorLevel.store(level, std::memory_order_relaxed);
     }
+    int TranslatorLevel() { return s_translatorLevel.load(std::memory_order_relaxed); }
 
     namespace
     {
@@ -1746,7 +1825,7 @@ float xmul(float a, float b) { return a * b; }
 
     bool SmartXmulActive()
     {
-        return !s_translatorLegacy.load(std::memory_order_relaxed) && XmulMode() == 4;
+        return s_translatorLevel.load(std::memory_order_relaxed) > 0 && XmulMode() == 4;
     }
 
     TranslatedShader TranslateShader(ShaderStage stage, const uint32_t* ucode, size_t dwordCount)
@@ -1755,10 +1834,13 @@ float xmul(float a, float b) { return a * b; }
         t.stage = stage;
         t.ucode = ucode;
         t.dwords = dwordCount;
-        const bool legacy = s_translatorLegacy.load(std::memory_order_relaxed);
+        const int level = s_translatorLevel.load(std::memory_order_relaxed);
+        const bool legacy = level == 0;
         const int xmulMode = legacy ? s_legacyXmul.load(std::memory_order_relaxed) : XmulMode();
         t.smart = xmulMode == 4;
         t.blockFetch = !legacy && VertexFetchBlock();
+        t.quadFetch = level >= 2 && t.blockFetch && VertexFetchQuads();
+        t.r0AnyComponent = !t.quadFetch;
         if (t.smart)
         {
             // A dry run for the program's shape; programs with loops, jumps or calls: the union of every write,
@@ -1770,6 +1852,8 @@ float xmul(float a, float b) { return a * b; }
                 d->dwords = dwordCount;
                 d->smart = true;
                 d->blockFetch = t.blockFetch;
+                d->r0AnyComponent = t.r0AnyComponent;
+                d->quadFetch = t.quadFetch;
                 d->unionMode = unionMode;
                 std::memcpy(d->nf, t.nf, sizeof(t.nf));
                 d->nfPs = t.nfPs;
@@ -1894,6 +1978,17 @@ vec4 constRel(int index, int rel)
         {
             // The shader body runs as a function so main() can run it for
             // several source vertices (rectangle lists synthesise a 4th corner).
+            if (std::any_of(t.vfWords.begin(), t.vfWords.end(), [](uint32_t w) { return w != 0; }))
+                g += R"(
+// Vertex records as 16-byte vectors (VertexFetchQuads): the same buffers, bound again with another element type.
+layout(std430, set = 0, binding = 2) readonly buffer RingMemoryQ { uvec4 g_ringq[]; };
+#ifdef SPLIT_MEMORY
+uvec4 memLoadQ(uint q) { uint w = q << 2; return uvec4(memLoad(w), memLoad(w + 1u), memLoad(w + 2u), memLoad(w + 3u)); }
+#else
+layout(std430, set = 0, binding = 0) readonly buffer SharedMemoryQ { uvec4 g_memq[]; };
+#define memLoadQ(q) g_memq[q]
+#endif
+)";
             g += R"(
 // A vertex record's first word in the ring when the draw has a snapshot of it, else 0xFFFFFFFF (see
 // VertexFetchBlock).
@@ -1935,6 +2030,7 @@ void runVertex(uint logicalIndex)
     r[0].x = float(fetchIndex(logicalIndex) + pc.indexOffset);
 )";
             g += t.vfPrologue;
+            g += t.QuadPrologue();
             g += t.body;
             g += R"(}
 

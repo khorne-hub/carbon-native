@@ -760,6 +760,11 @@ namespace gpu::renderer
             VkCommandBuffer cmd = VK_NULL_HANDLE;
             VkFence fence = VK_NULL_HANDLE;
             bool inFlight = false;
+            // Texture uploads put ahead of the submission (HoistUpload): recorded directly on the command processor
+            // (its own pool), submitted before `cmd` in the same vkQueueSubmit. preOpen: begun, not ended yet;
+            // preUsed: goes with this submission (set before its job is closed, read by the recorder).
+            VkCommandBuffer pre = VK_NULL_HANDLE;
+            bool preOpen = false, preUsed = false;
             // A write whose `event` is set runs as soon as the GPU passes that
             // point of the command buffer (vkCmdSetEvent after the work it
             // follows); the rest run when the whole submission completes.
@@ -815,8 +820,10 @@ namespace gpu::renderer
         // Per profiled pass, also what was recorded in the gap before it:
         // resolves, texture uploads, submissions, guest memory synced to the
         // GPU copy (KB).
+        struct PassPair { uint64_t vs, ps; uint32_t draws; uint64_t vertices; };  // NFSMW_PASS_PROFILE: draws by shader pair
         struct PassInfo { std::string desc; uint32_t draws = 0; uint32_t slot, query; uint32_t resolves = 0, uploads = 0, submits = 0; uint64_t shadowKB = 0; uint64_t vertices = 0;
-            uint64_t range = 0, unique = 0; };  // indexed draws: sum of (max - min + 1) and of distinct indices
+            uint64_t range = 0, unique = 0;  // indexed draws: sum of (max - min + 1) and of distinct indices
+            std::vector<PassPair> pairs; };
         struct GapCounters { uint64_t resolves = 0, uploads = 0, submits = 0, shadowBytes = 0; } s_gapLast;
         std::vector<PassInfo> s_passInfos;
         bool s_profiling = false;
@@ -824,9 +831,49 @@ namespace gpu::renderer
         std::atomic<uint64_t> s_gpuExecNs{ 0 };
         std::chrono::steady_clock::time_point s_lastCompletion;
         VkCommandPool s_commandPool = VK_NULL_HANDLE;
+        VkCommandPool s_prePool = VK_NULL_HANDLE;  // the submissions' `pre` buffers (command processor thread only)
         Submission s_submissions[kSlots];
         uint32_t s_slot = 0;
         uint64_t s_submissionCounter = 1;       // bumps on every submit
+
+        // Texture uploads put ahead of the submission (NFSMW_HOIST_UPLOADS=1, the default on Android; =0 off; =alt only in
+        // odd 120-frame windows). A texture loaded inside an open pass cut it: end the pass, untile and copy, begin
+        // it again (a load and a store of the whole target on a tiler). When the HUD shows a new text on the Moto
+        // g06 its textures did that ~17 times in its 1280x720 pass: a frame of 18 passes, +14 ms (nfsc-resolves).
+        // A load is recorded instead into the submission's `pre` command buffer, which runs before everything the
+        // submission holds, when that changes nothing anything else sees: the texture wasn't looked up before in
+        // this submission (no earlier draw sees the new contents) and its guest memory has never been a resolve's
+        // destination (what it reads is the CPU's, already in the GPU's copy when the submission goes).
+        // (Android only by default: a cut pass costs a tiler its whole target; elsewhere =1 turns it on.)
+        const int s_hoistMode = [] {
+            const char* v = std::getenv("NFSMW_HOIST_UPLOADS");
+#ifdef __ANDROID__
+            const int byDefault = 1;
+#else
+            const int byDefault = 0;
+#endif
+            return !v ? byDefault : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+        }();
+        std::atomic<uint64_t> s_hoisted{ 0 };  // loads put ahead ([gpu] line)
+        std::vector<uint64_t> s_resolvePages = std::vector<uint64_t>((512u << 20) / 4096 / 64, 0);  // 4 KB pages ever resolved into
+
+        void MarkResolvePages(uint32_t base, uint32_t bytes)
+        {
+            if (!bytes)
+                return;
+            for (uint32_t p = (base & 0x1FFFFFFF) >> 12, e = std::min<uint32_t>(((base & 0x1FFFFFFF) + bytes - 1) >> 12, (512u << 8) - 1); p <= e; p++)
+                s_resolvePages[p >> 6] |= 1ull << (p & 63);
+        }
+
+        bool ResolvePagesTouched(uint32_t base, uint32_t bytes)
+        {
+            if (!bytes)
+                return false;
+            for (uint32_t p = (base & 0x1FFFFFFF) >> 12, e = std::min<uint32_t>(((base & 0x1FFFFFFF) + bytes - 1) >> 12, (512u << 8) - 1); p <= e; p++)
+                if (s_resolvePages[p >> 6] & (1ull << (p & 63)))
+                    return true;
+            return false;
+        }
         uint64_t s_completedSubmission = 0;     // guarded by s_submitMutex
         VkDeviceSize s_lastConstantsOffset = 0;
         uint64_t s_lastConstantsSubmission = 0; // submission holding s_lastConstantsOffset
@@ -1044,8 +1091,9 @@ namespace gpu::renderer
                 s_recOps.fetch_add(done, std::memory_order_relaxed);
                 Check(vkEndCommandBuffer(sub.cmd), "vkEndCommandBuffer");
                 VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
-                si.commandBufferCount = 1;
-                si.pCommandBuffers = &sub.cmd;
+                const VkCommandBuffer both[2] = { sub.pre, sub.cmd };
+                si.commandBufferCount = sub.preUsed ? 2 : 1;  // (preUsed was set before the job was closed)
+                si.pCommandBuffers = sub.preUsed ? both : &sub.cmd;
                 {
                     std::unique_lock lock(*s_vk->queueMutex);
                     video::WaitForeground(lock);
@@ -1087,6 +1135,7 @@ namespace gpu::renderer
                 s_submitCv.wait(lock, [&] { return !sub.inFlight; });
             }
             vkResetFences(s_dev, 1, &sub.fence);
+            sub.preUsed = false;  // (its last submission has retired)
             s_cmd = sub.cmd;
             s_deferNow = s_deferCmd && (!s_deferAlt || s_frame / 120 % 2 == 1);
             if (s_deferNow)
@@ -1130,6 +1179,21 @@ namespace gpu::renderer
                 s_zpdUsed[s_slot] = 0;
             }
             s_ringOffset = 0;
+        }
+
+        // The current submission's `pre` command buffer, begun on first use (see s_hoistMode).
+        VkCommandBuffer PreCmd()
+        {
+            Submission& sub = s_submissions[s_slot];
+            if (!sub.preOpen)
+            {
+                vkResetCommandBuffer(sub.pre, 0);
+                VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+                bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                Check(pushfb::BeginCommandBufferExtra(sub.pre, &bi), "vkBeginCommandBuffer(pre)");
+                sub.preOpen = true;
+            }
+            return sub.pre;
         }
 
         // Submits per call site (NFSMW_LOG_LATENCY): 1 ring full, 2 Submit, 3 SubmitIfIdle,
@@ -1272,6 +1336,12 @@ namespace gpu::renderer
                 vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_timestamps, s_slot * 2 + 1);
             Submission& sub = s_submissions[s_slot];
             sub.number = s_submissionCounter;
+            if (sub.preOpen)
+            {
+                Check(vkEndCommandBuffer(sub.pre), "vkEndCommandBuffer(pre)");
+                sub.preOpen = false;
+                sub.preUsed = true;
+            }
             if (s_deferNow)
             {
                 dcr::g_stream = nullptr;
@@ -1288,8 +1358,9 @@ namespace gpu::renderer
             DrainRecorder();  // (=alt: what the recorder holds goes to the queue first)
             Check(vkEndCommandBuffer(s_cmd), "vkEndCommandBuffer");
             VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
-            si.commandBufferCount = 1;
-            si.pCommandBuffers = &s_cmd;
+            const VkCommandBuffer both[2] = { sub.pre, s_cmd };
+            si.commandBufferCount = sub.preUsed ? 2 : 1;
+            si.pCommandBuffers = sub.preUsed ? both : &s_cmd;
             {
                 auto t0 = std::chrono::steady_clock::now();
                 std::unique_lock lock(*s_vk->queueMutex);
@@ -5077,6 +5148,7 @@ void main()
             uint32_t guestStart, guestSize;
             uint64_t loadedSequence = 0;  // writewatch::Current() when last loaded
             uint64_t checkedEpoch = ~0ull;  // writewatch::WriteEpoch() at the last validity check
+            uint64_t usedSubmission = 0;    // s_submissionCounter when a draw last looked it up (HoistUpload)
             bool uploaded = false;
             bool cube = false;
             bool volume = false;
@@ -5812,6 +5884,8 @@ void main()
                         cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, t.levels);
             }
             Texture& t = *slotRef;
+            const uint64_t usedBefore = t.usedSubmission;  // (HoistUpload: not looked up before in this submission)
+            t.usedSubmission = s_submissionCounter;
             {
                 // No page written anywhere since the last check: still valid
                 // (a draw binds ~7,500 textures a frame; writes are rare).
@@ -5876,6 +5950,48 @@ void main()
                         rowWords = (bw + perWord - 1) / perWord;
                         rowTexels = rowWords * perWord;
                     }
+                    // Put ahead of the submission (s_hoistMode) when a pass is open and nothing else would see it.
+                    const bool hoist = s_hoistMode && (s_hoistMode == 1 || s_frame / 120 % 2 == 1) && s_passActive && s_recording &&
+                        usedBefore != s_submissionCounter && !t.dropped && !t.storeView && !t.lend && !t.low &&
+                        !ResolvePagesTouched(base, size) && !(mipSize && ResolvePagesTouched(mipBase, mipSize)) &&
+                        // room in the slot's staging for all of it (a full ring submits, which a hoisted load can't)
+                        s_ringOffset + 8ull * (uint64_t(size) + mipSize) + (64u << 10) < kSlotSize;
+                    const VkCommandBuffer mainCmd = s_cmd;
+                    if (hoist)
+                    {
+                        s_cmd = PreCmd();  // (not the recorder's buffer: the calls below go straight to Vulkan)
+                        s_hoisted.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    struct BackToMain
+                    {
+                        bool on;
+                        VkCommandBuffer cmd;
+                        ~BackToMain()
+                        {
+                            if (on)
+                                s_cmd = cmd;
+                        }
+                    } backToMain{ hoist, mainCmd };
+                    // A hoisted load's barriers are the pre buffer's: the main buffer's pending vertex hazards stay.
+                    auto uploadBarrier = [&] {
+                        if (!hoist)
+                        {
+                            FullBarrier();
+                            return;
+                        }
+                        VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+                        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+                        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+                        vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
+                            nullptr, 0, nullptr);
+                    };
+                    auto passBreak = [&] {
+                        if (!hoist)
+                        {
+                            EndPass();
+                            Begin();
+                        }
+                    };
                     if (t.dropped && !t.uploaded)
                     {
                         EndPass();
@@ -5913,8 +6029,7 @@ void main()
                             LogOnce(0x2200, "texture %ux%u format %u is too large for a staging slot", width, height, format);
                             return dummy;
                         }
-                        EndPass();
-                        Begin();
+                        passBreak();
                         uint32_t layer = volume ? 0 : slice, zSlice = volume ? slice : 0;
                         uint32_t sliceBase = base + (volume ? (f.tiled ? 0 : zSlice * sliceStride) : layer * sliceStride);
                         UntileConstants uc{ sliceBase, f.tiled ? 1u : 0u, f.tiled ? pitchAligned : rowBytes, fi.bpbLog2,
@@ -5934,7 +6049,7 @@ void main()
                         uint32_t groupsX = fi.convert != 0 || fi.bpbLog2 >= 2 ? bw : rowWords;
                         if (!(s_exp & 4))
                             vkCmdDispatch(s_cmd, (groupsX + 7) / 8, (bh + 7) / 8, 1);
-                        FullBarrier();
+                        uploadBarrier();
                         if (!t.uploaded && slice == 0)
                             ToGeneral(t.image.image, VK_IMAGE_ASPECT_COLOR_BIT, layers);
                         VkBufferImageCopy region{};
@@ -5945,8 +6060,9 @@ void main()
                         region.imageExtent = { width, height, 1 };
                         if (!(s_exp & 16))  // NFSMW_GPU_EXP bit 16: no staging copy (upload cost experiment)
                             vkCmdCopyBufferToImage(s_cmd, s_ring, t.image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-                        FullBarrier();
-                        SubmitIfStarving();
+                        uploadBarrier();
+                        if (!hoist)
+                            SubmitIfStarving();
                     }
                     // Mip levels 1..maxLevel, each face from its storage.
                     for (uint32_t level = 1; level <= maxLevel; level++)
@@ -5979,8 +6095,7 @@ void main()
                             VkDeviceSize staging = RingAllocate(VkDeviceSize(levelRowWords) * 4 * lbh * outRows);
                             if (staging == ~VkDeviceSize(0))
                                 break;
-                            EndPass();
-                            Begin();
+                            passBreak();
                             UntileConstants uc{ levelBase + layer * mips.SliceStride(storage), f.tiled ? 1u : 0u,
                                 f.tiled ? mips.PitchBlocks(storage) : mips.RowBytes(storage), fi.bpbLog2,
                                 levelOffX, levelOffY, lbw, lbh, uint32_t(f.endianness), fi.convert, uint32_t(staging / 4), levelRowWords,
@@ -5996,7 +6111,7 @@ void main()
                             vkCmdPushConstants(s_cmd, s_untileLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(uc), &uc);
                             uint32_t groupsX = fi.convert != 0 || fi.bpbLog2 >= 2 ? lbw : levelRowWords;
                             vkCmdDispatch(s_cmd, (groupsX + 7) / 8, (lbh + 7) / 8, 1);
-                            FullBarrier();
+                            uploadBarrier();
                             VkBufferImageCopy region{};
                             region.bufferOffset = staging;
                             region.bufferRowLength = levelRowTexels;
@@ -6004,7 +6119,7 @@ void main()
                             region.imageExtent = { lw, lh, 1 };
                             if (!(s_exp & 16))  // NFSMW_GPU_EXP bit 16: no staging copy (upload cost experiment)
                                 vkCmdCopyBufferToImage(s_cmd, s_ring, t.image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
-                            FullBarrier();
+                            uploadBarrier();
                         }
                     }
                     t.uploaded = true;
@@ -9711,6 +9826,7 @@ void main()
             {
                 auto [extentStart, extentEnd] = ResolveExtent(r, (destPitch.copy_dest_pitch + 31) & ~31u, ResolveBppLog2(format));
                 uint32_t rangeBase = (destBase & 0x1FFFFFFF) + extentStart, rangeBytes = extentEnd - extentStart;
+                MarkResolvePages(rangeBase, rangeBytes);
                 // A deferred resolve's guest bytes this one writes: the same
                 // resolve again rewrites them all (nothing to run); any other
                 // overlap runs it first, in order.
@@ -12640,6 +12756,10 @@ void main()
             cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             cbai.commandBufferCount = 1;
             Check(vkAllocateCommandBuffers(s_dev, &cbai, &sub.cmd), "vkAllocateCommandBuffers");
+            if (!s_prePool)
+                Check(vkCreateCommandPool(s_dev, &cpci, nullptr, &s_prePool), "vkCreateCommandPool(pre)");
+            cbai.commandPool = s_prePool;
+            Check(vkAllocateCommandBuffers(s_dev, &cbai, &sub.pre), "vkAllocateCommandBuffers(pre)");
             VkFenceCreateInfo fci{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
             Check(vkCreateFence(s_dev, &fci, nullptr, &sub.fence), "vkCreateFence");
         }
@@ -12758,10 +12878,52 @@ void main()
         }
         // Two generations, swapped at each switch: the other mode's shaders and pipelines are kept for its next turn
         // (no growth), the shaders in use now are translated in the new mode if that generation hasn't them yet.
-        void RetranslateShaders()
+        // NFSMW_SHD_AB_CYCLE=<mode>;<mode>;... (round 2): instead of the two, the windows go through these modes in turn,
+        // each L<translator level>[:<NFSMW_HAND value>[:S<NFSMW_SCALAR_REGS value>]] (e.g. "L1;L2:0;L2:9b7908b2f597f677;L2;
+        // L2::S3"), one generation each.
+        struct AbMode { int level; std::string hand; int scalar; int quads; };
+        const std::vector<AbMode>& ShaderAbCycle()
         {
-            static std::unordered_map<uint64_t, std::unique_ptr<Shader>> other;
-            static std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> otherPipelines;
+            static const std::vector<AbMode> modes = [] {
+                std::vector<AbMode> out;
+                if (const char* v = std::getenv("NFSMW_SHD_AB_CYCLE"))
+                {
+                    std::string all = v;
+                    for (size_t at = 0; at <= all.size() && out.size() < 8;)
+                    {
+                        size_t end = all.find(';', at);
+                        std::string m = all.substr(at, end == std::string::npos ? std::string::npos : end - at);
+                        at = end == std::string::npos ? all.size() + 1 : end + 1;
+                        if (m.size() >= 2 && m[0] == 'L')
+                        {
+                            const size_t colon = m.find(':');
+                            std::string hand = colon == std::string::npos ? std::string() : m.substr(colon + 1);
+                            int scalar = -1, quads = -1;
+                            if (const size_t c2 = hand.find(':'); c2 != std::string::npos)
+                            {
+                                for (size_t at = c2; at != std::string::npos && at + 2 <= hand.size(); at = hand.find(':', at + 1))
+                                {
+                                    if (hand[at + 1] == 'S')
+                                        scalar = std::clamp(std::atoi(hand.c_str() + at + 2), 0, 3);
+                                    else if (hand[at + 1] == 'Q')
+                                        quads = std::atoi(hand.c_str() + at + 2) != 0;
+                                }
+                                hand.resize(c2);
+                            }
+                            out.push_back({ std::clamp(std::atoi(m.c_str() + 1), 0, 2), hand, scalar, quads });
+                        }
+                    }
+                }
+                return out;
+            }();
+            return modes;
+        }
+        void RetranslateShaders(uint32_t fromGen, uint32_t toGen)
+        {
+            static std::unordered_map<uint64_t, std::unique_ptr<Shader>> gens[8];
+            static std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> genPipelines[8];
+            fromGen &= 7;
+            toGen &= 7;
             // The depth-only pixel shader (no microcode) belongs to both.
             std::unique_ptr<Shader> depthOnly;
             if (auto it = s_shaders.find(kDepthOnlyPsHash); it != s_shaders.end())
@@ -12769,8 +12931,10 @@ void main()
                 depthOnly = std::move(it->second);
                 s_shaders.erase(it);
             }
-            std::swap(s_shaders, other);
-            std::swap(s_pipelines, otherPipelines);
+            std::swap(s_shaders, gens[fromGen]);
+            std::swap(s_pipelines, genPipelines[fromGen]);
+            std::swap(s_shaders, gens[toGen]);
+            std::swap(s_pipelines, genPipelines[toGen]);
             if (depthOnly)
                 s_shaders[kDepthOnlyPsHash] = std::move(depthOnly);
             uint32_t n = 0;
@@ -12790,6 +12954,8 @@ void main()
                     slot->hash = cur->hash;
                     slot->ucodeKept = cur->ucodeKept;
                     slot->info = TranslateShader(slot->stage, slot->ucodeKept.data(), slot->ucodeKept.size());
+                    if (slot->info.ok)
+                        gpu::HandWritten(slot->hash, slot->stage, slot->info.glsl);
 #ifdef SB_GAME_CARBON
                     if (slot->hash == kHdrGradeShader && slot->stage == ShaderStage::Pixel && slot->info.ok)
                         slot->hdrGrade = HdrGradePatch(slot->info.glsl);
@@ -12869,6 +13035,8 @@ void main()
             for (uint32_t i = 0; i < dwords; i++)
                 ucode[i] = __builtin_bswap32(words[i]);
             slot->info = TranslateShader(slot->stage, ucode.data(), dwords);
+            if (slot->info.ok)
+                gpu::HandWritten(h, slot->stage, slot->info.glsl);  // Android port: hand-written forms by hash (round 2)
             if (ShaderAbFrames())
                 slot->ucodeKept = ucode;
             // NFSMW_GLSL_DIR=<dir>: the microcode too (host-order dwords), for the translator offline.
@@ -14222,6 +14390,15 @@ void main()
             }
             if (pi.draws++ < 3)
                 pi.desc += std::format(" [vs_{:016x} ps_{:016x} n{}]", s_vs->hash, s_ps->hash, vertexCount);
+            {
+                size_t k = 0;
+                while (k < pi.pairs.size() && !(pi.pairs[k].vs == s_vs->hash && pi.pairs[k].ps == s_ps->hash))
+                    k++;
+                if (k == pi.pairs.size())
+                    pi.pairs.push_back({ s_vs->hash, s_ps->hash, 0, 0 });
+                pi.pairs[k].draws++;
+                pi.pairs[k].vertices += vertexCount;
+            }
         }
         scissor = drawScissor;
         pc.posScale[0] = 2.0f * sx / w;
@@ -14934,6 +15111,42 @@ void main()
                 repeats = 0;
             }
         }
+        // NFSMW_DUMP_CONSTS=<hex hash>[,...] (Android port, round 2 of the shaders: which constants of a shader are the
+        // compiler's literals): the float constants a draw's vertex or pixel shader with that hash reads, a line each
+        // time they differ from that shader's previous line, 24 lines a shader at most.
+        static const std::vector<uint64_t> dumpHashes = [] {
+                std::vector<uint64_t> out;
+                if (const char* v = std::getenv("NFSMW_DUMP_CONSTS"))
+                    for (const char* p = v; *p;)
+                    {
+                        char* end = nullptr;
+                        out.push_back(std::strtoull(p, &end, 16));
+                        p = (end && *end == ',') ? end + 1 : (end && *end ? end : p + std::strlen(p));
+                    }
+                return out;
+            }();
+        if (!dumpHashes.empty())
+        {
+            static std::unordered_map<uint64_t, std::pair<std::string, int>> last;
+            for (const Shader* sh : { s_vs, s_ps })
+            {
+                if (std::find(dumpHashes.begin(), dumpHashes.end(), sh->hash) == dumpHashes.end())
+                    continue;
+                const uint32_t reg0 = sh->stage == ShaderStage::Vertex ? 0x4000u : 0x4400u;
+                std::string line;
+                for (uint32_t i = 0; i < 256; i++)
+                    if (sh->info.constUsed[i >> 6] >> (i & 63) & 1)
+                        line += std::format(" c{}=({:g},{:g},{:g},{:g})", i, RegF(reg0 + i * 4), RegF(reg0 + i * 4 + 1), RegF(reg0 + i * 4 + 2),
+                            RegF(reg0 + i * 4 + 3));
+                auto& [prev, n] = last[sh->hash];
+                if (line != prev && n < 24)
+                {
+                    n++;
+                    prev = line;
+                    fprintf(stderr, "[consts] %s_%016llx%s\n", sh->stage == ShaderStage::Vertex ? "vs" : "ps", (unsigned long long)sh->hash, line.c_str());
+                }
+            }
+        }
         // DIAG (v0.1.5 HFR scoping): NFSMW_HFR_DRAWMATCH=<from s>,<frames>: draw-list stability between consecutive
         // frames ([drawmatch] at each swap), for judging interpolation at the GPU command level.
         if (HfrDrawMatchActive())
@@ -15265,6 +15478,11 @@ void main()
         }
         if (inFlight < (g_eagerWrites ? 2u : 1u))
             SubmitRecorded(3);
+    }
+
+    bool HasRecorded()
+    {
+        return s_vk && s_recording;
     }
 
     void SubmitIfDue()
@@ -16026,14 +16244,40 @@ void main()
 
     void OnSwap(uint64_t frame)
     {
-        // NFSMW_SHD_AB: odd windows with the translator's old forms (Mali's old SM3 multiply: dot; the others' exact).
+        if (frame % 600 == 0 && s_hoistMode)
+        {
+            static uint64_t last = 0;
+            const uint64_t now = s_hoisted.load(std::memory_order_relaxed);
+            fprintf(stderr, "[gpu] texture loads put ahead of their submission (NFSMW_HOIST_UPLOADS): %llu in the last 600 frames\n",
+                (unsigned long long)(now - last));
+            last = now;
+        }
+        // NFSMW_SHD_AB: odd windows with the translator's forms of an earlier round, NFSMW_SHD_AB_BASE=1 (default:
+        // the first round's, without record vectors nor hand-written replacements) or 0 (before it: Mali's old SM3
+        // multiply dot, the others' exact).
         if (const uint32_t ab = ShaderAbFrames(); ab && s_vk && frame > 0 && frame % ab == 0)
         {
-            const bool legacy = frame / ab % 2 == 1;
-            gpu::SetTranslatorLegacy(legacy, s_legacyXmulMode);
-            RetranslateShaders();
-            fprintf(stderr, "[shd-ab] frames %llu-%llu: %s shaders\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
-                legacy ? "OLD" : "NEW");
+            const auto& cycle = ShaderAbCycle();
+            if (!cycle.empty())
+            {
+                const uint32_t k = uint32_t(frame / ab % cycle.size()), prev = uint32_t((frame / ab + cycle.size() - 1) % cycle.size());
+                gpu::SetTranslatorLevel(cycle[k].level, s_legacyXmulMode);
+                gpu::SetHandOverride(cycle[k].hand);
+                gpu::SetScalarRegistersOverride(cycle[k].scalar);
+                gpu::SetVertexFetchQuadsOverride(cycle[k].quads);
+                RetranslateShaders(prev, k);
+                fprintf(stderr, "[shd-ab] frames %llu-%llu: M%u shaders (L%d:%s:S%d:Q%d)\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
+                    k, cycle[k].level, cycle[k].hand.c_str(), cycle[k].scalar, cycle[k].quads);
+            }
+            else
+            {
+                const bool legacy = frame / ab % 2 == 1;
+                static const int base = [] { const char* v = std::getenv("NFSMW_SHD_AB_BASE"); return v ? std::clamp(std::atoi(v), 0, 1) : 1; }();
+                gpu::SetTranslatorLevel(legacy ? base : 2, s_legacyXmulMode);
+                RetranslateShaders(legacy ? 0 : 1, legacy ? 1 : 0);
+                fprintf(stderr, "[shd-ab] frames %llu-%llu: %s shaders\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
+                    legacy ? "OLD" : "NEW");
+            }
         }
         if (pushfb::CacheAlternates())
             pushfb::SetCacheWindow(frame / 120 % 2 == 1);
@@ -16275,6 +16519,16 @@ void main()
             fprintf(stderr, "[profile] %8.1f us  %4u draws  (+%7.1f us before: %u resolves, %u uploads, %u submits, %llu KB synced) %llu vertices (range %llu, distinct %llu)  %s\n",
                 us, pi.draws, gap, pi.resolves, pi.uploads, pi.submits, (unsigned long long)pi.shadowKB, (unsigned long long)pi.vertices,
                 (unsigned long long)pi.range, (unsigned long long)pi.unique, pi.desc.c_str());
+            // The pass's draws by shader pair (most vertices first): [pairs] vs ps draws vertices ...
+            if (pi.pairs.size() > 1 || (pi.pairs.size() == 1 && pi.draws > 3))
+            {
+                std::vector<PassPair> pairs = pi.pairs;
+                std::sort(pairs.begin(), pairs.end(), [](const PassPair& a, const PassPair& b) { return a.vertices > b.vertices; });
+                std::string line;
+                for (size_t k = 0; k < pairs.size() && k < 12; k++)
+                    line += std::format(" {:016x}/{:016x} {}d {}v", pairs[k].vs, pairs[k].ps, pairs[k].draws, pairs[k].vertices);
+                fprintf(stderr, "[profile]   pairs:%s\n", line.c_str());
+            }
         }
         fprintf(stderr, "[profile] total %.1f us in passes, %.1f us between them\n", total, between);
         if (s_profileEvery > 0)
@@ -16315,8 +16569,35 @@ void main()
         SavePipelineCache();
     }
 
+    // CLOCK_BOOTTIME in seconds (the clock of the kernel's trace: a hitch lines up with an atrace/perfetto capture).
+    double BootSeconds()
+    {
+#ifdef CLOCK_BOOTTIME
+        struct timespec ts{};
+        clock_gettime(CLOCK_BOOTTIME, &ts);
+        return double(ts.tv_sec) + double(ts.tv_nsec) / 1e9;
+#else
+        return 0.0;
+#endif
+    }
+
     void HitchReport(uint64_t frame, double frameMs, uint32_t vblanks)
     {
+        // NFSMW_FRAME_CSV=<file>: every game frame's time (the session's clock, as the log's), for a run's worst
+        // 1 % (tools: m6 scripts).
+        static FILE* const csv = [] {
+            const char* path = std::getenv("NFSMW_FRAME_CSV");
+            FILE* f = path ? fopen(path, "w") : nullptr;
+            if (f)
+                fprintf(f, "t,frame,ms\n");
+            return f;
+        }();
+        if (csv)
+        {
+            fprintf(csv, "%.3f,%llu,%.2f\n", report::SessionSeconds(), (unsigned long long)frame, frameMs);
+            if (frame % 120 == 0)
+                fflush(csv);
+        }
         // A frame is late when it took NFSMW_HITCH_LATE_MS (default 3; 0 off)
         // longer than the median of the last 63, so a 20 ms frame among 16.7
         // ms ones is, unless it continues a cadence (as long as the frame
@@ -16377,7 +16658,7 @@ void main()
         }
         if (late)
             s_stats.lateFrames++;
-        if (late && logged++ < 8)
+        if (late && (logged++ < 8 || frameMs >= 100.0))  // a frame of 100 ms or more always (they were lost at ~20 fps)
         {
             auto ms = [](uint64_t ns) { return double(ns) / 1e6; };
             double waits[CP_WAIT_KINDS], waitMs = 0;
@@ -16407,7 +16688,7 @@ void main()
                 "image memory allocations %llu (%.1f ms), shaders %u (%.1f ms), pipelines %u (%.1f ms), submits %llu (%.1f ms), draws %llu (%llu later tiles), resolves %llu, "
                 "snapshots %.0f KB | guard: %llu faults, %llu stalls (%.1f ms), %llu mprotect (%.1f ms), %.0f KB read back, "
                 "%.0f KB file reads | "
-                "game: longest frame %.1f ms, present %.1f ms, D3D waits %.1f ms | GPU executing %.1f ms\n",
+                "game: longest frame %.1f ms, present %.1f ms, D3D waits %.1f ms | GPU executing %.1f ms | boottime %.3f s\n",
                 (unsigned long long)frame, frameMs, median, vblanks, busyMs, waitMs, waits[CP_WAIT_THROTTLE], waits[CP_WAIT_REGMEM],
                 waits[CP_WAIT_SHADOW], waits[CP_WAIT_FLUSH], waits[CP_WAIT_PIPELINE], waits[CP_WAIT_SLOT], suspended,
                 std::max(0.0, frameMs - busyMs - waitMs), ms(now.cpuNs - last.cpuNs), preempted, s_hitch.shadowMs, double(g.uploadBytes - lg.uploadBytes) / 1024,
@@ -16420,7 +16701,7 @@ void main()
                 (unsigned long long)(g.faults - lg.faults), (unsigned long long)(g.stalls - lg.stalls), double(g.stallUs - lg.stallUs) / 1000,
                 (unsigned long long)(g.protects - lg.protects), ms(g.protectNs - lg.protectNs), double(g.readbackBytes - lg.readbackBytes) / 1024, double(g.hostWriteBytes - lg.hostWriteBytes) / 1024,
                 gameFrameMs, ms(now.gamePresentNs - last.gamePresentNs), ms(now.gameWaitNs - last.gameWaitNs),
-                ms(now.gpuExecNs - last.gpuExecNs));
+                ms(now.gpuExecNs - last.gpuExecNs), BootSeconds());
         }
         last = now;
         s_hitch = {};

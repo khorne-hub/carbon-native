@@ -83,6 +83,7 @@ namespace port
         bool gameRoadReflection = true;
         bool gameMirror = true;
         bool lowEndDetailApplied = false; // the low-end mode's one-time choice of these (LowEndDetailDefaults)
+        bool lowEndSmallMaliApplied = false;  // the same, once more on 1-2 core Malis (the cars' cube at a face a frame)
         // System.
         int logCapMb = 8;           // the log is cut at this size
         int logsKept = 10;          // older sessions' logs deleted
@@ -99,6 +100,8 @@ namespace port
     // The world's detail: the main view's smallest object, in pixels (eView::PixelMinSize; the game's is 12).
     constexpr int kWorldDetailPixels[4] = { 64, 40, 24, 0 };
     bool LowEndActive();
+    // A Mali-G52/G51/G31 of one or two cores (the Moto g06's G52 MC2): the low-end mode's smallest GPUs.
+    bool SmallMali();
     // The low-end mode on by the player's choice or Auto (not only for a safe-mode start): its one-time choices,
     // saved in the settings, are made only then.
     bool LowEndChosen();

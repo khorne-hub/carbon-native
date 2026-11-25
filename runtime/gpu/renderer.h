@@ -56,6 +56,8 @@ namespace gpu::renderer
     // Idle command processor: submit if the GPU queue is shallow or the
     // recording has aged (NFSMW_SUBMIT_DEPTH, NFSMW_SUBMIT_AGE_US).
     void SubmitIfDue();
+    // Recorded work not submitted yet (command processor thread).
+    bool HasRecorded();
 
     // Submit recorded work and wait until the GPU has finished everything.
     void Flush();

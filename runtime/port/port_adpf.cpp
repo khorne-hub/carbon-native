@@ -7,9 +7,11 @@
 // A performance hint session with the step's work and a target of a share of the step tells the system what the
 // frame needs: it raises the cores' clocks (and, Android 15+, the GPU's with its time) just enough, and lowers them
 // when a step has room, which a fixed boost wouldn't. Nothing of the system's settings is touched; the session ends
-// with the app. NFSC_ADPF=0: off.
+// with the app. NFSC_ADPF=0: off; =alt: the session only in even 120-frame windows (closed in the odd ones), for an
+// A/B in one run ("[adpf] alt: session on/off at frame N").
 #ifdef __ANDROID__
 #include "port_adpf.h"
+#include <gpu/command_processor.h>
 
 #include <algorithm>
 #include <atomic>
@@ -76,6 +78,7 @@ namespace
     std::atomic<uint64_t> s_steps{ 0 }, s_cpuSum{ 0 }, s_gpuSum{ 0 }, s_over{ 0 };
 
     const bool s_on = [] { const char* v = std::getenv("NFSC_ADPF"); return !(v && v[0] == '0'); }();
+    const bool s_alt = [] { const char* v = std::getenv("NFSC_ADPF"); return v && strcmp(v, "alt") == 0; }();
     // The share of the step the work should take (NFSC_ADPF_SHARE, percent).
     const double s_share = [] { const char* v = std::getenv("NFSC_ADPF_SHARE"); const int p = v ? std::atoi(v) : 85; return std::clamp(p, 40, 100) / 100.0; }();
 
@@ -163,9 +166,31 @@ namespace
             fprintf(stderr, "[adpf] no performance hint manager on this device: the clocks are the system's alone\n");
         std::unordered_map<int, uint64_t> last;
         int tick = 0;
-        for (;;)
+        bool altOn = true;
+        for (uint64_t quarter = 1;; quarter++)
         {
-            std::this_thread::sleep_for(std::chrono::seconds(2));
+            // 250 ms ticks: NFSC_ADPF=alt follows the 120-frame windows; the rest every 2 s.
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            if (s_alt && manager)
+            {
+                const uint64_t frame = gpu::FrameCount();
+                const bool want = frame / 120 % 2 == 1;
+                if (want != altOn)
+                {
+                    altOn = want;
+                    std::lock_guard lock(s_mutex);
+                    if (!want && s_session)
+                    {
+                        s_api.close(s_session);
+                        s_session = nullptr;
+                    }
+                    if (want && !s_session && !s_tids.empty())
+                        s_session = s_api.create(manager, s_tids.data(), s_tids.size(), s_target ? s_target : 14'000'000);
+                    fprintf(stderr, "[adpf] alt: session %s at frame %llu\n", want ? "on" : "off", (unsigned long long)frame);
+                }
+            }
+            if (quarter % 8 != 0)
+                continue;
             tick++;
             if (s_thermal)
             {
@@ -182,7 +207,9 @@ namespace
                 continue;
             {
                 std::lock_guard lock(s_mutex);
-                if (tids != s_tids)
+                if (tids != s_tids && s_alt && !altOn)
+                    s_tids = tids;  // taken when the session opens again
+                else if (tids != s_tids)
                 {
                     const int64_t target = s_target ? s_target : 14'000'000;
                     bool done = false;
