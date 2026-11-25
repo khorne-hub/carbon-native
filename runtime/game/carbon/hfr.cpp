@@ -595,7 +595,7 @@ namespace
     // the world's up (z), and raised or lowered round it, about the camera's
     // right across the ground. The matrix Camera::SetCameraMatrix takes (r4)
     // is world to camera with row vectors (its position is -t R^-1, as the
-    // function derives it): V' = T(-c) Ra Rz T(c) V, written to a matrix of
+    // function derives it): V' = T(-c) Rz Ra T(c) V, written to a matrix of
     // our own so the caller's is left as it was (its mover keeps its own
     // state; let go, the game's camera is back at once).
     void OrbitCamera(PPCContext& ctx, uint8_t* base)
@@ -643,10 +643,13 @@ namespace
             const float r[9] = { pc + k * ax * ax, k * ax * ay, -ps * ay, k * ax * ay, pc + k * ay * ay, ps * ax, ps * ay, -ps * ax, pc };
             memcpy(ra, r, sizeof(ra));
         }
+        // The world turned first (Rz), then tilted about the camera's own right (Ra): for the camera, raised
+        // about its right axis and then carried round the car, so the horizon stays level (the other order rolled
+        // the view when both were applied).
         float rot[9];
         for (int r = 0; r < 3; r++)
             for (int k = 0; k < 3; k++)
-                rot[r * 3 + k] = ra[r * 3] * rz[k] + ra[r * 3 + 1] * rz[3 + k] + ra[r * 3 + 2] * rz[6 + k];
+                rot[r * 3 + k] = rz[r * 3] * ra[k] + rz[r * 3 + 1] * ra[3 + k] + rz[r * 3 + 2] * ra[6 + k];
         // M (row vectors): the 3x3 rot, then (c - c rot, 1).
         float m[16] = { rot[0], rot[1], rot[2], 0, rot[3], rot[4], rot[5], 0, rot[6], rot[7], rot[8], 0, 0, 0, 0, 1 };
         for (int k = 0; k < 3; k++)
