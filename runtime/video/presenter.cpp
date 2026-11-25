@@ -3515,8 +3515,7 @@ void main()
                     uint32_t bicubic;
                     float band[4];
                     uint32_t bandOn;
-                } pc = { float(w), float(h), sharpen, s_aaFusedNow && pass == upscale::Pass::Bicubic && one ? 2u :
-                    pass == upscale::Pass::Bicubic && !one ? 1u : 0u,
+                } pc = { float(w), float(h), sharpen, s_aaFusedNow ? 2u : pass == upscale::Pass::Bicubic && !one ? 1u : 0u,
                     { float(band.x0), float(band.x1), float(band.y0), float(band.y1) }, bandOn ? 1u : 0u };
                 static_assert(sizeof(pc) == 36);
                 vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
