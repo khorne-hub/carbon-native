@@ -88,6 +88,15 @@ namespace port::theme
     void ResetFocusHelp();
     // A controller drives the UI now (show its button hints).
     bool PadNav();
+    // Touch: points per dp (Android's density on this screen's UI), for distances a finger moves.
+    float Dp();
+    // A finger's slop (8 dp, in points): within it a press is still a tap; past it, a scroll or a slide.
+    float TouchSlop();
+    // In a child window that scrolls, before its items: a finger's drag up or down moves it, a flick glides on, a
+    // finger landing while it glides stops it (and that touch presses nothing). Off: it stays (a question over it).
+    void DragScroll(bool enabled);
+    // The glide stops (another tab, the menu reopened).
+    void StopGlide();
     // A controller hint: a button's glyph in a ring, then its action. Its width.
     float PadHint(ImDrawList* d, ImVec2 pos, const char* glyph, const char* action);
 
