@@ -789,13 +789,14 @@ namespace hfr
 #ifdef __ANDROID__
         // A phone's clocks follow the load (DVFS): the same work takes twice as long at half the clock, and the
         // governors keep the GPU ~80 % busy whatever the frame rate. The costs are judged as at kRefShare of the top
-        // clocks (the command processor's core's, the GPU's): two pictures a step that fit there are affordable,
-        // the clocks will rise to them; ones that need more than that are not (and the phone would run hot).
+        // clocks (the command processor's core's, the GPU's), or at the cap the system sets when lower (a hot
+        // phone: the Galaxy's GPU capped at 525-734 MHz, its prime cores at 1.96 GHz): two pictures a step that fit
+        // there are affordable, the clocks will rise to them; ones that need more are not (the phone would run hot).
         constexpr double kRefShare = 0.8;
-        if (const double c = port::adpf::CpuClockShare(); c > 0.05)
-            cpMs *= c / kRefShare;
-        if (const double g = port::adpf::GpuClockShare(); g > 0.05 && gpuMs > 0)
-            gpuMs *= g / kRefShare;
+        if (const double c = port::adpf::CpuClockFactor(kRefShare); c > 0.05)
+            cpMs *= c;
+        if (const double g = port::adpf::GpuClockFactor(kRefShare); g > 0.05 && gpuMs > 0)
+            gpuMs *= g;
 #endif
         s_load.Note(cpMs, gpuMs, hadBetween, SteadyNs(), [](const std::string& line) { fprintf(stderr, "[hfr] %s\n", line.c_str()); });
     }

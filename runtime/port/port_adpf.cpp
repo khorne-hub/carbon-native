@@ -295,7 +295,9 @@ namespace port::adpf
         s_api.report(s_session, cpuNs);
     }
 
-    double CpuClockShare()
+    // cur / min(refShare x top, the cap the system sets now): how much faster (< 1) or slower than at the reference
+    // clock the work ran. Under a thermal cap below the reference the cap is the reference: what can't rise won't.
+    double CpuClockFactor(double refShare)
     {
         const int cpu = sched_getcpu();
         if (cpu < 0 || cpu >= 64)
@@ -313,13 +315,23 @@ namespace port::adpf
             return 0.0;
         snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_cur_freq", cpu);
         const uint64_t cur = ReadU64(path);
-        return cur ? double(cur) / double(top[cpu]) : 0.0;
+        snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", cpu);
+        const uint64_t cap = ReadU64(path);
+        double ref = double(top[cpu]) * refShare;
+        if (cap && double(cap) < ref)
+            ref = double(cap);
+        return cur && ref > 0 ? double(cur) / ref : 0.0;
     }
 
-    double GpuClockShare()
+    double GpuClockFactor(double refShare)
     {
         const uint64_t top = GpuMaxHz(), cur = top ? GpuHz() : 0;
-        return cur ? double(cur) / double(top) : 0.0;
+        if (!cur)
+            return 0.0;
+        double ref = double(top) * refShare;
+        if (const uint64_t cap = ReadU64("/sys/class/kgsl/kgsl-3d0/devfreq/max_freq"); cap && double(cap) < ref)
+            ref = double(cap);
+        return double(cur) / ref;
     }
 
     uint64_t GpuHz()

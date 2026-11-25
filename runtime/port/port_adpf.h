@@ -13,9 +13,10 @@ namespace port::adpf
     // command processor's busy time for the step, the GPU's execution time (0: not measured) and the step's
     // period, all in ns. The session's target is a share of the period; the system sets the clocks to meet it.
     void ReportStep(int64_t cpuNs, int64_t gpuNs, int64_t periodNs);
-    // The clock of the CPU the calling thread runs on, and the GPU's, as a share of their top clocks (0: unknown).
-    double CpuClockShare();
-    double GpuClockShare();
+    // The clock of the CPU the calling thread runs on, and the GPU's, against a reference clock: refShare of their
+    // top clocks, or the cap the system sets now (thermal limits, a game profile) when that is lower (0: unknown).
+    double CpuClockFactor(double refShare);
+    double GpuClockFactor(double refShare);
     // The GPU's clock now and its top clock (Hz; 0: unknown).
     uint64_t GpuHz();
     uint64_t GpuMaxHz();
