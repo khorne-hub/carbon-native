@@ -2598,6 +2598,7 @@ namespace gpu::renderer
         // through an index from the push constants at each read.
         // NFSMW_CONST_STATIC=0: as indexed from the push constants.
         int s_constStaticOverride = -1;  // NFSMW_SHD_AB_CYCLE's :C<0/1> (-1: NFSMW_CONST_STATIC)
+        int s_psMediumpOverride = -1;    // NFSMW_SHD_AB_CYCLE's :M<0/1> (measurement)
         bool UboSetNow();
         std::string StaticConstantsBody(const std::string& g);
         std::string StaticConstants(const std::string& g)
@@ -2908,7 +2909,13 @@ namespace gpu::renderer
                         : "the 16-tap blur with its taps fetched where used");
             }
 #endif
-            auto spirv = CompileGlsl(StaticConstants(glsl.empty() ? ps.info.glsl : glsl), GLSLANG_STAGE_FRAGMENT, log, preamble);
+            std::string psSource = StaticConstants(glsl.empty() ? ps.info.glsl : glsl);
+            // NFSMW_SHD_AB_CYCLE's :M1 (measurement: what half precision would save, NOT the same image): every float of
+            // the pixel shaders mediump (RelaxedPrecision).
+            if (s_psMediumpOverride > 0)
+                if (const size_t at = psSource.find("\nlayout("); at != std::string::npos)
+                    psSource.insert(at + 1, "precision mediump float;\n");
+            auto spirv = CompileGlsl(psSource, GLSLANG_STAGE_FRAGMENT, log, preamble);
             VkShaderModule module = VK_NULL_HANDLE;
             if (spirv.empty())
                 fprintf(stderr, "[renderer] ps_%016llx (variant %x): GLSL compile failed:\n%s\n",
@@ -13760,7 +13767,7 @@ void main()
         // NFSMW_SHD_AB_CYCLE=<mode>;<mode>;... (round 2): instead of the two, the windows go through these modes in turn,
         // each L<translator level>[:<NFSMW_HAND value>[:S<NFSMW_SCALAR_REGS value>]] (e.g. "L1;L2:0;L2:9b7908b2f597f677;L2;
         // L2::S3"), one generation each.
-        struct AbMode { int level; std::string hand; int scalar; int quads; int handVs = -1; int constStatic = -1; int uboSet = -1; };
+        struct AbMode { int level; std::string hand; int scalar; int quads; int handVs = -1; int constStatic = -1; int uboSet = -1; int mediump = -1; };
         const std::vector<AbMode>& ShaderAbCycle()
         {
             static const std::vector<AbMode> modes = [] {
@@ -13777,7 +13784,7 @@ void main()
                         {
                             const size_t colon = m.find(':');
                             std::string hand = colon == std::string::npos ? std::string() : m.substr(colon + 1);
-                            int scalar = -1, quads = -1, handVs = -1, constStatic = -1, uboSet = -1;
+                            int scalar = -1, quads = -1, handVs = -1, constStatic = -1, uboSet = -1, mediump = -1;
                             if (const size_t c2 = hand.find(':'); c2 != std::string::npos)
                             {
                                 for (size_t at = c2; at != std::string::npos && at + 2 <= hand.size(); at = hand.find(':', at + 1))
@@ -13792,10 +13799,12 @@ void main()
                                         constStatic = std::atoi(hand.c_str() + at + 2) != 0;
                                     else if (hand[at + 1] == 'U')
                                         uboSet = std::atoi(hand.c_str() + at + 2) != 0;
+                                    else if (hand[at + 1] == 'M')
+                                        mediump = std::atoi(hand.c_str() + at + 2) != 0;
                                 }
                                 hand.resize(c2);
                             }
-                            out.push_back({ std::clamp(std::atoi(m.c_str() + 1), 0, 2), hand, scalar, quads, handVs, constStatic, uboSet });
+                            out.push_back({ std::clamp(std::atoi(m.c_str() + 1), 0, 2), hand, scalar, quads, handVs, constStatic, uboSet, mediump });
                         }
                     }
                 }
@@ -17235,9 +17244,11 @@ void main()
                 s_handVsOverride = cycle[k].handVs;
                 s_constStaticOverride = cycle[k].constStatic;
                 s_uboSetOverride = cycle[k].uboSet;
+                s_psMediumpOverride = cycle[k].mediump;
                 RetranslateShaders(prev, k);
-                fprintf(stderr, "[shd-ab] frames %llu-%llu: M%u shaders (L%d:%s:S%d:Q%d:V%d:C%d:U%d)\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
-                    k, cycle[k].level, cycle[k].hand.c_str(), cycle[k].scalar, cycle[k].quads, cycle[k].handVs, cycle[k].constStatic, cycle[k].uboSet);
+                fprintf(stderr, "[shd-ab] frames %llu-%llu: M%u shaders (L%d:%s:S%d:Q%d:V%d:C%d:U%d:M%d)\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
+                    k, cycle[k].level, cycle[k].hand.c_str(), cycle[k].scalar, cycle[k].quads, cycle[k].handVs, cycle[k].constStatic, cycle[k].uboSet,
+                    cycle[k].mediump);
             }
             else
             {
