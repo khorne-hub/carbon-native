@@ -58,6 +58,91 @@ endif()
 if(IOS)
     target_compile_options(NfsmwRecompLib PRIVATE -mcpu=apple-a15)
 endif()
+# The recompiled code's optimization level (the build type's by default: -O3
+# in Release). SB_RECOMP_OPT=-O2/-Os: smaller code for a game whose threads
+# stall on instruction fetch.
+set(SB_RECOMP_OPT "" CACHE STRING "Optimization flag for the recompiled code only (empty: the build type's)")
+if(SB_RECOMP_OPT)
+    target_compile_options(NfsmwRecompLib PRIVATE ${SB_RECOMP_OPT})
+endif()
+
+# The hottest recompiled functions (config/carbon/hot_functions.txt, from
+# simpleperf on a Moto g06 and an Anbernic RG406V: the game's render, main and
+# sound threads in free roam and races) are linked together, at the start of
+# the code, in that order (lld --symbol-ordering-file, every function is its
+# own section): ~70 000 functions over ~40 MB scatter the hot ones over
+# thousands of pages, and the phones' instruction TLBs and caches miss on them.
+# Only the layout changes. Measured on the Anbernic (counters, ABAB): the
+# render thread's instruction TLB walks -34 %, its instruction cache refills
+# +11 %, the same cycles: off by default.
+set(SB_HOT_LIST ${ROOT}/config/carbon/hot_functions.txt)
+option(SB_HOT_ORDER "Link the hottest recompiled functions together" OFF)
+set(SB_HOT_ORDER_FILE "" CACHE INTERNAL "lld symbol ordering file for SpeedBreaker")
+if(SB_HOT_ORDER AND SB_GAME STREQUAL "carbon" AND EXISTS ${SB_HOT_LIST} AND NOT SB_MSVC_FRONTEND AND NOT APPLE)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${SB_HOT_LIST})
+    file(STRINGS ${SB_HOT_LIST} _sb_hot_lines)
+    # The save/restore helpers every function calls, then the list: the rewritten body (fast registers), the
+    # recompiled one.
+    set(_sb_order "")
+    foreach(kind savegprlr restgprlr savefpr restfpr)
+        foreach(n RANGE 14 31)
+            string(APPEND _sb_order "__imp____${kind}_${n}\n")
+        endforeach()
+    endforeach()
+    foreach(line ${_sb_hot_lines})
+        if(line MATCHES "^(sub_[0-9A-F]+)")
+            string(APPEND _sb_order "__fast__${CMAKE_MATCH_1}\n__imp__${CMAKE_MATCH_1}\n")
+        endif()
+    endforeach()
+    file(WRITE ${CMAKE_BINARY_DIR}/hot_order.txt "${_sb_order}")
+    set(SB_HOT_ORDER_FILE ${CMAKE_BINARY_DIR}/hot_order.txt CACHE INTERNAL "lld symbol ordering file for SpeedBreaker")
+    message(STATUS "Hot recompiled functions linked together (${SB_HOT_LIST})")
+endif()
+
+# Fast registers (scripts/fast_regs.py): the hot functions listed in
+# config/carbon/hot_functions.txt, rewritten from the generated code at build
+# time with the guest registers as C++ locals (synced with the PPCContext only
+# at calls and returns) and plain guest loads/stores where that is safe. Each
+# is a weak sub_X linked into SpeedBreaker as an object, ahead of this
+# library, so it takes over the recompiler's own weak alias (the runtime's
+# hooks, strong, still win). NFSMW_FAST_REGS=0 runs the recompiled ones.
+# Measured (RECOMP notes): no gain on these phones, where LLVM already keeps
+# most of ctx in registers between guest accesses (ctx is __restrict); off by
+# default, kept for tests.
+option(SB_FAST_REGS "Rewrite the hot recompiled functions with the guest registers as locals" OFF)
+set(SB_FAST_REGS_LIST ${SB_HOT_LIST})
+if(SB_FAST_REGS AND SB_GAME STREQUAL "carbon" AND EXISTS ${SB_FAST_REGS_LIST})
+    find_package(Python3 COMPONENTS Interpreter)
+    if(NOT Python3_Interpreter_FOUND)
+        message(WARNING "SB_FAST_REGS: no Python 3, the hot functions stay as recompiled")
+    else()
+        set(SB_FAST_DIR ${CMAKE_CURRENT_BINARY_DIR}/fast_regs)
+        set(SB_FAST_FILES 32)
+        set(SB_FAST_SOURCES "")
+        math(EXPR _sb_fast_last "${SB_FAST_FILES} - 1")
+        foreach(i RANGE ${_sb_fast_last})
+            list(APPEND SB_FAST_SOURCES ${SB_FAST_DIR}/ppc_fast.${i}.cpp)
+        endforeach()
+        add_custom_command(OUTPUT ${SB_FAST_SOURCES}
+            COMMAND Python3::Interpreter -I ${ROOT}/scripts/fast_regs.py --ppc ${PPC_DIR} --list ${SB_FAST_REGS_LIST}
+                --config ${ROOT}/${PPC_CONFIG} --out ${SB_FAST_DIR} --files ${SB_FAST_FILES} --report ${SB_FAST_DIR}/report.txt
+            DEPENDS ${ROOT}/scripts/fast_regs.py ${SB_FAST_REGS_LIST} ${ROOT}/${PPC_CONFIG} ${PPC_DIR}/ppc_func_mapping.cpp
+            COMMENT "Fast registers: rewriting the hot recompiled functions"
+            VERBATIM)
+        add_library(NfsmwRecompFast OBJECT ${SB_FAST_SOURCES})
+        target_compile_features(NfsmwRecompFast PUBLIC cxx_std_20)
+        target_include_directories(NfsmwRecompFast PRIVATE
+            ${PPC_DIR}
+            ${ROOT}/tools/XenonRecomp/XenonUtils
+            ${ROOT}/tools/XenonRecomp/thirdparty/simde)
+        # The recompiled code's options, and no stack protector: the vector
+        # registers as locals are arrays, which would give every function
+        # with one a canary check.
+        get_target_property(_sb_ppc_options NfsmwRecompLib COMPILE_OPTIONS)
+        target_compile_options(NfsmwRecompFast PRIVATE ${_sb_ppc_options} -fno-stack-protector)
+        message(STATUS "Fast registers: on (${SB_FAST_REGS_LIST})")
+    endif()
+endif()
 
 # The European (PAL, Spanish) release's code (../ppc-pal-es: XenonRecomp with
 # config/pal-es/nfsmw.toml on that disc's default.xex, then

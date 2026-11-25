@@ -210,6 +210,17 @@ if(SB_HAVE_PAL_ES)
     target_link_libraries(SpeedBreaker PRIVATE NfsmwRecompPalEsLib)
     target_compile_definitions(SpeedBreaker PRIVATE SB_PAL_ES=1)
 endif()
+# The hot functions with fast registers (recomp/CMakeLists.txt): objects, so
+# their weak sub_X come before the recompiled library's.
+if(TARGET NfsmwRecompFast)
+    target_link_libraries(SpeedBreaker PRIVATE NfsmwRecompFast)
+    target_compile_definitions(SpeedBreaker PRIVATE SB_FAST_REGS=1)
+endif()
+# The hottest recompiled functions together (recomp/CMakeLists.txt).
+if(SB_HOT_ORDER_FILE)
+    target_link_options(SpeedBreaker PRIVATE "LINKER:--symbol-ordering-file=${SB_HOT_ORDER_FILE}" "LINKER:--no-warn-symbol-ordering")
+    set_property(TARGET SpeedBreaker APPEND PROPERTY LINK_DEPENDS ${SB_HOT_ORDER_FILE})
+endif()
 target_link_libraries(SpeedBreaker PRIVATE NfsmwRecompLib XenonUtilsLite o1heap imgui SDL3::SDL3 Vulkan::Vulkan glslang::glslang glslang::glslang-default-resource-limits ${AVCODEC_LIBRARY} ${AVUTIL_LIBRARY})
 # glslang before 15 (the Steam Frame's 14) keeps the C API's SPIR-V
 # generation in its own library.
