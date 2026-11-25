@@ -1626,16 +1626,21 @@ vec3 cubeDirection(vec3 c)
             }();
             return forced >= 0 ? forced != 0 : s_vfetchBlockDefault.load(std::memory_order_relaxed);
         }
-        // NFSMW_VFETCH_QUADS=0/1 (default: with the block fetches): each record's words as 16-byte vector loads once
-        // (VertexFetchQuads in VertexFetch). Mali-G52 (malioc), the world's vertex shader: 23 -> 18 load/store
-        // cycles a vertex, with the fetches after a write of r0.yzw also from the record: 27 -> 18.
+        // NFSMW_VFETCH_QUADS=1 (off by default): each record's words as 16-byte vector loads once (VertexFetchQuads in
+        // VertexFetch), and the fetches after a write of r0.yzw still from the vertex's own record. Mali-G52 (malioc),
+        // the world's vertex shader: 27 -> 18 load/store cycles a vertex; but measured on the Anbernic (Mali-G57, the
+        // city paused, NFSMW_SHD_AB_CYCLE) the GPU took 0.5 ms MORE a frame (26.6 -> 27.1 ms), the r0.yzw part alone
+        // as much: off until it pays somewhere (the Galaxy's Adreno runs each vertex shader twice: to try there).
+        std::atomic<int> s_vfetchQuadsOverride{ -1 };
         bool VertexFetchQuads()
         {
+            if (const int o = s_vfetchQuadsOverride.load(std::memory_order_relaxed); o >= 0)
+                return o != 0;
             static const int forced = [] {
                 const char* v = std::getenv("NFSMW_VFETCH_QUADS");
                 return v && *v ? int(v[0] == '1') : -1;
             }();
-            return forced >= 0 ? forced != 0 : s_vfetchBlockDefault.load(std::memory_order_relaxed);
+            return forced >= 0 && forced != 0;
         }
     }
 
@@ -1653,6 +1658,7 @@ vec3 cubeDirection(vec3 c)
         s_scalarRegistersDefault.store(stageMask & 3u, std::memory_order_relaxed);
     }
 
+    void SetVertexFetchQuadsOverride(int on) { s_vfetchQuadsOverride.store(on, std::memory_order_relaxed); }
     static std::atomic<int> s_scalarRegistersOverride{ -1 };
     void SetScalarRegistersOverride(int stageMask) { s_scalarRegistersOverride.store(stageMask, std::memory_order_relaxed); }
     uint32_t ScalarRegisters()
@@ -1833,8 +1839,8 @@ float xmul(float a, float b) { return a * b; }
         const int xmulMode = legacy ? s_legacyXmul.load(std::memory_order_relaxed) : XmulMode();
         t.smart = xmulMode == 4;
         t.blockFetch = !legacy && VertexFetchBlock();
-        t.r0AnyComponent = level < 2;
         t.quadFetch = level >= 2 && t.blockFetch && VertexFetchQuads();
+        t.r0AnyComponent = !t.quadFetch;
         if (t.smart)
         {
             // A dry run for the program's shape; programs with loops, jumps or calls: the union of every write,

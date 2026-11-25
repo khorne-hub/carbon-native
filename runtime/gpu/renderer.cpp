@@ -12763,7 +12763,7 @@ void main()
         // NFSMW_SHD_AB_CYCLE=<mode>;<mode>;... (round 2): instead of the two, the windows go through these modes in turn,
         // each L<translator level>[:<NFSMW_HAND value>[:S<NFSMW_SCALAR_REGS value>]] (e.g. "L1;L2:0;L2:9b7908b2f597f677;L2;
         // L2::S3"), one generation each.
-        struct AbMode { int level; std::string hand; int scalar; };
+        struct AbMode { int level; std::string hand; int scalar; int quads; };
         const std::vector<AbMode>& ShaderAbCycle()
         {
             static const std::vector<AbMode> modes = [] {
@@ -12780,14 +12780,19 @@ void main()
                         {
                             const size_t colon = m.find(':');
                             std::string hand = colon == std::string::npos ? std::string() : m.substr(colon + 1);
-                            int scalar = -1;
+                            int scalar = -1, quads = -1;
                             if (const size_t c2 = hand.find(':'); c2 != std::string::npos)
                             {
-                                if (hand.size() > c2 + 2 && hand[c2 + 1] == 'S')
-                                    scalar = std::clamp(std::atoi(hand.c_str() + c2 + 2), 0, 3);
+                                for (size_t at = c2; at != std::string::npos && at + 2 <= hand.size(); at = hand.find(':', at + 1))
+                                {
+                                    if (hand[at + 1] == 'S')
+                                        scalar = std::clamp(std::atoi(hand.c_str() + at + 2), 0, 3);
+                                    else if (hand[at + 1] == 'Q')
+                                        quads = std::atoi(hand.c_str() + at + 2) != 0;
+                                }
                                 hand.resize(c2);
                             }
-                            out.push_back({ std::clamp(std::atoi(m.c_str() + 1), 0, 2), hand, scalar });
+                            out.push_back({ std::clamp(std::atoi(m.c_str() + 1), 0, 2), hand, scalar, quads });
                         }
                     }
                 }
@@ -16128,9 +16133,10 @@ void main()
                 gpu::SetTranslatorLevel(cycle[k].level, s_legacyXmulMode);
                 gpu::SetHandOverride(cycle[k].hand);
                 gpu::SetScalarRegistersOverride(cycle[k].scalar);
+                gpu::SetVertexFetchQuadsOverride(cycle[k].quads);
                 RetranslateShaders(prev, k);
-                fprintf(stderr, "[shd-ab] frames %llu-%llu: M%u shaders (L%d:%s:S%d)\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
-                    k, cycle[k].level, cycle[k].hand.c_str(), cycle[k].scalar);
+                fprintf(stderr, "[shd-ab] frames %llu-%llu: M%u shaders (L%d:%s:S%d:Q%d)\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
+                    k, cycle[k].level, cycle[k].hand.c_str(), cycle[k].scalar, cycle[k].quads);
             }
             else
             {

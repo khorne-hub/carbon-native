@@ -90,7 +90,8 @@ namespace gpu
     // multiply's old mode, 0 exact or 2 dot), or as now: NFSMW_SHD_AB's alternation (renderer.cpp).
     void SetTranslatorLegacy(bool on, int legacyXmul);
     // The same by round: 0 as before the first round, 1 the first round (smart multiply, block vertex fetches),
-    // 2 now (record vectors, r0.yzw writes keep the vertex's own record, hand-written replacements by hash).
+    // 2 now (hand-written replacements by hash; with NFSMW_VFETCH_QUADS=1 also the record vectors and r0.yzw writes
+    // keeping the vertex's own record).
     void SetTranslatorLevel(int level, int legacyXmul);
     int TranslatorLevel();
     // Android port (round 2, shader_hand.cpp): the shader's hand-written form by hash, its body in place of the
@@ -105,6 +106,8 @@ namespace gpu
     uint32_t ScalarRegisters();
     // NFSMW_SHD_AB_CYCLE's S<n>: ScalarRegisters() from now on (-1: back to the default and NFSMW_SCALAR_REGS).
     void SetScalarRegistersOverride(int stageMask);
+    // NFSMW_SHD_AB_CYCLE's Q<0|1>: the record vectors (NFSMW_VFETCH_QUADS) from now on (-1: back to the default).
+    void SetVertexFetchQuadsOverride(int on);
 
     // `ucode` is in host byte order (swap the guest's big-endian words first).
     TranslatedShader TranslateShader(ShaderStage stage, const uint32_t* ucode, size_t dwordCount);
