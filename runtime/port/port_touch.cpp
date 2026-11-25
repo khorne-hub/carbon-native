@@ -2339,8 +2339,8 @@ namespace port::touch
             s_camOut = 0.0f;
         if (std::fabs(s_camOutY) < 0.002f && camGoalY == 0.0f)
             s_camOutY = 0.0f;
-        // Full drag: nearly round to the car's front; up, the camera rises over the car (to ~40 degrees), down it
-        // comes down a little (not into the road).
+        // Full drag: nearly round to the car's front; down, the camera rises over the car (to ~40 degrees), up it
+        // comes down a little (not into the road): the finger moves the look, as a stick does.
         // (The owner's call, 2026-11-25: the other way from before by default; Touch > Invert the camera: as before,
         // both ways.)
         const float sign = P().cameraInvert ? -1.0f : 1.0f;
@@ -2386,7 +2386,9 @@ namespace port::touch
     float CameraPitch() { return s_camPitch.load(std::memory_order_relaxed); }
     void PadCamera(float rx, float ry)
     {
-        // (XInput's up is positive: up the camera rises, as a finger going down... see Update.)
+        // As a look stick: right the view turns right, up it looks up (the camera comes down), the drag's way (a
+        // finger going right turns the view right; going down, the camera rises to look down on the car).
+        // XInput's up is positive.
         s_padCamX.store(std::clamp(rx, -1.0f, 1.0f), std::memory_order_relaxed);
         s_padCamY.store(std::clamp(-ry, -1.0f, 1.0f), std::memory_order_relaxed);
     }
