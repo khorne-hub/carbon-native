@@ -815,8 +815,10 @@ namespace gpu::renderer
         // Per profiled pass, also what was recorded in the gap before it:
         // resolves, texture uploads, submissions, guest memory synced to the
         // GPU copy (KB).
+        struct PassPair { uint64_t vs, ps; uint32_t draws; uint64_t vertices; };  // NFSMW_PASS_PROFILE: draws by shader pair
         struct PassInfo { std::string desc; uint32_t draws = 0; uint32_t slot, query; uint32_t resolves = 0, uploads = 0, submits = 0; uint64_t shadowKB = 0; uint64_t vertices = 0;
-            uint64_t range = 0, unique = 0; };  // indexed draws: sum of (max - min + 1) and of distinct indices
+            uint64_t range = 0, unique = 0;  // indexed draws: sum of (max - min + 1) and of distinct indices
+            std::vector<PassPair> pairs; };
         struct GapCounters { uint64_t resolves = 0, uploads = 0, submits = 0, shadowBytes = 0; } s_gapLast;
         std::vector<PassInfo> s_passInfos;
         bool s_profiling = false;
@@ -12568,10 +12570,37 @@ void main()
         }
         // Two generations, swapped at each switch: the other mode's shaders and pipelines are kept for its next turn
         // (no growth), the shaders in use now are translated in the new mode if that generation hasn't them yet.
-        void RetranslateShaders()
+        // NFSMW_SHD_AB_CYCLE=<mode>;<mode>;... (round 2): instead of the two, the windows go through these modes in turn,
+        // each L<translator level>[:<NFSMW_HAND value>] (e.g. "L1;L2:0;L2:9b7908b2f597f677;L2"), one generation each.
+        const std::vector<std::pair<int, std::string>>& ShaderAbCycle()
         {
-            static std::unordered_map<uint64_t, std::unique_ptr<Shader>> other;
-            static std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> otherPipelines;
+            static const std::vector<std::pair<int, std::string>> modes = [] {
+                std::vector<std::pair<int, std::string>> out;
+                if (const char* v = std::getenv("NFSMW_SHD_AB_CYCLE"))
+                {
+                    std::string all = v;
+                    for (size_t at = 0; at <= all.size() && out.size() < 8;)
+                    {
+                        size_t end = all.find(';', at);
+                        std::string m = all.substr(at, end == std::string::npos ? std::string::npos : end - at);
+                        at = end == std::string::npos ? all.size() + 1 : end + 1;
+                        if (m.size() >= 2 && m[0] == 'L')
+                        {
+                            const size_t colon = m.find(':');
+                            out.push_back({ std::clamp(std::atoi(m.c_str() + 1), 0, 2), colon == std::string::npos ? std::string() : m.substr(colon + 1) });
+                        }
+                    }
+                }
+                return out;
+            }();
+            return modes;
+        }
+        void RetranslateShaders(uint32_t fromGen, uint32_t toGen)
+        {
+            static std::unordered_map<uint64_t, std::unique_ptr<Shader>> gens[8];
+            static std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> genPipelines[8];
+            fromGen &= 7;
+            toGen &= 7;
             // The depth-only pixel shader (no microcode) belongs to both.
             std::unique_ptr<Shader> depthOnly;
             if (auto it = s_shaders.find(kDepthOnlyPsHash); it != s_shaders.end())
@@ -12579,8 +12608,10 @@ void main()
                 depthOnly = std::move(it->second);
                 s_shaders.erase(it);
             }
-            std::swap(s_shaders, other);
-            std::swap(s_pipelines, otherPipelines);
+            std::swap(s_shaders, gens[fromGen]);
+            std::swap(s_pipelines, genPipelines[fromGen]);
+            std::swap(s_shaders, gens[toGen]);
+            std::swap(s_pipelines, genPipelines[toGen]);
             if (depthOnly)
                 s_shaders[kDepthOnlyPsHash] = std::move(depthOnly);
             uint32_t n = 0;
@@ -12600,6 +12631,8 @@ void main()
                     slot->hash = cur->hash;
                     slot->ucodeKept = cur->ucodeKept;
                     slot->info = TranslateShader(slot->stage, slot->ucodeKept.data(), slot->ucodeKept.size());
+                    if (slot->info.ok)
+                        gpu::HandWritten(slot->hash, slot->stage, slot->info.glsl);
 #ifdef SB_GAME_CARBON
                     if (slot->hash == kHdrGradeShader && slot->stage == ShaderStage::Pixel && slot->info.ok)
                         slot->hdrGrade = HdrGradePatch(slot->info.glsl);
@@ -12679,6 +12712,8 @@ void main()
             for (uint32_t i = 0; i < dwords; i++)
                 ucode[i] = __builtin_bswap32(words[i]);
             slot->info = TranslateShader(slot->stage, ucode.data(), dwords);
+            if (slot->info.ok)
+                gpu::HandWritten(h, slot->stage, slot->info.glsl);  // Android port: hand-written forms by hash (round 2)
             if (ShaderAbFrames())
                 slot->ucodeKept = ucode;
             // NFSMW_GLSL_DIR=<dir>: the microcode too (host-order dwords), for the translator offline.
@@ -14032,6 +14067,15 @@ void main()
             }
             if (pi.draws++ < 3)
                 pi.desc += std::format(" [vs_{:016x} ps_{:016x} n{}]", s_vs->hash, s_ps->hash, vertexCount);
+            {
+                size_t k = 0;
+                while (k < pi.pairs.size() && !(pi.pairs[k].vs == s_vs->hash && pi.pairs[k].ps == s_ps->hash))
+                    k++;
+                if (k == pi.pairs.size())
+                    pi.pairs.push_back({ s_vs->hash, s_ps->hash, 0, 0 });
+                pi.pairs[k].draws++;
+                pi.pairs[k].vertices += vertexCount;
+            }
         }
         scissor = drawScissor;
         pc.posScale[0] = 2.0f * sx / w;
@@ -14742,6 +14786,42 @@ void main()
                 fprintf(stderr, "[draws] %s\n", line.c_str());
                 last = line;
                 repeats = 0;
+            }
+        }
+        // NFSMW_DUMP_CONSTS=<hex hash>[,...] (Android port, round 2 of the shaders: which constants of a shader are the
+        // compiler's literals): the float constants a draw's vertex or pixel shader with that hash reads, a line each
+        // time they differ from that shader's previous line, 24 lines a shader at most.
+        static const std::vector<uint64_t> dumpHashes = [] {
+                std::vector<uint64_t> out;
+                if (const char* v = std::getenv("NFSMW_DUMP_CONSTS"))
+                    for (const char* p = v; *p;)
+                    {
+                        char* end = nullptr;
+                        out.push_back(std::strtoull(p, &end, 16));
+                        p = (end && *end == ',') ? end + 1 : (end && *end ? end : p + std::strlen(p));
+                    }
+                return out;
+            }();
+        if (!dumpHashes.empty())
+        {
+            static std::unordered_map<uint64_t, std::pair<std::string, int>> last;
+            for (const Shader* sh : { s_vs, s_ps })
+            {
+                if (std::find(dumpHashes.begin(), dumpHashes.end(), sh->hash) == dumpHashes.end())
+                    continue;
+                const uint32_t reg0 = sh->stage == ShaderStage::Vertex ? 0x4000u : 0x4400u;
+                std::string line;
+                for (uint32_t i = 0; i < 256; i++)
+                    if (sh->info.constUsed[i >> 6] >> (i & 63) & 1)
+                        line += std::format(" c{}=({:g},{:g},{:g},{:g})", i, RegF(reg0 + i * 4), RegF(reg0 + i * 4 + 1), RegF(reg0 + i * 4 + 2),
+                            RegF(reg0 + i * 4 + 3));
+                auto& [prev, n] = last[sh->hash];
+                if (line != prev && n < 24)
+                {
+                    n++;
+                    prev = line;
+                    fprintf(stderr, "[consts] %s_%016llx%s\n", sh->stage == ShaderStage::Vertex ? "vs" : "ps", (unsigned long long)sh->hash, line.c_str());
+                }
             }
         }
         // DIAG (v0.1.5 HFR scoping): NFSMW_HFR_DRAWMATCH=<from s>,<frames>: draw-list stability between consecutive
@@ -15836,14 +15916,30 @@ void main()
 
     void OnSwap(uint64_t frame)
     {
-        // NFSMW_SHD_AB: odd windows with the translator's old forms (Mali's old SM3 multiply: dot; the others' exact).
+        // NFSMW_SHD_AB: odd windows with the translator's forms of an earlier round, NFSMW_SHD_AB_BASE=1 (default:
+        // the first round's, without record vectors nor hand-written replacements) or 0 (before it: Mali's old SM3
+        // multiply dot, the others' exact).
         if (const uint32_t ab = ShaderAbFrames(); ab && s_vk && frame > 0 && frame % ab == 0)
         {
-            const bool legacy = frame / ab % 2 == 1;
-            gpu::SetTranslatorLegacy(legacy, s_legacyXmulMode);
-            RetranslateShaders();
-            fprintf(stderr, "[shd-ab] frames %llu-%llu: %s shaders\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
-                legacy ? "OLD" : "NEW");
+            const auto& cycle = ShaderAbCycle();
+            if (!cycle.empty())
+            {
+                const uint32_t k = uint32_t(frame / ab % cycle.size()), prev = uint32_t((frame / ab + cycle.size() - 1) % cycle.size());
+                gpu::SetTranslatorLevel(cycle[k].first, s_legacyXmulMode);
+                gpu::SetHandOverride(cycle[k].second);
+                RetranslateShaders(prev, k);
+                fprintf(stderr, "[shd-ab] frames %llu-%llu: M%u shaders (L%d:%s)\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
+                    k, cycle[k].first, cycle[k].second.c_str());
+            }
+            else
+            {
+                const bool legacy = frame / ab % 2 == 1;
+                static const int base = [] { const char* v = std::getenv("NFSMW_SHD_AB_BASE"); return v ? std::clamp(std::atoi(v), 0, 1) : 1; }();
+                gpu::SetTranslatorLevel(legacy ? base : 2, s_legacyXmulMode);
+                RetranslateShaders(legacy ? 0 : 1, legacy ? 1 : 0);
+                fprintf(stderr, "[shd-ab] frames %llu-%llu: %s shaders\n", (unsigned long long)frame, (unsigned long long)(frame + ab - 1),
+                    legacy ? "OLD" : "NEW");
+            }
         }
         if (pushfb::CacheAlternates())
             pushfb::SetCacheWindow(frame / 120 % 2 == 1);
@@ -16085,6 +16181,16 @@ void main()
             fprintf(stderr, "[profile] %8.1f us  %4u draws  (+%7.1f us before: %u resolves, %u uploads, %u submits, %llu KB synced) %llu vertices (range %llu, distinct %llu)  %s\n",
                 us, pi.draws, gap, pi.resolves, pi.uploads, pi.submits, (unsigned long long)pi.shadowKB, (unsigned long long)pi.vertices,
                 (unsigned long long)pi.range, (unsigned long long)pi.unique, pi.desc.c_str());
+            // The pass's draws by shader pair (most vertices first): [pairs] vs ps draws vertices ...
+            if (pi.pairs.size() > 1 || (pi.pairs.size() == 1 && pi.draws > 3))
+            {
+                std::vector<PassPair> pairs = pi.pairs;
+                std::sort(pairs.begin(), pairs.end(), [](const PassPair& a, const PassPair& b) { return a.vertices > b.vertices; });
+                std::string line;
+                for (size_t k = 0; k < pairs.size() && k < 12; k++)
+                    line += std::format(" {:016x}/{:016x} {}d {}v", pairs[k].vs, pairs[k].ps, pairs[k].draws, pairs[k].vertices);
+                fprintf(stderr, "[profile]   pairs:%s\n", line.c_str());
+            }
         }
         fprintf(stderr, "[profile] total %.1f us in passes, %.1f us between them\n", total, between);
         if (s_profileEvery > 0)

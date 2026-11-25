@@ -89,6 +89,16 @@ namespace gpu
     // Shaders translated from now on as before the smart multiply and the block fetches (legacyXmul: the SM3
     // multiply's old mode, 0 exact or 2 dot), or as now: NFSMW_SHD_AB's alternation (renderer.cpp).
     void SetTranslatorLegacy(bool on, int legacyXmul);
+    // The same by round: 0 as before the first round, 1 the first round (smart multiply, block vertex fetches),
+    // 2 now (record vectors, r0.yzw writes keep the vertex's own record, hand-written replacements by hash).
+    void SetTranslatorLevel(int level, int legacyXmul);
+    int TranslatorLevel();
+    // Android port (round 2, shader_hand.cpp): the shader's hand-written form by hash, its body in place of the
+    // translated one (same arithmetic; products of finite values as plain products). False: none for it, or
+    // NFSMW_HAND=0, or an earlier TranslatorLevel. NFSMW_HAND=<hash>[,...]: only those.
+    bool HandWritten(uint64_t hash, ShaderStage stage, std::string& glsl);
+    // NFSMW_SHD_AB_CYCLE: the NFSMW_HAND value from now on (empty: back to the environment's).
+    void SetHandOverride(const std::string& spec);
     // The smart SM3 multiply is what shaders are translated with now (hand-written replacements follow it).
     bool SmartXmulActive();
     bool SafeSampling();
