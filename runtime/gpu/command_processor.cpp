@@ -17,6 +17,7 @@
 #include <platform/thermal.h>
 #include <game/frame_time.h>
 #include "renderer.h"
+#include "push_fallback.h"
 #include "gpu_clock.h"
 #include "zpd_report.h"
 #include <kernel/write_watch.h>
@@ -726,6 +727,14 @@ namespace gpu
                         (unsigned long long)st.draws, (unsigned long long)st.skipped, (unsigned long long)st.resolves,
                         (unsigned long long)st.submits, (unsigned long long)st.pipelines, (unsigned long long)st.uploads,
                         (unsigned long long)st.shaderCacheHits);
+                    unsigned long long hits = 0, misses = 0;
+                    unsigned held = 0;
+                    pushfb::CacheStats(hits, misses, held);
+                    if (st.staticRanges)
+                        fprintf(stderr, "[gpu] static vertex ranges read in place: %llu (%llu MB not copied)\n",
+                            (unsigned long long)st.staticRanges, (unsigned long long)(st.staticBytes >> 20));
+                    if (hits || misses)
+                        fprintf(stderr, "[gpu] texture set cache: %llu binds of a set made before, %llu sets written, %u held\n", hits, misses, held);
                 }
                 return true;
             }

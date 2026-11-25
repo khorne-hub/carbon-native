@@ -6131,6 +6131,7 @@ void main()
         si.pCommandBuffers = &cmd;
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &s_renderDone[imageIndex];
+        gpu::renderer::WaitFrontSubmitted();  // (Mali: the renderer's frame submitted from its own thread first)
         std::unique_lock queueLock(s_queueMutex);
         vkQueueSubmit(s_queue, 1, &si, f.inFlight);
         frontLock.unlock();

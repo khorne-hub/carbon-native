@@ -63,6 +63,7 @@
 #include <memory>
 #include <unordered_map>
 #include "push_fallback.h"
+#include "deferred_cmd.h"  // (last: its macros route the vkCmd* calls below)
 
 // swapWord(v, e) in the compute shaders: a guest word in Xenos endianness e
 // (0 none, 1 8in16, 2 8in32, 3 16in32; the resolve's 4 and up: 8in32) as a
@@ -134,6 +135,12 @@ namespace gpu::renderer
         using namespace xe::gpu;
 
         const video::VulkanContext* s_vk = nullptr;
+        // Every image view the renderer destroys leaves the texture set cache first (pushfb::PushCached).
+        void DestroyView(VkDevice dev, VkImageView view, const VkAllocationCallbacks* allocator)
+        {
+            pushfb::ForgetImageView(view);
+            vkDestroyImageView(dev, view, allocator);
+        }
         std::atomic<bool> s_spirv13{ false };  // Android port: shaders for a Vulkan 1.1 device
         bool s_decodeBC = false;  // Android port: no BC textures (or NFSMW_DECODE_BC=1): DXT decoded to RGBA8
         // Android port: a phone with less than 6 GB (the 4 GB ones, where the system closed the game in a race):
@@ -683,7 +690,7 @@ namespace gpu::renderer
         void DestroyImage(Image& img)
         {
             if (img.view)
-                vkDestroyImageView(s_dev, img.view, nullptr);
+                DestroyView(s_dev, img.view, nullptr);
             if (img.image)
                 vkDestroyImage(s_dev, img.image, nullptr);
             if (ImageBlock* block = img.block)
@@ -721,9 +728,9 @@ namespace gpu::renderer
             for (PooledDepth* d : pool)
             {
                 for (auto& [swizzle, view] : d->views)
-                    vkDestroyImageView(s_dev, view, nullptr);
+                    DestroyView(s_dev, view, nullptr);
                 if (d->sampleView && d->sampleView != d->image.view)
-                    vkDestroyImageView(s_dev, d->sampleView, nullptr);
+                    DestroyView(s_dev, d->sampleView, nullptr);
                 DestroyImage(d->image);
                 delete d;
             }
@@ -805,7 +812,8 @@ namespace gpu::renderer
         // Per profiled pass, also what was recorded in the gap before it:
         // resolves, texture uploads, submissions, guest memory synced to the
         // GPU copy (KB).
-        struct PassInfo { std::string desc; uint32_t draws = 0; uint32_t slot, query; uint32_t resolves = 0, uploads = 0, submits = 0; uint64_t shadowKB = 0; uint64_t vertices = 0; };
+        struct PassInfo { std::string desc; uint32_t draws = 0; uint32_t slot, query; uint32_t resolves = 0, uploads = 0, submits = 0; uint64_t shadowKB = 0; uint64_t vertices = 0;
+            uint64_t range = 0, unique = 0; };  // indexed draws: sum of (max - min + 1) and of distinct indices
         struct GapCounters { uint64_t resolves = 0, uploads = 0, submits = 0, shadowBytes = 0; } s_gapLast;
         std::vector<PassInfo> s_passInfos;
         bool s_profiling = false;
@@ -973,6 +981,76 @@ namespace gpu::renderer
             vkCmdSetEvent(s_cmd, event, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
         }
 
+        // Android port: the Vulkan commands recorded on a thread of their own (gpu/deferred_cmd.h). The command
+        // processor writes each submission's commands into its slot's stream; at submit the recorder thread
+        // replays the stream into the slot's command buffer and submits it (in order). The slot is in flight from
+        // the hand-over (its fence signals only after the recorder's submit and the GPU), so every wait for a
+        // submission works as before; video::WaitGpuIdle and the presenter's frame wait for the recorder to drain
+        // first (DrainRecorder). By default with ARM's driver (Mali); NFSMW_DEFER_CMD=0/1: off/on anywhere.
+        bool s_deferCmd = false;  // (set at Initialize, before any recording)
+        dcr::Stream s_streams[kSlots];
+        struct RecJob { uint32_t slot; uint64_t number; };
+        std::mutex s_recMutex;
+        std::condition_variable s_recCv, s_recDoneCv;
+        std::deque<RecJob> s_recJobs;
+        uint64_t s_recPushed = 0, s_recDone = 0;  // submission numbers handed over / submitted (under s_recMutex)
+        uint64_t s_recFront = 0;                   // the presenter's frame's submission (under s_recMutex)
+        std::atomic<uint64_t> s_recNs{ 0 }, s_recOps{ 0 };  // the recorder's replay+submit time and commands so far
+
+        void RecorderThread()
+        {
+            SetHostThreadName("nfsmw-rec");
+            hostcpu::LeaveReservedCore();
+            for (;;)
+            {
+                RecJob job;
+                {
+                    std::unique_lock lock(s_recMutex);
+                    s_recCv.wait(lock, [] { return !s_recJobs.empty(); });
+                    job = s_recJobs.front();
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                Submission& sub = s_submissions[job.slot];
+                vkResetCommandBuffer(sub.cmd, 0);
+                VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+                bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                Check(pushfb::BeginCommandBuffer(sub.cmd, &bi), "vkBeginCommandBuffer");
+                s_streams[job.slot].Replay(sub.cmd);
+                s_recOps.fetch_add(s_streams[job.slot].Ops(), std::memory_order_relaxed);
+                Check(vkEndCommandBuffer(sub.cmd), "vkEndCommandBuffer");
+                VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &sub.cmd;
+                {
+                    std::unique_lock lock(*s_vk->queueMutex);
+                    video::WaitForeground(lock);
+                    Check(vkQueueSubmit(s_vk->queue, 1, &si, sub.fence), "vkQueueSubmit");
+                }
+                {
+                    std::lock_guard lock(s_submitMutex);
+                    sub.submitted = std::chrono::steady_clock::now();
+                }
+                s_recNs.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                    std::memory_order_relaxed);
+                {
+                    std::lock_guard lock(s_recMutex);
+                    s_recJobs.pop_front();
+                    s_recDone = job.number;
+                }
+                s_recDoneCv.notify_all();
+            }
+        }
+
+        // Until everything handed to the recorder is submitted to the queue.
+        void DrainRecorder()
+        {
+            if (!s_deferCmd)
+                return;
+            CpWaitTimer wait(CP_WAIT_FLUSH);  // (the [hitch] lines' "flush")
+            std::unique_lock lock(s_recMutex);
+            s_recDoneCv.wait(lock, [] { return s_recJobs.empty(); });
+        }
+
         void Begin()
         {
             if (s_recording)
@@ -984,11 +1062,21 @@ namespace gpu::renderer
                 s_submitCv.wait(lock, [&] { return !sub.inFlight; });
             }
             vkResetFences(s_dev, 1, &sub.fence);
-            vkResetCommandBuffer(sub.cmd, 0);
             s_cmd = sub.cmd;
-            VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-            Check(pushfb::BeginCommandBuffer(s_cmd, &bi), "vkBeginCommandBuffer");
+            if (s_deferCmd)
+            {
+                // (Its last replay finished before its fence signalled.)
+                s_streams[s_slot].Reset();
+                dcr::g_cb = s_cmd;
+                dcr::g_stream = &s_streams[s_slot];
+            }
+            else
+            {
+                vkResetCommandBuffer(sub.cmd, 0);
+                VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+                bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                Check(pushfb::BeginCommandBuffer(s_cmd, &bi), "vkBeginCommandBuffer");
+            }
             s_recording = true;
             s_stateEpoch++;
             s_recordStart = std::chrono::steady_clock::now();
@@ -1151,9 +1239,21 @@ namespace gpu::renderer
             EndPass();
             if (s_timestamps)
                 vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_timestamps, s_slot * 2 + 1);
-            Check(vkEndCommandBuffer(s_cmd), "vkEndCommandBuffer");
             Submission& sub = s_submissions[s_slot];
             sub.number = s_submissionCounter;
+            if (s_deferCmd)
+            {
+                dcr::g_stream = nullptr;
+                {
+                    std::lock_guard lock(s_recMutex);
+                    s_recJobs.push_back({ s_slot, s_submissionCounter });
+                    s_recPushed = s_submissionCounter;
+                }
+                s_recCv.notify_one();
+            }
+            else
+            {
+            Check(vkEndCommandBuffer(s_cmd), "vkEndCommandBuffer");
             VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
             si.commandBufferCount = 1;
             si.pCommandBuffers = &s_cmd;
@@ -1178,6 +1278,7 @@ namespace gpu::renderer
                 s_queueLockUs += std::chrono::duration<double, std::micro>(tl - t0).count();
                 s_queueSubmitUs += std::chrono::duration<double, std::micro>(t2 - t1).count();
                 s_hitch.submitMs += std::chrono::duration<double, std::milli>((t2 - t0) - (t1 - tl)).count();
+            }
             }
             {
                 std::lock_guard lock(s_submitMutex);
@@ -1490,7 +1591,13 @@ namespace gpu::renderer
         // each 16 MB (how much of the 512 MB copy a game reaches: a phone's memory).
         uint32_t s_gpuReachMax = 0;
 
-        void EnsureShadow(uint32_t base, uint32_t size)
+        // Shadow waits by what the synced range was for (NFSMW_LOG_LATENCY: a [shadow] line every 600 frames).
+        enum ShadowUse { kShadowOther, kShadowTexture, kShadowResolve, kShadowVertices, kShadowIndices, kShadowFront, kShadowUses };
+        double s_shadowWaitMs[kShadowUses] = {};
+        uint32_t s_shadowWaitCount[kShadowUses] = {};
+        uint64_t s_shadowWaitBytes[kShadowUses] = {};
+
+        void EnsureShadow(uint32_t base, uint32_t size, ShadowUse use = kShadowOther)
         {
             if (!s_shadowMode || size == 0)
                 return;
@@ -1511,7 +1618,13 @@ namespace gpu::renderer
             uint64_t since = it != s_shadowSynced.end() ? it->second : 0;
             HitchTimer hitchTimer(s_hitch.shadowMs);
             while (uint64_t busy = writewatch::SyncShadow(base, size, since))
+            {
+                const auto t0 = std::chrono::steady_clock::now();
                 WaitForSubmission(busy);
+                s_shadowWaitMs[use] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                s_shadowWaitCount[use]++;
+                s_shadowWaitBytes[use] += size;
+            }
             if (s_shadowSynced.size() > 65536)
                 s_shadowSynced.clear();
             s_shadowSynced[key] = sequence;
@@ -1843,6 +1956,53 @@ namespace gpu::renderer
         }
         // A large vertex range the CPU has written since a draw last read it
         // (a dynamic buffer; once seen, kept): a small cache by base address.
+        // Android port (Mali's CP time): a small vertex range (a snapshot candidate) the CPU hasn't written for 60
+        // frames is read from the GPU's copy instead (shadow mode: EnsureShadow + GuardGpu, which records the use and
+        // makes a later CPU store wait for it), not copied into the ring at every draw: the world's static meshes were
+        // most of the ~4 MB of snapshots a frame, memcpy into uncached memory on the CP. Writes are seen only on pages
+        // the write watch protects, and a range only ever copied as a snapshot never was: the second time it is drawn
+        // it is synced once (EnsureShadow: copied to the GPU's copy and protected, nothing in flight reads it there),
+        // and from then on a CPU store into it shows. A range written since its last draw is copied again (and has to
+        // stay clean 60 frames more): one the game rewrites every few frames keeps its copies (a store into one the
+        // GPU still reads would wait for the GPU). NFSMW_SNAP_STATIC=0: every small range copied; =alt: in odd
+        // 120-frame [perf] windows only.
+        void EnsureShadow(uint32_t base, uint32_t size, ShadowUse use);
+        const int s_snapStaticMode = [] {
+            const char* v = std::getenv("NFSMW_SNAP_STATIC");
+            return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
+        }();
+        uint64_t s_snapStaticSkipped = 0, s_snapStaticBytes = 0;
+        bool StaticSmallRange(uint32_t base, uint32_t size)
+        {
+            struct Entry
+            {
+                uint32_t base = 0, size = 0;
+                uint64_t seen = 0;
+                uint64_t cleanSince = 0;  // the frame of the last write seen
+                bool watched = false;     // synced once: CPU stores show from then on
+            };
+            static Entry cache[4096];
+            Entry& e = cache[((base >> 8) ^ (base >> 20) ^ size) & 4095];
+            if (e.base != base || e.size != size)
+            {
+                e = { base, size, 0, s_frame, false };
+                return false;
+            }
+            if (!e.watched)
+            {
+                EnsureShadow(base, size, kShadowVertices);
+                e.watched = true;
+                e.seen = writewatch::Current();
+                e.cleanSince = s_frame;
+                return false;
+            }
+            const uint64_t now = writewatch::Current();
+            if (writewatch::WrittenSince(base, size, e.seen))
+                e.cleanSince = s_frame;
+            e.seen = now;
+            return s_frame >= e.cleanSince + 60;
+        }
+
         bool DynamicVertexRange(uint32_t base, uint32_t size)
         {
             struct Entry
@@ -2949,7 +3109,7 @@ namespace gpu::renderer
                 return;
             }
             if (rt.sampleView && rt.sampleView != rt.image.view)
-                vkDestroyImageView(s_dev, rt.sampleView, nullptr);
+                DestroyView(s_dev, rt.sampleView, nullptr);
             rt.sampleView = VK_NULL_HANDLE;
             DestroyImage(rt.image);
         }
@@ -3000,7 +3160,7 @@ namespace gpu::renderer
             if (!s_passActive)
                 return;
             ZpdEndSegment();  // a segment never outlives its pass
-            s_vk->cmdEndRendering(s_cmd);
+            dcr::EndRendering(s_vk->cmdEndRendering, s_cmd);
             s_passActive = false;
             if (s_profiling && !s_passInfos.empty() && s_passInfos.back().query + 1 < s_passQueryNext)
                 vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_passQueries, s_passInfos.back().query + 1);
@@ -3276,7 +3436,7 @@ namespace gpu::renderer
                 s_gapLast = now;
                 s_passQueryNext += 2;
             }
-            s_vk->cmdBeginRendering(s_cmd, &ri);
+            dcr::BeginRendering(s_vk->cmdBeginRendering, s_cmd, &ri);
             s_passActive = true;
             s_stats.passes++;
             for (const PendingClear& pc : inPass)
@@ -5405,7 +5565,7 @@ void main()
                         for (VkImageView& view : t.storeViews)
                         {
                             if (view)
-                                vkDestroyImageView(s_dev, view, nullptr);
+                                DestroyView(s_dev, view, nullptr);
                             view = VK_NULL_HANDLE;
                         }
                         t.storeView = VK_NULL_HANDLE;
@@ -5488,9 +5648,9 @@ void main()
                         return TextureView(t, f.swizzle);
                     }
                     s_hitch.textureBytes += size + mipSize;
-                    EnsureShadow(base, size);
+                    EnsureShadow(base, size, kShadowTexture);
                     if (mipSize)
-                        EnsureShadow(mipBase, mipSize);
+                        EnsureShadow(mipBase, mipSize, kShadowTexture);
                     uint32_t outBpbLog2 = fi.convert == 0 ? fi.bpbLog2 : 2;
                     // (Android port: a decoded BC block is 4 rows of 4 RGBA8 texels.)
                     const bool decode = fi.convert >= 5;
@@ -7074,10 +7234,10 @@ void main()
         void DestroyLowImage(LowImage& low)
         {
             for (auto& [swizzle, view] : low.views)
-                vkDestroyImageView(s_dev, view, nullptr);
+                DestroyView(s_dev, view, nullptr);
             low.views.clear();
             if (low.storeView)
-                vkDestroyImageView(s_dev, low.storeView, nullptr);
+                DestroyView(s_dev, low.storeView, nullptr);
             low.storeView = low.plainView = VK_NULL_HANDLE;
             if (low.image.image)
                 DestroyImage(low.image);
@@ -7663,7 +7823,7 @@ void main()
         void DestroyHdrViews(std::unordered_map<uint32_t, VkImageView>& views)
         {
             for (auto& [key, view] : views)
-                vkDestroyImageView(s_dev, view, nullptr);
+                DestroyView(s_dev, view, nullptr);
             views.clear();
         }
 
@@ -7681,7 +7841,7 @@ void main()
             if (s_frontFloat.image)
             {
                 video::ReleaseFrontImage(s_frontFloat.image);
-                video::WaitGpuIdle();
+                DrainRecorder(); video::WaitGpuIdle();
                 DestroyHdrViews(s_frontFloatViews);
                 DestroyImage(s_frontFloat);
             }
@@ -8071,7 +8231,7 @@ void main()
                 }
                 // Shadow mode: pages the resolve covers only in part keep
                 // the CPU's latest data around it.
-                EnsureShadow(rangeBase, rangeBytes);
+                EnsureShadow(rangeBase, rangeBytes, kShadowResolve);
                 if (destInfo.copy_dest_array)
                     LogOnce(0x200, "resolve to a 3D/array destination is not implemented (copying slice 0)");
                 if (!ResolveFormatSupported(format))
@@ -9115,7 +9275,7 @@ void main()
             {
                 // (Commands in flight may still bind it, as a stand-in too.)
                 Flush();
-                video::WaitGpuIdle();
+                DrainRecorder(); video::WaitGpuIdle();
                 vkDestroyBuffer(s_dev, s_scaled.pool, nullptr);
                 vkFreeMemory(s_dev, s_scaled.poolMemory, nullptr);
                 s_scaled.pool = VK_NULL_HANDLE;
@@ -9419,7 +9579,7 @@ void main()
             Flush();
             if (front.image)
                 video::ReleaseFrontImage(front.image);
-            video::WaitGpuIdle();
+            DrainRecorder(); video::WaitGpuIdle();
             DestroyImage(front);
             width = height = 0;
         }
@@ -9942,6 +10102,14 @@ void main()
             {
                 const char* v = std::getenv("NFSMW_SERIAL_PIPELINES");
                 s_serialPipelines = v ? v[0] == '1' : DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY;
+                const char* defer = std::getenv("NFSMW_DEFER_CMD");
+                s_deferCmd = defer ? defer[0] == '1' : DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY;
+                if (s_deferCmd)
+                {
+                    // (Started before anything is recorded: Initialize itself submits and waits.)
+                    std::thread(RecorderThread).detach();
+                    fprintf(stderr, "[renderer] Vulkan commands recorded and submitted on their own thread (NFSMW_DEFER_CMD=0: on the command processor)\n");
+                }
 #ifdef __ANDROID__
                 // (Every phone GPU: Adreno lost the device on the menu's shaders too, a loop that never ended.)
                 gpu::SetStructuredLoopsDefault(true);
@@ -10218,14 +10386,14 @@ void main()
             if (t.scaled)
                 ReleaseHeldPages(&t, t.guestStart, t.guestSize);
             for (auto& [swizzle, view] : t.views)
-                vkDestroyImageView(s_dev, view, nullptr);
+                DestroyView(s_dev, view, nullptr);
             t.views.clear();
             for (uint32_t layer = 1; layer < 6; layer++)  // ([0] is storeView)
                 if (t.storeViews[layer])
-                    vkDestroyImageView(s_dev, t.storeViews[layer], nullptr);
+                    DestroyView(s_dev, t.storeViews[layer], nullptr);
             std::fill(std::begin(t.storeViews), std::end(t.storeViews), VK_NULL_HANDLE);
             if (t.storeView)
-                vkDestroyImageView(s_dev, t.storeView, nullptr);
+                DestroyView(s_dev, t.storeView, nullptr);
             t.storeView = VK_NULL_HANDLE;
             DestroyImage(t.image);
         }
@@ -10618,7 +10786,8 @@ void main()
             if (!unfiltered.empty())
                 fprintf(stderr, "[renderer] texture formats without linear filtering here:%s\n", unfiltered.c_str());
         }
-        s_pushDescriptorSet = pushfb::Push();  // (the extension, or ordinary sets: push_fallback.h)
+        dcr::g_push = pushfb::Push();  // (the extension, or ordinary sets: push_fallback.h)
+        s_pushDescriptorSet = dcr::g_push ? &dcr::PushDescriptorSet : nullptr;  // (recorded when deferring)
         if (!s_pushDescriptorSet)
         {
             fprintf(stderr, "[renderer] VK_KHR_push_descriptor is missing; rendering disabled\n");
@@ -11443,6 +11612,23 @@ void main()
         }
         if (useIndices)
             vertexCount = directIndices ? count : uint32_t(indices.size());
+        // NFSMW_DEBUG_TRUNC_VS=<hex hash>[,...] (measurement): those vertex shaders' draws keep their first
+        // triangle only (the GPU's cost per draw apart from its cost per vertex).
+        {
+            static const std::vector<uint64_t> trunc = [] {
+                std::vector<uint64_t> out;
+                if (const char* v = std::getenv("NFSMW_DEBUG_TRUNC_VS"))
+                    for (const char* p = v; *p;)
+                    {
+                        char* end = nullptr;
+                        out.push_back(std::strtoull(p, &end, 16));
+                        p = (end && *end == ',') ? end + 1 : (end && *end ? end : p + std::strlen(p));
+                    }
+                return out;
+            }();
+            if (!trunc.empty() && vertexCount > 3 && std::find(trunc.begin(), trunc.end(), s_vs->hash) != trunc.end())
+                vertexCount = 3;
+        }
         // 16-bit indices when 0xFFFF means what the pipeline says: restart
         // with the guest's reset index 0xFFFF, or no restart and no 0xFFFF
         // index (Metal can't turn primitive restart off).
@@ -11630,22 +11816,25 @@ void main()
                             narrow(r, constant);
                         if (r.size == 0 || std::any_of(copies, copies + copyCount, [&](const Range& c) { return c.base == r.base && c.size == r.size; }))
                             continue;
+                        const bool snapStatic = s_shadowMode &&
+                            (s_snapStaticMode == 1 || (s_snapStaticMode == 2 && s_frame / 120 % 2 == 1));
                         if (g_eagerWrites && r.size <= kSnapshotMax && copyCount < 4 &&
-                            !writewatch::GpuWritePending(r.base, r.size) && !writewatch::AnyGpuOwned(r.base, r.size))
+                            !writewatch::GpuWritePending(r.base, r.size) && !writewatch::AnyGpuOwned(r.base, r.size) &&
+                            !(snapStatic && StaticSmallRange(r.base, r.size) && (s_snapStaticSkipped++, s_snapStaticBytes += r.size, true)))
                         {
                             copies[copyCount++] = r;
                             copyBytes += (r.size + 255) & ~255u;
                         }
                         else
                         {
-                            EnsureShadow(r.base, r.size);
+                            EnsureShadow(r.base, r.size, kShadowVertices);
                             GuardGpu(r.base, r.size, false, "vertices");
                         }
                     }
             // Indices the shader fetches itself.
             if (pc.indexAddress)
             {
-                EnsureShadow(pc.indexAddress, count << (src.is32 ? 2 : 1));
+                EnsureShadow(pc.indexAddress, count << (src.is32 ? 2 : 1), kShadowIndices);
                 GuardGpu(pc.indexAddress, count << (src.is32 ? 2 : 1), false, "indices");
             }
         }
@@ -12043,6 +12232,40 @@ void main()
         {
             PassInfo& pi = s_passInfos.back();
             pi.vertices += vertexCount;
+            // The vertices the GPU may shade: the index range and the distinct indices (profiled frames only).
+            if (src.indexed && count)
+            {
+                uint32_t lo = ~0u, hi = 0;
+                for (uint32_t i = 0; i < count; i++)
+                {
+                    const uint32_t v = src.Get(i);
+                    if (restartEnabled && v == resetIndex)
+                        continue;
+                    lo = std::min(lo, v);
+                    hi = std::max(hi, v);
+                }
+                if (lo <= hi && hi - lo < (1u << 22))
+                {
+                    static std::vector<uint8_t> seen;
+                    seen.assign(size_t(hi - lo) + 1, 0);
+                    uint64_t distinct = 0;
+                    for (uint32_t i = 0; i < count; i++)
+                    {
+                        const uint32_t v = src.Get(i);
+                        if ((restartEnabled && v == resetIndex) || seen[v - lo])
+                            continue;
+                        seen[v - lo] = 1;
+                        distinct++;
+                    }
+                    pi.range += uint64_t(hi - lo) + 1;
+                    pi.unique += distinct;
+                }
+            }
+            else
+            {
+                pi.range += vertexCount;
+                pi.unique += vertexCount;
+            }
             if (pi.draws++ < 3)
                 pi.desc += std::format(" [vs_{:016x} ps_{:016x} n{}]", s_vs->hash, s_ps->hash, vertexCount);
         }
@@ -12930,7 +13153,7 @@ void main()
                     bound.textures[i].imageLayout == writes[i].pImageInfo->imageLayout;
             if (!same)
             {
-                s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 1, writeCount, writes);
+                dcr::PushCached(&pushfb::PushCached, s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 1, writeCount, writes);
                 bound.textureLayout = layout.pipeline;
                 bound.textureCount = writeCount;
                 for (uint32_t i = 0; i < writeCount; i++)
@@ -13049,6 +13272,15 @@ void main()
             s_submitAfterDraw = false;
             SubmitRecorded(8);
         }
+    }
+
+    void WaitFrontSubmitted()
+    {
+        if (!s_deferCmd)
+            return;
+        std::unique_lock lock(s_recMutex);
+        const uint64_t want = s_recFront;
+        s_recDoneCv.wait(lock, [want] { return s_recDone >= want || s_recJobs.empty(); });
     }
 
     void Submit()
@@ -13423,7 +13655,7 @@ void main()
             s_scaled.untiledBytes += uint64_t(outW) * outH * 4;
         }
         else
-            EnsureShadow(pc.base, frontBytes);
+            EnsureShadow(pc.base, frontBytes, kShadowFront);
         EndPass();
         Begin();
         FullBarrier();  // after earlier work, including the presenter's last read
@@ -13484,7 +13716,7 @@ void main()
                     {
                         Flush();
                         video::ReleaseFrontImage(s_frontFloat.image);
-                        video::WaitGpuIdle();
+                        DrainRecorder(); video::WaitGpuIdle();
                         DestroyHdrViews(s_frontFloatViews);
                         DestroyImage(s_frontFloat);
                     }
@@ -13536,7 +13768,14 @@ void main()
         if (s_black.on)
             RecordBlackProbe(front, outW, outH);
 #endif
+        const uint64_t frontSubmission = s_submissionCounter;
         SubmitRecorded(7);  // the presenter's blit comes later in queue order
+        if (s_deferCmd)
+        {
+            // (The presenter waits for it before its submit: WaitFrontSubmitted.)
+            std::lock_guard lock(s_recMutex);
+            s_recFront = frontSubmission;
+        }
         video::SubmitFrontImage(front.image, outW, outH, width, height, between, shift, target, floatImage, floatView);
 #ifdef SB_GAME_CARBON
         if (floatView && !b)
@@ -13687,6 +13926,27 @@ void main()
 
     void OnSwap(uint64_t frame)
     {
+        if (pushfb::CacheAlternates())
+            pushfb::SetCacheWindow(frame / 120 % 2 == 1);
+        {
+            static const bool logLatency = std::getenv("NFSMW_LOG_LATENCY") != nullptr;
+            if (logLatency && frame % 600 == 0)
+            {
+                static const char* const kNames[kShadowUses] = { "other", "textures", "resolves", "vertices", "indices", "front buffer" };
+                std::string text;
+                for (int i = 0; i < kShadowUses; i++)
+                    if (s_shadowWaitCount[i])
+                        text += std::format(" | {}: {} waits, {:.1f} ms, {} KB", kNames[i], s_shadowWaitCount[i], s_shadowWaitMs[i],
+                            s_shadowWaitBytes[i] >> 10);
+                fprintf(stderr, "[shadow] waits in the last 600 frames by use:%s\n", text.empty() ? " none" : text.c_str());
+                for (int i = 0; i < kShadowUses; i++)
+                {
+                    s_shadowWaitMs[i] = 0;
+                    s_shadowWaitCount[i] = 0;
+                    s_shadowWaitBytes[i] = 0;
+                }
+            }
+        }
         HfrDrawMatchSwap(frame);  // DIAG (v0.1.5 HFR scoping)
         if (s_vk)
             ApplyLiveSettings();
@@ -13900,9 +14160,9 @@ void main()
             between += gap;
             if (ts[1] > ts[0])
                 lastEnd = ts[1];
-            fprintf(stderr, "[profile] %8.1f us  %4u draws  (+%7.1f us before: %u resolves, %u uploads, %u submits, %llu KB synced) %llu vertices  %s\n",
+            fprintf(stderr, "[profile] %8.1f us  %4u draws  (+%7.1f us before: %u resolves, %u uploads, %u submits, %llu KB synced) %llu vertices (range %llu, distinct %llu)  %s\n",
                 us, pi.draws, gap, pi.resolves, pi.uploads, pi.submits, (unsigned long long)pi.shadowKB, (unsigned long long)pi.vertices,
-                pi.desc.c_str());
+                (unsigned long long)pi.range, (unsigned long long)pi.unique, pi.desc.c_str());
         }
         fprintf(stderr, "[profile] total %.1f us in passes, %.1f us between them\n", total, between);
         if (s_profileEvery > 0)
@@ -13939,6 +14199,7 @@ void main()
             s_compileStopping = true;
         }
         s_compileCv.notify_all();
+        DrainRecorder();
         SavePipelineCache();
     }
 
@@ -14147,6 +14408,8 @@ void main()
         s_stats.shaderCacheHits = s_shaderCacheHits.load(std::memory_order_relaxed);
         s_stats.gpuBusyUs = s_gpuBusyUs.load();
         s_stats.gpuExecUs = s_gpuExecNs.load() / 1000;
+        s_stats.staticRanges = s_snapStaticSkipped;
+        s_stats.staticBytes = s_snapStaticBytes;
         return s_stats;
     }
 }
