@@ -76,7 +76,8 @@ namespace port
         // The game's own options: indexes into the menu's lists. Connected with the game's code
         // (game/carbon/graphics_options.cpp, applied at once): the motion blur, the world's detail (the smallest
         // object the main view still draws), the cars' reflection cube (faces drawn a frame), the road's
-        // reflection and the rear-view mirror. Not yet: shadows, bloom, particles (chosen and saved only).
+        // reflection. Not yet: shadows, bloom, particles (chosen and saved only). The rear-view mirror is always off
+        // (graphics_options.cpp; the owner's call of 2026-11-25): no setting.
         int gameShadows = 2, gameReflections = 2, gameMotionBlur = 1, gameBloom = 1, gameParticles = 2;
         int gameWorldDetail = 3;      // 0 very low, 1 low, 2 medium, 3 the game's (kWorldDetailPixels)
         int gameCarReflections = 3;   // 0 a face every 2 frames, 1 a face a frame, 2 two faces a frame, 3 all six (the game's)
@@ -86,9 +87,9 @@ namespace port
         bool gameCarReflectionsConsole = true;
         bool carReflectionsConsoleApplied = false;  // installs from before: turned on once
         bool gameRoadReflection = true;
-        bool gameMirror = true;
         bool lowEndDetailApplied = false; // the low-end mode's one-time choice of these (LowEndDetailDefaults)
         bool lowEndSmallMaliApplied = false;  // the same, once more on 1-2 core Malis (the cars' cube at a face a frame)
+        bool lowEndSmallMali2Applied = false;  // and again (the road's reflection off, the cube a face every 2 frames)
         // System.
         int logCapMb = 8;           // the log is cut at this size
         int logsKept = 10;          // older sessions' logs deleted

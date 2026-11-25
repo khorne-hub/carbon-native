@@ -882,6 +882,13 @@ namespace ui
             ImGui_ImplSDL3_ProcessEvent(&e);
     }
 
+    int FingersDown()
+    {
+        return ScreenClear(SDL_GetTicksNS()) ? 0 : int(s_touches.down.size());
+    }
+
+    int FingersThisTouch() { return s_touches.landed; }
+
     void Tick()
     {
         s_pollAt = SDL_GetTicksNS();

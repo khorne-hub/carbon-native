@@ -16,6 +16,8 @@ namespace video
 {
     // Any thread, lock-free: 60 or 30.
     int FrameRate();
+    // Development (Android's poke.txt, "set rate 30|60|0"): the rate forced over the setting's and Auto's; 0 lets go.
+    void SetFrameRateOverride(int fps);
     // The command processor, every 30 swaps: those swaps' game time and
     // per-frame costs. Drives Auto while Frame Rate is Auto.
     void NoteFrameCosts(const FrameSample& sample);

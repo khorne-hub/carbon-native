@@ -74,6 +74,8 @@ namespace port::touch
             uint64_t downAt = 0; // when the finger landed (a quick tap is held a moment: MinHold)
             uint16_t pressBits = 0;  // what it presses, decided as the finger lands (Bits)
             bool slid = false;       // pressed by a finger that landed on another control and slid onto it
+            bool tapOnly = false;    // a menu's button: it acts as the finger lets go, if it hasn't slid (TapOnly)
+            float x0 = 0, y0 = 0;    // where that finger landed
         };
 
         // Defaults. The game's own controls are to be checked with it (phase 2):
@@ -166,6 +168,8 @@ namespace port::touch
         int s_selected = -1;
         SDL_FingerID s_dragFinger = 0;
         float s_dragDX = 0, s_dragDY = 0;
+        bool s_dragArmed = false;    // picked, not moved yet: it moves once the finger is past the slop
+        float s_dragX0 = 0, s_dragY0 = 0;
         ImVec2 s_barA, s_barB;       // the toolbar's rectangle (last frame)
         bool s_barBottom = false, s_profilesRow = false;
         std::vector<std::string> s_profileList;
@@ -207,6 +211,8 @@ namespace port::touch
         int s_hudSel = -1;            // the part picked in the editor
         SDL_FingerID s_hudFinger = 0, s_hudPinch = 0;
         float s_hudLastX = 0, s_hudLastY = 0, s_hudPinchD0 = 0, s_hudPinchK0 = 1;
+        bool s_hudArmed = false;     // a part picked, not moved yet (past the slop it moves)
+        float s_hudX0 = 0, s_hudY0 = 0;
         uint64_t s_hudChangedMs = 0;  // a part moved in the editor then (the game runs a moment to draw it: HudPreviewRuns)
 #if SB_GAME_CARBON
         // The defaults by screen shape (width / height in [lo, hi)): the parts moved off the corners the default
@@ -250,6 +256,7 @@ namespace port::touch
             uint64_t t0 = 0, lastStep = 0;
             bool moved = false, two = false, camera = false;
             float camX = 0, camY = 0;  // the camera: -1..1 (across; up and down, + the finger going down)
+            float far = 0;            // the farthest the finger got from where it landed
         } s_g;
         // Pulses: a button pressed for a moment (the game reads the pad once a frame: at 10 fps a press must last
         // 100+ ms), queued so the same button twice is two presses.
@@ -400,8 +407,8 @@ namespace port::touch
             bool any = false;
             for (const Control& c : s_controls)
             {
-                if (!c.held)
-                    continue;
+                if (!c.held || c.tapOnly)
+                    continue;  // (a menu's button presses nothing until the finger lets go: LetGo)
                 any = true;
                 if (c.kind == Kind::Gas)
                     gas = std::max(gas, c.value);
@@ -510,6 +517,7 @@ namespace port::touch
             }
             if (f != s_g.finger)
                 return;
+            s_g.far = std::max(s_g.far, std::hypot(px - s_g.x0, py - s_g.y0));
             if (s_g.camera)
             {
                 // Across: the camera turns with the finger (a quarter of the screen: all the way); up and down
@@ -537,6 +545,9 @@ namespace port::touch
             static const uint16_t kDirBits[4] = { kUp, kDown, kLeft, kRight };
             QueuePulse(kDirBits[dir]);
             AddMark(px, py, dir);
+            static const char* const kDirName[4] = { "up", "down", "left", "right" };
+            fprintf(stderr, "[touch] menu: a slide steps %s (%.1f dp from where it landed, %llu ms)\n", kDirName[dir],
+                std::hypot(px - s_g.x0, py - s_g.y0) / theme::Dp(), (unsigned long long)(NowMs() - s_g.t0));
             s_g.ax = px;
             s_g.ay = py;
             s_g.moved = true;
@@ -551,8 +562,14 @@ namespace port::touch
             }
             if (f != s_g.finger)
                 return;
-            const bool tap = !s_g.moved && !s_g.two && NowMs() - s_g.t0 < 450 &&
-                std::hypot(px - s_g.x0, py - s_g.y0) < StepDistance() * 0.6f;
+            // A tap is A only if it is clean, as in our menus (theme::TouchSlop, 8 dp): before (2026-11-25) a short
+            // stroke up to 0.6 of a step (17 dp on these phones) quickly let go was taken as a tap and accepted.
+            s_g.far = std::max(s_g.far, std::hypot(px - s_g.x0, py - s_g.y0));
+            const uint64_t held = NowMs() - s_g.t0;
+            const bool tap = !s_g.moved && !s_g.two && held < 600 && s_g.far <= theme::TouchSlop();
+            if (ActiveLayer() == kMenu && !PadStyle())
+                fprintf(stderr, "[touch] menu: let go %s (moved %.1f dp, %llu ms%s%s)\n", tap ? "-> A" : "(no A)", s_g.far / theme::Dp(),
+                    (unsigned long long)held, s_g.moved ? ", it stepped" : "", s_g.two ? ", two fingers" : "");
             if (tap && ActiveLayer() == kMenu && !PadStyle())
             {
                 QueuePulse(kA);
@@ -571,11 +588,28 @@ namespace port::touch
 
         bool IsSpeedbreaker(const Control& c) { return !std::strcmp(c.id, "speedbreaker") && ActiveLayer() == kRace; }
 
+        // The menus' buttons (racing style: BACK, MORE and its buttons; PAUSE in the game's pause menu) act on a clean
+        // tap, as the finger lets go: a slide that sets off on one (BACK sits where a thumb starts a stroke) moves the
+        // menu instead (the gestures), and pressed nothing. Before (2026-11-25) they pressed as the finger landed. The
+        // race's controls, and the controller-style D-pad and buttons, still press as the finger lands.
+        bool TapOnly(const Control& c)
+        {
+            return c.kind == Kind::Button && !s_editing && ActiveLayer() == kMenu && (c.style == kRacingStyle || !std::strcmp(c.id, "pause"));
+        }
+
         void Press(Control& c, SDL_FingerID f, float px, float py)
         {
             c.finger = f;
             c.held = true;
             c.downAt = SDL_GetTicks();
+            c.tapOnly = TapOnly(c);
+            if (c.tapOnly)
+            {
+                c.pressBits = 0;
+                c.x0 = px;
+                c.y0 = py;
+                return;
+            }
             c.pressBits = Bits(c);
             if (IsSpeedbreaker(c))
             {
@@ -625,6 +659,21 @@ namespace port::touch
         // another control, it stays where it was left), the steering.
         void MoveOn(Control& c, SDL_FingerID f, float px, float py)  // s_mutex held
         {
+            if (c.tapOnly)
+            {
+                if (std::hypot(px - c.x0, py - c.y0) <= theme::TouchSlop())
+                    return;
+                fprintf(stderr, "[touch] menu: %s not pressed (the finger slid: it moves the menu)\n", c.id);
+                c.tapOnly = false;
+                c.held = false;
+                c.finger = 0;
+                if (!s_g.finger)
+                {
+                    GestureDown(f, c.x0, c.y0);
+                    GestureMove(f, px, py);
+                }
+                return;
+            }
             if ((c.kind == Kind::Gas || c.kind == Kind::Brake) && Lever() && !Hit(c, px, py, 0.15f))
                 return;
             if (c.kind == Kind::Gas || c.kind == Kind::Brake)
@@ -654,6 +703,26 @@ namespace port::touch
             // sooner than kMinHoldMs stays pressed until then.
             const uint64_t kMinHoldMs = PressMs(160);
             const uint64_t now = SDL_GetTicks();
+            if (c.tapOnly)
+            {
+                c.tapOnly = false;
+                c.held = false;
+                c.finger = 0;
+                fprintf(stderr, "[touch] menu: %s (a clean tap, %llu ms)\n", c.id, (unsigned long long)(now - c.downAt));
+                if (!std::strcmp(c.id, "more"))
+                {
+                    s_moreOpen = !s_moreOpen;
+                    if (P().haptics)
+                        jni::Vibrate(12);
+                }
+                else if (const uint16_t bits = Bits(c))
+                    QueuePulse(bits);
+                else if (!std::strcmp(c.id, "mrt") || !std::strcmp(c.id, "mlt"))
+                    QueuePulse(0, c.id[1] == 'r' ? 1.0f : 0.0f, c.id[1] == 'l' ? 1.0f : 0.0f);
+                if (c.extra)
+                    s_moreOpen = false;  // one of MORE's buttons pressed: they fold away again
+                return;
+            }
             if (c.kind == Kind::Button && (c.bits || c.gasToo) && now - c.downAt < kMinHoldMs && s_pulses.size() < 16)
                 s_pulses.push_back({ c.pressBits, c.gasToo ? 1.0f : 0.0f, 0.0f, now, c.downAt + kMinHoldMs });
             c.held = false;
@@ -929,8 +998,9 @@ namespace port::touch
                 if (best >= 0)
                 {
                     s_hudFinger = id;
-                    s_hudLastX = px;
-                    s_hudLastY = py;
+                    s_hudLastX = s_hudX0 = px;
+                    s_hudLastY = s_hudY0 = py;
+                    s_hudArmed = true;
                 }
                 return true;
             }
@@ -949,6 +1019,14 @@ namespace port::touch
                 }
                 if (id == s_hudFinger)
                 {
+                    if (s_hudArmed && !s_hudPinch)
+                    {
+                        if (std::hypot(px - s_hudX0, py - s_hudY0) <= theme::TouchSlop())
+                            return true;
+                        s_hudArmed = false;  // from here, without a jump
+                        s_hudLastX = px;
+                        s_hudLastY = py;
+                    }
                     if (!s_hudPinch)
                     {
                         HudPlace at = s_hud[s_hudSel];
@@ -1072,6 +1150,9 @@ namespace port::touch
                         s_dragFinger = e.tfinger.fingerID;
                         s_dragDX = s_controls[i].x * W() - px;
                         s_dragDY = s_controls[i].y * H() - py;
+                        s_dragArmed = true;
+                        s_dragX0 = px;
+                        s_dragY0 = py;
                         return true;
                     }
                 s_selected = -1;
@@ -1080,6 +1161,14 @@ namespace port::touch
             if (e.type == SDL_EVENT_FINGER_MOTION && s_dragFinger == e.tfinger.fingerID && s_selected >= 0)
             {
                 Control& c = s_controls[s_selected];
+                if (s_dragArmed)
+                {
+                    if (std::hypot(px - s_dragX0, py - s_dragY0) <= theme::TouchSlop())
+                        return true;
+                    s_dragArmed = false;  // from here, without a jump
+                    s_dragDX = c.x * W() - px;
+                    s_dragDY = c.y * H() - py;
+                }
                 c.x = std::clamp((px + s_dragDX) / W(), 0.02f, 0.98f);
                 c.y = std::clamp((py + s_dragDY) / H(), 0.03f, 0.97f);
                 return true;
@@ -2249,6 +2338,8 @@ namespace port::touch
         }
         else
         {
+            if (e.type == SDL_EVENT_FINGER_CANCELED && first)
+                first->tapOnly = false;  // (the system took the touch)
             if (slid)
                 LetGo(*slid, f);
             if (first)

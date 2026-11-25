@@ -77,6 +77,20 @@ namespace port
             SavePrefs();
             fprintf(stderr, "[port] low-end mode on a 1-2 core Mali: the cars' reflections %d (once)\n", P().gameCarReflections);
         }
+        if (s_lowEndChosen && !P().lowEndSmallMali2Applied && SmallMali())
+        {
+            // Once more there (MALI.md round 8, Moto g06 on battery, A/B windows within one run): the road's
+            // reflection off and the cars' cube a face every 2 frames. At the Auto 3D resolution (25 %) the road's
+            // reflection is a 160x90 picture blurred twice: parked side by side it can't be told apart, and it cost
+            // 0.7-1 ms of the GPU a frame in the city and ~3 ms racing (its pass, its two blurs, their clears) and
+            // 40-200 draws; the cube's face, 0.8-1.4 ms and ~50 draws. The player can turn them back on.
+            P().gameRoadReflection = false;
+            P().gameCarReflections = std::min(P().gameCarReflections, 0);
+            P().lowEndSmallMali2Applied = true;
+            SavePrefs();
+            fprintf(stderr, "[port] low-end mode on a 1-2 core Mali: the road's reflection off, the cars' reflections %d (once)\n",
+                P().gameCarReflections);
+        }
         // The cars' reflection cube is thinned in the game now (Settings > Graphics, game/carbon/graphics_options.cpp:
         // the faces left out are not drawn at all); the renderer's own throttle (it drew them and skipped their
         // copies) stays off unless env.txt asks for it.
@@ -244,9 +258,11 @@ namespace port
             else if (k == "game_car_reflections_console") p.gameCarReflectionsConsole = i != 0;
             else if (k == "car_reflections_console_applied") p.carReflectionsConsoleApplied = i != 0;
             else if (k == "game_road_reflection") p.gameRoadReflection = i != 0;
-            else if (k == "game_mirror") p.gameMirror = i != 0;
+            // (game_mirror, from before 2026-11-25: the rear-view mirror is always off now; the key is ignored and no
+            // longer written)
             else if (k == "low_end_detail_applied") p.lowEndDetailApplied = i != 0;
             else if (k == "low_end_small_mali_applied") p.lowEndSmallMaliApplied = i != 0;
+            else if (k == "low_end_small_mali2_applied") p.lowEndSmallMali2Applied = i != 0;
             else if (k.rfind("pad_", 0) == 0)
             {
                 const int target = std::atoi(k.c_str() + 4);
@@ -302,8 +318,9 @@ namespace port
           << "\ngame_motion_blur=" << p.gameMotionBlur << "\ngame_bloom=" << p.gameBloom << "\ngame_particles=" << p.gameParticles
           << "\ngame_world_detail=" << p.gameWorldDetail << "\ngame_car_reflections=" << p.gameCarReflections
           << "\ngame_car_reflections_console=" << p.gameCarReflectionsConsole << "\ncar_reflections_console_applied=" << p.carReflectionsConsoleApplied
-          << "\ngame_road_reflection=" << p.gameRoadReflection << "\ngame_mirror=" << p.gameMirror
-          << "\nlow_end_detail_applied=" << p.lowEndDetailApplied << "\nlow_end_small_mali_applied=" << p.lowEndSmallMaliApplied << "\n";
+          << "\ngame_road_reflection=" << p.gameRoadReflection
+          << "\nlow_end_detail_applied=" << p.lowEndDetailApplied << "\nlow_end_small_mali_applied=" << p.lowEndSmallMaliApplied
+          << "\nlow_end_small_mali2_applied=" << p.lowEndSmallMali2Applied << "\n";
         for (int t = 0; t < kPadButtons; t++)
             if (p.padMap[t] != t)
                 o << "pad_" << t << "=" << int(p.padMap[t]) << "\n";
