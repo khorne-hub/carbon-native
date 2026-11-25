@@ -101,7 +101,6 @@ namespace gpu::renderer
         uint64_t narrowedRanges;  // HFR M3: large vertex ranges copied or guarded as the draw's vertices only
         uint64_t staticRanges, staticBytes;  // Android: small static vertex ranges read in place, not copied (NFSMW_SNAP_STATIC)
         uint64_t pipelineBinds, constantBinds, textureBinds, pushes, dynamicCopies;  // per-draw state changes recorded
-        uint64_t constantDedups;  // dirty constant uploads skipped: the same values as the last one (NFSMW_CONST_DEDUP)
     };
     Stats GetStats();
     // The scaled data path (internal resolution above 1x), totals so far:
