@@ -221,11 +221,20 @@ namespace port::touch
         //   NITRO and the gas; its two meters (under the gas) above the brake.
         //   Wider (the Moto's 20:9, the Galaxy's 19.5:9, 16:9): the tachometer (under the brake) at 75 % in the gap
         //   between the two pedals, its meters above it.
+        //   Both: the minimap (under the arrows) and its heat meter up to the top left corner, clear of BACK and the
+        //   top row's buttons; the pursuit's icons (above the minimap in the game: under it now; the wingman's
+        //   meter shows there in races) to its right, under the top row.
         constexpr HudDefault kHudDefaults[] = {
             { 1.0f, 1.6f, hud::kTach, 64.0f, -152.0f, 0.75f },
             { 1.0f, 1.6f, hud::kNitro, -63.0f, -73.0f, 1.0f },
+            { 1.0f, 1.6f, hud::kMinimap, 27.0f, -300.0f, 1.0f },
+            { 1.0f, 1.6f, hud::kHeat, 27.0f, -300.0f, 1.0f },
+            { 1.0f, 1.6f, hud::kBusted, 151.0f, 12.0f, 1.0f },
             { 1.6f, 4.0f, hud::kTach, 29.0f, -30.0f, 0.75f },
             { 1.6f, 4.0f, hud::kNitro, 41.0f, -67.0f, 1.0f },
+            { 1.6f, 4.0f, hud::kMinimap, -73.0f, -276.0f, 1.0f },
+            { 1.6f, 4.0f, hud::kHeat, -73.0f, -276.0f, 1.0f },
+            { 1.6f, 4.0f, hud::kBusted, 91.0f, 56.0f, 1.0f },
         };
 #endif
 
@@ -794,15 +803,11 @@ namespace port::touch
         }
 
         // A part changed in the editor: the game draws it so from its next frame (HudPreviewRuns lets it run a moment).
-        // A part the editor sizes (the minimap's roads are drawn by the game's own code at their size: it moves only).
+        // A part the editor sizes: all of them (the minimap's roads too: game/carbon/hud_layout.cpp).
         bool HudSizable(int part)
         {
-#if SB_GAME_CARBON
-            return part != hud::kMinimap;
-#else
             (void)part;
             return true;
-#endif
         }
 
         void HudSet(int part, HudPlace at)
@@ -982,7 +987,15 @@ namespace port::touch
             const FeMap m = HudMap();
             const bool es = P().lang == Lang::Es;
             int shown = 0;
-            for (int p = 0; p < kHudParts; p++)
+            // The picked part last: its brackets and its name over the others' (the minimap's and the heat meter's
+            // names meet).
+            int order[kHudParts];
+            for (int i = 0, n = 0; i < kHudParts; i++)
+                if (i != s_hudSel)
+                    order[n++] = i;
+            if (s_hudSel >= 0 && s_hudSel < kHudParts)
+                order[kHudParts - 1] = s_hudSel;
+            for (const int p : order)
             {
                 ImVec2 a, b;
                 if (!PartRect(st[p], s_hud[p], m, a, b))
