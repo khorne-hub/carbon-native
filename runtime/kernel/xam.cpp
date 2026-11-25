@@ -320,12 +320,85 @@ static std::filesystem::path ContentRoot(const XCONTENT_DATA& data)
     return GetGamePath();
 }
 
+#ifdef __ANDROID__
+#include <fcntl.h>
+#include <sys/stat.h>
+// Android port: saves put back from a PC (for tests, or a player's backup) go into `save_import/` beside `save/` (adb
+// can write there, and the app can read what it writes); the game's process copies them into `save/` here, before the
+// first scan, keeping each file's modification time (the game lists the newest profile first). Written by the app,
+// they are the app's (owner and SELinux categories): files `adb push` puts in `save/` itself the app can read but not
+// write ("Unable to save"), and on Android 15 run-as can't reach the app's external storage to fix them. Done once per
+// import: `save_import.done` (the app's) holds the import folder's time; a new import (a newer folder) runs again.
+static void ImportSaves()
+{
+    std::error_code ec;
+    const std::filesystem::path save = GetSavePath(true);
+    const std::filesystem::path from = save.parent_path() / "save_import", done = save.parent_path() / "save_import.done";
+    struct stat fs{};
+    if (stat(from.c_str(), &fs) != 0 || !S_ISDIR(fs.st_mode))
+        return;
+    const std::string stamp = std::to_string(int64_t(fs.st_mtim.tv_sec)) + "." + std::to_string(int64_t(fs.st_mtim.tv_nsec));
+    {
+        std::ifstream in(done);
+        std::string was;
+        if (in && std::getline(in, was) && was == stamp)
+            return;
+    }
+    uint32_t files = 0, failed = 0;
+    for (auto it = std::filesystem::recursive_directory_iterator(from, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+    {
+        const std::filesystem::path rel = std::filesystem::relative(it->path(), from, ec), to = save / rel;
+        if (it->is_directory(ec))
+        {
+            std::filesystem::create_directories(to, ec);
+            continue;
+        }
+        std::filesystem::create_directories(to.parent_path(), ec);
+        std::filesystem::path tmp = to;
+        tmp += ".importing";
+        std::error_code ce;
+        std::filesystem::remove(tmp, ce);
+        bool ok = std::filesystem::copy_file(it->path(), tmp, std::filesystem::copy_options::overwrite_existing, ce);
+        struct stat st{};
+        if (ok && stat(it->path().c_str(), &st) == 0)
+        {
+            const struct timespec times[2] = { st.st_atim, st.st_mtim };
+            utimensat(AT_FDCWD, tmp.c_str(), times, 0);
+        }
+        if (ok)
+        {
+            std::filesystem::remove(to, ce);  // (one `adb push` left can't be overwritten, but can go: the folder is the app's)
+            std::filesystem::rename(tmp, to, ce);
+            ok = !ce;
+        }
+        files += ok;
+        failed += !ok;
+    }
+    // The folders' times too (the game reads the files', but keep them as they were).
+    for (auto it = std::filesystem::recursive_directory_iterator(from, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+        if (it->is_directory(ec))
+        {
+            struct stat st{};
+            if (stat(it->path().c_str(), &st) == 0)
+            {
+                const struct timespec times[2] = { st.st_atim, st.st_mtim };
+                utimensat(AT_FDCWD, (save / std::filesystem::relative(it->path(), from, ec)).c_str(), times, 0);
+            }
+        }
+    std::ofstream(done) << stamp << "\n";
+    fprintf(stderr, "[xam] saves imported from %s: %u files%s\n", from.c_str(), files, failed ? std::format(", {} FAILED", failed).c_str() : "");
+}
+#endif
+
 static void ScanSavedContent()
 {
     static bool scanned = false;
     if (scanned)
         return;
     scanned = true;
+#ifdef __ANDROID__
+    ImportSaves();
+#endif
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator(GetSavePath(true), ec))
     {

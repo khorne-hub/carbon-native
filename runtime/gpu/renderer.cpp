@@ -834,7 +834,7 @@ namespace gpu::renderer
         uint32_t s_slot = 0;
         uint64_t s_submissionCounter = 1;       // bumps on every submit
 
-        // Texture uploads put ahead of the submission (NFSMW_HOIST_UPLOADS=1, the default; =0 off; =alt only in
+        // Texture uploads put ahead of the submission (NFSMW_HOIST_UPLOADS=1, the default on Android; =0 off; =alt only in
         // odd 120-frame windows). A texture loaded inside an open pass cut it: end the pass, untile and copy, begin
         // it again (a load and a store of the whole target on a tiler). When the HUD shows a new text on the Moto
         // g06 its textures did that ~17 times in its 1280x720 pass: a frame of 18 passes, +14 ms (nfsc-resolves).
@@ -842,9 +842,15 @@ namespace gpu::renderer
         // submission holds, when that changes nothing anything else sees: the texture wasn't looked up before in
         // this submission (no earlier draw sees the new contents) and its guest memory has never been a resolve's
         // destination (what it reads is the CPU's, already in the GPU's copy when the submission goes).
+        // (Android only by default: a cut pass costs a tiler its whole target; elsewhere =1 turns it on.)
         const int s_hoistMode = [] {
             const char* v = std::getenv("NFSMW_HOIST_UPLOADS");
-            return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+#ifdef __ANDROID__
+            const int byDefault = 1;
+#else
+            const int byDefault = 0;
+#endif
+            return !v ? byDefault : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
         }();
         std::atomic<uint64_t> s_hoisted{ 0 };  // loads put ahead ([gpu] line)
         std::vector<uint64_t> s_resolvePages = std::vector<uint64_t>((512u << 20) / 4096 / 64, 0);  // 4 KB pages ever resolved into
