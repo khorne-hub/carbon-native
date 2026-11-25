@@ -794,15 +794,11 @@ namespace port::touch
         }
 
         // A part changed in the editor: the game draws it so from its next frame (HudPreviewRuns lets it run a moment).
-        // A part the editor sizes (the minimap's roads are drawn by the game's own code at their size: it moves only).
+        // A part the editor sizes: all of them (the minimap's roads too: game/carbon/hud_layout.cpp).
         bool HudSizable(int part)
         {
-#if SB_GAME_CARBON
-            return part != hud::kMinimap;
-#else
             (void)part;
             return true;
-#endif
         }
 
         void HudSet(int part, HudPlace at)

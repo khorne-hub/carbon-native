@@ -61,6 +61,7 @@
 extern "C" PPC_FUNC(__imp__sub_822FCBE8);
 extern "C" PPC_FUNC(__imp__sub_82307378);
 extern "C" PPC_FUNC(__imp__sub_82305AB8);
+extern "C" PPC_FUNC(__imp__sub_822F1D30);
 
 namespace
 {
@@ -114,20 +115,26 @@ namespace
 
     constexpr uint32_t kDirty = 0x02000000u;      // FF_Dirty
     constexpr uint32_t kPackageObjects = 0x44;     // a package's top-level objects (FEMinList: vptr, count, head, tail)
-    constexpr uint32_t kMapOrigin = 0x82C7A79C;    // the minimap's roads: where on the screen (sub_822F02E0)
     constexpr uint32_t kMapRenderer = 0x82C6484C;  // the minimap's renderer (RenderObject's 0x4E0C9902 and the roads)
-    // Development: NFSC_HUD_MAPUNIT="ix,iy,rx,ry", the icons' and the roads' units a FE px (1,1,1,1).
-    float MapUnit(int axis)
+    // Development: NFSC_HUD_MAPDIAG=1 logs the minimap renderer's fields and its roads' vertices; NFSC_HUD_ROADS
+    // (a mask: 1 the roads' adds, 2 their flush) and NFSC_HUD_ROADSPACE="ux,uy,cx,cy" (FE px = v * u + c).
+    bool MapDiag() { static const bool on = [] { const char* v = std::getenv("NFSC_HUD_MAPDIAG"); return v && v[0] == '1'; }(); return on; }
+    int RoadsMask()
     {
-        static float u[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+        static const int m = [] { const char* v = std::getenv("NFSC_HUD_ROADS"); return v ? atoi(v) : 1; }();
+        return m;
+    }
+    const float* RoadSpace()
+    {
+        static float u[4] = { 1.0f, 1.0f, 0.0f, 0.0f };
         static bool read = false;
         if (!read)
         {
             read = true;
-            if (const char* v = std::getenv("NFSC_HUD_MAPUNIT"))
+            if (const char* v = std::getenv("NFSC_HUD_ROADSPACE"))
                 sscanf(v, "%f,%f,%f,%f", &u[0], &u[1], &u[2], &u[3]);
         }
-        return u[axis & 3];
+        return u;
     }
     constexpr uint32_t kScreenHalfY = 0x82B74494;  // the renderer's screen centre y (240.0); x is 320
     constexpr int kMaxObjects = 4096;
@@ -188,9 +195,10 @@ namespace
         hash(0x3B1B624Au, kBusted);
         hash(0x2B63BED6u, kBusted);
         hash(0x9F569138u, kBusted);
-        // Not the minimap: its disc, rings and icons (6CD0C4B8, 40CDC515, F2A54430, 00A1A862) move, but its roads
-        // are drawn by the game's own code elsewhere (not a front-end object: they stayed where they were), and
-        // the icons drawn by code (0x572181E6, sub_8235C178) go by 0x82C7A79C.
+        hash(0x6CD0C4B8u, kMinimap);          // the minimap's disc and rings (40CDC515, F2A54430 in it)
+        hash(0x00A1A862u, kMinimap);          // the minimap's icons (68, put on the map by the game's code)
+        // (Its roads and the objects drawn by code, 0x603EEB61, 0x666CDECB, 0x4E0C9902, 0x572181E6: the minimap's
+        // wherever they are: RenderObject.)
     }
 
     // Development: hud_parts.txt beside nfsc-port.ini, lines "<hash in hex, or an object's name> <part key>"
@@ -265,6 +273,7 @@ namespace
     {
         int part;     // -1: not one of ours (still drawn as the game does)
         int tops[4];  // NFSC_HUD_DUMP: it and its ancestors down to depth 3, as indices in s_tops (-1 none)
+        bool box = true;  // its polygons make its part's box (not the minimap's icons: they come and go at its edge)
     };
     struct Top
     {
@@ -346,7 +355,8 @@ namespace
 
     // A part is the object (a group, at any depth: Carbon's HUD has a few groups at the top holding the rest)
     // whose name is in the table, and everything under it; the nearest such object up the tree decides.
-    void MapTree(uint32_t list, int part, const int (&chain)[4], int depth)
+    constexpr uint32_t kMapIcons = 0x00A1A862u;  // the minimap's icons
+    void MapTree(uint32_t list, int part, const int (&chain)[4], int depth, bool box = true)
     {
         uint32_t n = U32(list + 4), o = U32(list + 8);
         for (uint32_t i = 0; i < n && i < 512 && Ptr(o) && s_byObject.size() < kMaxObjects; i++)
@@ -366,9 +376,10 @@ namespace
                 c[depth] = int(s_tops.size());
                 s_tops.push_back({ o, hash, root, depth });
             }
-            s_byObject[o] = { p, { c[0], c[1], c[2], c[3] } };
+            const bool b = box && !(root >= 0 && hash == kMapIcons);
+            s_byObject[o] = { p, { c[0], c[1], c[2], c[3] }, b };
             if (U32(o + 0x18) == 5 && depth < 8)
-                MapTree(o + 0x5C, p, c, depth + 1);
+                MapTree(o + 0x5C, p, c, depth + 1, b);
             o = U32(o + 4);
         }
     }
@@ -483,7 +494,7 @@ namespace
     }
 
     // A part's polygons as drawn: its object's cached render.
-    void AddPolygons(uint32_t object, int part, const int* tops)
+    void AddPolygons(uint32_t object, int part, const int* tops, bool box)
     {
         const uint32_t cached = U32(object + 0x58);
         if (!Ptr(cached))
@@ -509,7 +520,7 @@ namespace
                 const float x = F32(n + 0x10 + v * 16), y = F32(n + 0x14 + v * 16);
                 if (std::isfinite(x) && std::isfinite(y) && std::fabs(x) < 4000.0f && std::fabs(y) < 4000.0f)
                 {
-                    if (part >= 0)
+                    if (part >= 0 && box)
                         s_drawn[part].Add(x, y);
                     for (int k = 0; k < 4; k++)
                         if (tops[k] >= 0 && size_t(tops[k]) < s_topDrawn.size())
@@ -540,6 +551,48 @@ namespace
                     line += std::format(" {:.2f}", F32(n + i * 4));
             }
         }
+        fprintf(stderr, "%s\n", line.c_str());
+    }
+}
+
+namespace
+{
+    // A part's place on a matrix that maps to FE px as v * u + c (row vectors, the translation in row 3): sized about
+    // the part's anchor and moved, as MakeRenderMatrix's parts are.
+    void PlaceMatrix(uint32_t m, int part)
+    {
+        const game::hud::Place& at = s_live[part];
+        const float* sp = RoadSpace();
+        const float k = at.k, ux = sp[0] != 0.0f ? sp[0] : 1.0f, uy = sp[1] != 0.0f ? sp[1] : 1.0f, cx = sp[2], cy = sp[3];
+        const float ax = s_anchorX[part], ay = s_anchorY[part];
+        for (int r = 0; r < 3; r++)
+        {
+            WF32(m + r * 16 + 0, F32(m + r * 16 + 0) * k);
+            WF32(m + r * 16 + 4, F32(m + r * 16 + 4) * k);
+        }
+        const float tx = F32(m + 48), ty = F32(m + 52);
+        WF32(m + 48, (k * (tx * ux + cx - ax) + ax + at.dx - cx) / ux);
+        WF32(m + 52, (k * (ty * uy + cy - ay) + ay + at.dy - cy) / uy);
+    }
+
+    // NFSC_HUD_MAPDIAG: the minimap renderer as the roads draw.
+    void LogMapRenderer(uint32_t r, uint32_t hash, int part)
+    {
+        static uint32_t calls = 0;
+        if (calls++ % 600 >= 3)
+            return;
+        std::string line = std::format("[hud] map {:08X} part {} anchor {:.1f} {:.1f} box {:.1f} {:.1f} {:.1f} {:.1f} r {:08X} +24 {:08X} f28..:", hash,
+            part, part >= 0 ? s_anchorX[part] : 0.0f, part >= 0 ? s_anchorY[part] : 0.0f, part >= 0 ? s_state[part].x0 : 0.0f,
+            part >= 0 ? s_state[part].y0 : 0.0f, part >= 0 ? s_state[part].x1 : 0.0f, part >= 0 ? s_state[part].y1 : 0.0f, r, U32(r + 24));
+        for (int i = 0; i < 13; i++)
+            line += std::format(" {:.3f}", F32(r + 28 + i * 4));
+        line += " m80:";
+        for (int i = 0; i < 16; i++)
+            line += std::format(" {:.3f}", F32(r + 80 + i * 4));
+        line += std::format(" a156 {:.3f} t160 {:08X} w164 {:08X}", F32(r + 156), U32(r + 160), U32(r + 164));
+        const uint32_t w = U32(r + 164);
+        if (Ptr(w))
+            line += std::format(" [{:.1f} {:.1f} {:.1f} {:.1f}]", F32(w + 172), F32(w + 176), F32(w + 180), F32(w + 184));
         fprintf(stderr, "%s\n", line.c_str());
     }
 }
@@ -620,7 +673,18 @@ PPC_FUNC(sub_82307378)
         __imp__sub_82307378(ctx, base);
         return;
     }
-    const int part = info->part;
+    int part = info->part;
+    if (mapCoded || hash0 == 0x572181E6u)
+    {
+        part = game::hud::kMinimap;
+        if (MapDiag())
+        {
+            static std::unordered_set<uint64_t> seen;
+            if (seen.size() < 64 && seen.insert((uint64_t(s_pkg) << 32) | hash0).second)
+                fprintf(stderr, "[hud] map object %08X in package %08X '%s' (the HUD %08X, in its tree: %d)\n", hash0, s_pkg,
+                    Ptr(s_pkg) ? Str(U32(s_pkg + 0xC)).c_str() : "", s_hudPkg, it != s_byObject.end());
+        }
+    }
     if (part < 0 && !Dump())
     {
         __imp__sub_82307378(ctx, base);
@@ -634,62 +698,43 @@ PPC_FUNC(sub_82307378)
         W32(object + 0x1C, flags | kDirty);
     s_curPart = part;
     s_rendersSince++;
-    // The minimap's roads are drawn by the game's own code (RenderObject's special objects, sub_822F1B10 through
-    // sub_822F02E0), from the map's place on the screen at 0x82C7A79C (x, y; FE px): moved with the part while
-    // they draw (the part's size isn't theirs: the editor keeps the minimap at 100 %).
+    // The minimap's roads are drawn by the game's own code, not as front-end polygons: RenderObject's special
+    // objects 0x603EEB61 / 0x666CDECB (sub_822F1B10 -> sub_822F02E0 -> sub_823D61E8 -> sub_822F1D30) add their
+    // quads to the minimap renderer's batch (at 0x82C6484C), each vertex from the world through the renderer's
+    // map rect (+28..+40) and its matrix (+80, sub_82714098 on the CPU); 0x4E0C9902 (sub_822F1CC8) sends the
+    // batch with that matrix copied. The part's place goes on that matrix while they draw.
     const uint32_t hash = U32(object + 0x10);
     const bool coded = hash == 0x603EEB61u || hash == 0x666CDECBu || hash == 0x4E0C9902u || hash == 0x572181E6u;
-    float mapX = 0, mapY = 0;
-    const bool shiftMap = coded && part >= 0 && (s_live[part].dx != 0.0f || s_live[part].dy != 0.0f);
-    // The roads (0x4E0C9902: sub_822F1CC8 draws the minimap renderer's meshes through the matrix at its +80; the
-    // renderer at 0x82C6484C): that matrix's translation moved with the part too.
+    const bool roadsAdd = hash == 0x603EEB61u || hash == 0x666CDECBu, roadsFlush = hash == 0x4E0C9902u;
     uint32_t roads = 0;
-    float roadX = 0, roadY = 0;
-    if (hash == 0x4E0C9902u)
+    float saved[16];
+    if ((roadsAdd || roadsFlush) && part >= 0)
     {
         const uint32_t r = U32(kMapRenderer);
         if (Ptr(r))
         {
-            static int logged = 0;
-            if (Dump() && logged++ < 3)
-            {
-                std::string line = "[hud] the minimap's roads' matrix:";
-                for (int i = 0; i < 20; i++)
-                    line += std::format(" {:.3f}", F32(r + 80 + i * 4));
-                fprintf(stderr, "%s\n", line.c_str());
-            }
-            if (shiftMap)
+            if (MapDiag())
+                LogMapRenderer(r, hash, part);
+            const game::hud::Place& at = s_live[part];
+            if ((at.dx != 0.0f || at.dy != 0.0f || at.k != 1.0f) && (RoadsMask() & (roadsAdd ? 1 : 2)))
             {
                 roads = r + 80;
-                roadX = F32(roads + 48), roadY = F32(roads + 52);
-                WF32(roads + 48, roadX + s_live[part].dx * MapUnit(2));
-                WF32(roads + 52, roadY + s_live[part].dy * MapUnit(3));
+                for (int i = 0; i < 16; i++)
+                    saved[i] = F32(roads + i * 4);
+                PlaceMatrix(roads, part);
             }
         }
     }
-    if (shiftMap && !roads)
-    {
-        mapX = F32(kMapOrigin), mapY = F32(kMapOrigin + 4);
-        WF32(kMapOrigin, mapX + s_live[part].dx * MapUnit(0));
-        WF32(kMapOrigin + 4, mapY + s_live[part].dy * MapUnit(1));
-    }
     __imp__sub_82307378(ctx, base);
     if (roads)
-    {
-        WF32(roads + 48, roadX);
-        WF32(roads + 52, roadY);
-    }
-    else if (shiftMap)
-    {
-        WF32(kMapOrigin, mapX);
-        WF32(kMapOrigin + 4, mapY);
-    }
+        for (int i = 0; i < 16; i++)
+            WF32(roads + i * 4, saved[i]);
     s_curPart = -1;
     if (dirty)
         W32(object + 0x1C, U32(object + 0x1C) & ~kDirty);
     // (Hidden by the game: flags 8 or 4, nothing drawn; the code-drawn ones have no polygons of ours.)
     if (!(flags & 0xC) && !coded)
-        AddPolygons(object, part, info->tops);
+        AddPolygons(object, part, info->tops, info->box);
     DumpRender(object, part);
 }
 
@@ -717,6 +762,26 @@ PPC_FUNC(sub_82305AB8)
     }
     WF32(matrix + 48, (F32(matrix + 48) - ax) * k + ax + at.dx);
     WF32(matrix + 52, (F32(matrix + 52) - ay) * k + ay + at.dy);
+}
+
+// The minimap's roads: a quad onto the minimap renderer's batch (r3 the renderer, r4 the quad: four vertices of
+// 16 bytes, written here from the world through the renderer's map rect and matrix). NFSC_HUD_MAPDIAG logs some.
+PPC_FUNC(sub_822F1D30)
+{
+    const uint32_t quad = ctx.r4.u32;
+    __imp__sub_822F1D30(ctx, base);
+    if (!MapDiag() || !Ptr(quad))
+        return;
+    static uint32_t calls = 0;
+    if (calls++ % 3000 >= 2)
+        return;
+    std::string line = "[hud] road quad:";
+    for (int v = 0; v < 4; v++)
+        line += std::format(" ({:.2f} {:.2f} {:.2f} {:.2f})", F32(quad + v * 16), F32(quad + v * 16 + 4), F32(quad + v * 16 + 8), F32(quad + v * 16 + 12));
+    line += " uv";
+    for (int i = 0; i < 8; i++)
+        line += std::format(" {:.3f}", F32(quad + 64 + i * 4));
+    fprintf(stderr, "%s\n", line.c_str());
 }
 
 namespace game::hud
