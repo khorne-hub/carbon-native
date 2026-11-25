@@ -7,6 +7,7 @@
 
 #include <SDL3/SDL.h>
 #include <imgui_internal.h>
+#include <ui/ui.h>
 
 #include <algorithm>
 #include <cmath>
@@ -29,49 +30,116 @@ namespace port::theme
 
         bool NavLeft() { return ImGui::IsKeyPressed(ImGuiKey_GamepadDpadLeft) || ImGui::IsKeyPressed(ImGuiKey_LeftArrow) || ImGui::IsKeyPressed(ImGuiKey_GamepadLStickLeft); }
 
-        // A finger that moved before letting go was scrolling the list, not choosing: the row it lands on (the list
-        // scrolls under it, so the finger stays on the same row) must not change. Before, dragging the Graphics list
-        // by its Aspect Ratio row switched it to 16:9 with bars, and a slider took the finger's place.
-        bool Moved()
+        // --- A finger in our menus (SDL makes the first finger the mouse) ---------------------------------
+        // Android's own rules for lists and buttons: only a clean tap acts - the finger let go within the touch slop
+        // (8 dp) of where it landed, nothing scrolled under it, no other finger came down, and the list wasn't
+        // gliding as it landed (that touch only stops it). Past the slop the gesture is decided once: clearly
+        // sideways is a slider's (when it set off on its bar), anything else moves the list. Before (2026-11-25), a
+        // diagonal stroke over a slider's bar moved it, a tap on a gliding list didn't stop it and pressed the row
+        // that slid under the finger, and the slop was 10 pixels (5.7 dp on these phones).
+        struct Press
         {
-            const ImGuiIO& io = ImGui::GetIO();
-            const float slop = 10.0f * S();
-            return io.MouseDragMaxDistanceSqr[0] > slop * slop;
-        }
-        // The settings list as the finger pressed (NoteList): gliding then, scrolled since.
-        bool s_listDragging = false, s_glideAtPress = false, s_scrolledThisPress = false;
-        float s_listVel = 0.0f;
+            bool on = false;         // a press of the pointer this frame (down, or let go this frame)
+            bool fresh = false;      // it began this frame
+            bool touch = false;      // a finger's (not a mouse's)
+            double at = -1.0;        // when it landed (ImGui's time)
+            ImVec2 from{};           // where it landed
+            float far = 0.0f;        // the farthest it got from there (points)
+            int axis = 0;            // 0 not yet, 1 sideways, 2 up or down
+            bool caught = false;     // it landed on a gliding list: it only stops it
+            bool scrolled = false;   // a list moved under it
+            int fingers = 1;         // the most fingers on the screen during it
+        };
+        Press s_press;
+        int s_pressFrame = -1;
+        bool s_catchNext = false;    // a finger landed on a gliding list before ImGui got its press (ui.cpp holds it a moment)
+        float s_glide = 0.0f;        // the list's glide, points per second down the list (0: still)
 
-        // The touch log: what a finger's press did to a control, and why.
+        float Slop() { return std::max(8.0f * Dp(), 6.0f * S()); }
+
+        Press& Track()
+        {
+            const int frame = ImGui::GetFrameCount();
+            if (frame == s_pressFrame)
+                return s_press;
+            s_pressFrame = frame;
+            const ImGuiIO& io = ImGui::GetIO();
+            s_press.fresh = false;
+            if ((io.MouseDown[0] || io.MouseReleased[0]) && io.MouseClickedTime[0] != s_press.at)
+            {
+                s_press = {};
+                s_press.on = s_press.fresh = true;
+                s_press.at = io.MouseClickedTime[0];
+                s_press.touch = io.MouseSource == ImGuiMouseSource_TouchScreen;
+                s_press.from = io.MouseClickedPos[0];
+                s_press.caught = s_catchNext || s_glide != 0.0f;
+                s_catchNext = false;
+            }
+            else if (!io.MouseDown[0] && !io.MouseReleased[0])
+                s_press.on = false;
+            if (s_press.on)
+            {
+                const float dx = io.MousePos.x - s_press.from.x, dy = io.MousePos.y - s_press.from.y;
+                s_press.far = std::max(s_press.far, std::sqrt(dx * dx + dy * dy));
+                if (!s_press.axis && s_press.far > Slop())
+                    s_press.axis = std::fabs(dx) > 1.7f * std::fabs(dy) ? 1 : 2;  // sideways: within ~30 degrees
+                if (s_press.touch)
+                    s_press.fingers = std::max({ s_press.fingers, ui::FingersDown(), ui::FingersThisTouch() });
+            }
+            if (!io.MouseDown[0] && ui::FingersDown() == 0)
+                s_catchNext = false;  // (a press dropped for a second finger never came)
+            return s_press;
+        }
+
+        // The press is still a tap: no slide, no scroll, no other finger, not the touch that stopped a glide.
+        bool Clean()
+        {
+            const Press& p = Track();
+            return p.far <= Slop() && !p.axis && !p.caught && !p.scrolled && p.fingers <= 1;
+        }
+
+        // An item held down by the pointer that can still be a tap, or by a controller (its press flash, its light).
+        bool Held(bool active) { return active && (!Track().on || Clean()); }
+        // Lit: focused, held as above, or under a mouse (a finger has no hover: the row it scrolled by and let go
+        // over isn't lit).
+        bool Hot(bool hovered, bool focused, bool active)
+        {
+            return focused || Held(active) || (hovered && ImGui::GetIO().MouseSource != ImGuiMouseSource_TouchScreen);
+        }
+
+        // The touch log: what a press did to a control, and why.
         void LogPress(const char* what, const char* label)
         {
-            const ImGuiIO& io = ImGui::GetIO();
-            const float dp = std::sqrt(io.MouseDragMaxDistanceSqr[0]) / Dp();
-            const double ms = (ImGui::GetTime() - io.MouseClickedTime[0]) * 1000.0;
-            fprintf(stderr, "[menu] %s: %.*s (moved %.1f dp, %.0f ms%s%s)\n", what, int(strcspn(label, "#")), label, dp, ms,
-                s_glideAtPress ? ", the list was gliding" : "", s_scrolledThisPress ? ", the list scrolled" : "");
+            const Press& p = Track();
+            fprintf(stderr, "[menu] %s: %.*s (moved %.1f dp, %.0f ms%s%s%s%s)\n", what, int(strcspn(label, "#")), label, p.far / Dp(),
+                (ImGui::GetTime() - p.at) * 1000.0, p.caught ? ", it stopped a glide" : "", p.scrolled ? ", the list scrolled" : "",
+                p.axis == 1 ? ", sideways" : p.axis == 2 ? ", up or down" : "", p.fingers > 1 ? ", another finger" : "");
         }
+
+        // An item's press: on letting go, a clean tap only (a pad's A or a key always).
         bool Tapped(bool pressed, const char* label)
         {
-            // (Only a press the pointer made: a pad's A or a key activates without moving it.)
             if (!pressed || !ImGui::GetIO().MouseReleased[0])
                 return pressed;
-            const bool tap = !Moved();
+            const bool tap = Clean();
             LogPress(tap ? "tap" : "not a tap", label);
             return tap;
         }
-        // A finger moving the list up or down (a slider under it keeps its value).
-        bool Scrolling()
+
+        // A focus the pointer gave a row it then scrolled or slid off (ImGui focuses what is pressed) goes: no row stays
+        // lit, no help line, for a touch that only moved the list.
+        void DropScrolledFocus()
         {
-            const ImGuiIO& io = ImGui::GetIO();
-            const float dy = std::fabs(io.MousePos.y - io.MouseClickedPos[0].y), dx = std::fabs(io.MousePos.x - io.MouseClickedPos[0].x);
-            return io.MouseDown[0] && dy > 10.0f * S() && dy > dx;
+            const Press& p = Track();
+            if (p.on && p.touch && ImGui::GetIO().MouseReleased[0] && !Clean())
+                ImGui::GetCurrentContext()->NavId = 0;
         }
+
         bool NavRight() { return ImGui::IsKeyPressed(ImGuiKey_GamepadDpadRight) || ImGui::IsKeyPressed(ImGuiKey_RightArrow) || ImGui::IsKeyPressed(ImGuiKey_GamepadLStickRight); }
 
         void NoteHelp(const char* help)
         {
-            if (help && (ImGui::IsItemHovered() || ImGui::IsItemFocused() || ImGui::IsItemActive()))
+            if (help && Hot(ImGui::IsItemHovered(), ImGui::IsItemFocused(), ImGui::IsItemActive()))
                 s_help = help;
         }
 
@@ -153,13 +221,13 @@ namespace port::theme
             const ImVec2 a = ImGui::GetCursorScreenPos();
             const bool clicked = Tapped(ImGui::InvisibleButton("##c", ImVec2(w, h)), label);
             const ImGuiID id = ImGui::GetItemID();
-            const bool focused = ImGui::IsItemFocused(), hot = focused || ImGui::IsItemHovered() || ImGui::IsItemActive();
+            const bool focused = ImGui::IsItemFocused(), hot = Hot(ImGui::IsItemHovered(), focused, ImGui::IsItemActive());
             const bool off = Disabled();
             NoteHelp(help);
             ImGui::PopID();
             const ImVec2 b(a.x + w, a.y + h);
             ImDrawList* d = ImGui::GetWindowDrawList();
-            const float focus = Anim(id, hot && !off ? 1.0f : 0.0f), press = Anim(id + 1, ImGui::IsItemActive() ? 1.0f : 0.0f, 20.0f);
+            const float focus = Anim(id, hot && !off ? 1.0f : 0.0f), press = Anim(id + 1, Held(ImGui::IsItemActive()) ? 1.0f : 0.0f, 20.0f);
             RowPlate(d, a, b, focus, press);
             RowLabel(d, a, h, label, off);
             if (pending)
@@ -173,6 +241,8 @@ namespace port::theme
             {
                 const float mx = ImGui::GetIO().MousePos.x;
                 changed = mx >= va.x && mx < va.x + arrowW ? -1 : 1;
+                if (ImGui::GetIO().MouseReleased[0] && count > 0 && *index >= 0 && *index < count)
+                    fprintf(stderr, "[menu]   %.*s: %s -> %s\n", int(strcspn(label, "#")), label, items[*index], items[(*index + changed + count) % count]);
             }
             if (focused && NavLeft())
                 changed = -1;
@@ -598,8 +668,8 @@ namespace port::theme
         ImGui::BeginDisabled(!enabled);
         const bool pressed = Tapped(ImGui::InvisibleButton("##b", size), label);
         const ImGuiID id = ImGui::GetItemID();
-        const bool active = ImGui::IsItemActive();
-        const bool hot = ImGui::IsItemHovered() || ImGui::IsItemFocused() || active;
+        const bool active = Held(ImGui::IsItemActive());
+        const bool hot = Hot(ImGui::IsItemHovered(), ImGui::IsItemFocused(), ImGui::IsItemActive());
         ImGui::EndDisabled();
         ImGui::PopID();
         enabled = enabled && !Disabled();
@@ -670,7 +740,7 @@ namespace port::theme
         ImGui::PushID(label);
         const bool pressed = Tapped(ImGui::InvisibleButton("##t", size), label);
         const ImGuiID id = ImGui::GetItemID();
-        const bool hot = ImGui::IsItemHovered() || ImGui::IsItemFocused() || ImGui::IsItemActive();
+        const bool hot = Hot(ImGui::IsItemHovered(), ImGui::IsItemFocused(), ImGui::IsItemActive());
         ImGui::PopID();
         const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
         ImDrawList* d = ImGui::GetWindowDrawList();
@@ -728,17 +798,21 @@ namespace port::theme
         const ImVec2 a = ImGui::GetCursorScreenPos();
         bool changed = Tapped(ImGui::InvisibleButton("##s", ImVec2(w, h)), label);
         const ImGuiID id = ImGui::GetItemID();
-        const bool focused = ImGui::IsItemFocused(), hot = focused || ImGui::IsItemHovered() || ImGui::IsItemActive();
+        const bool focused = ImGui::IsItemFocused(), hot = Hot(ImGui::IsItemHovered(), focused, ImGui::IsItemActive());
         const bool off = Disabled();
         NoteHelp(help);
         ImGui::PopID();
         if (focused && ((NavLeft() && *value) || (NavRight() && !*value)))
             changed = true;
         if (changed)
+        {
             *value = !*value;
+            if (ImGui::GetIO().MouseReleased[0])
+                fprintf(stderr, "[menu]   %.*s: %s\n", int(strcspn(label, "#")), label, *value ? "on" : "off");
+        }
         const ImVec2 b(a.x + w, a.y + h);
         ImDrawList* d = ImGui::GetWindowDrawList();
-        const float focus = Anim(id, hot && !off ? 1.0f : 0.0f), press = Anim(id + 1, ImGui::IsItemActive() ? 1.0f : 0.0f, 20.0f);
+        const float focus = Anim(id, hot && !off ? 1.0f : 0.0f), press = Anim(id + 1, Held(ImGui::IsItemActive()) ? 1.0f : 0.0f, 20.0f);
         const float t = Anim(id + 2, *value ? 1.0f : 0.0f, 16.0f);
         RowPlate(d, a, b, focus, press);
         RowLabel(d, a, h, label, off);
@@ -775,7 +849,8 @@ namespace port::theme
         const bool tapped = Tapped(ImGui::InvisibleButton("##v", ImVec2(w, h)), label);
         const ImGuiID id = ImGui::GetItemID();
         const bool activated = ImGui::IsItemActivated();
-        const bool focused = ImGui::IsItemFocused(), active = ImGui::IsItemActive(), hot = focused || active || ImGui::IsItemHovered();
+        const bool focused = ImGui::IsItemFocused(), active = ImGui::IsItemActive();
+        const bool hot = Hot(ImGui::IsItemHovered(), focused, active);
         const bool off = Disabled();
         NoteHelp(help);
         ImGui::PopID();
@@ -783,37 +858,30 @@ namespace port::theme
         const float barW = std::min(300 * s, w * 0.46f);
         const ImVec2 ba(b.x - barW - 10 * s, a.y + 13 * s), bb(b.x - 10 * s, b.y - 13 * s);
         const float old = *value;
+        // The value follows the finger only for a stroke that set off on the bar and went clearly sideways (Track:
+        // decided past the slop, within ~30 degrees), or for a clean tap on the bar; up, down or slanting, the list
+        // moves and the value stays. Nothing changes before the gesture is decided.
+        const ImGuiIO& io = ImGui::GetIO();
+        const Press& p = Track();
         ImGuiStorage* st = ImGui::GetStateStorage();
         if (activated)
+        {
             st->SetFloat(id + 7, *value);  // the value when the finger landed
-        // The slider moves only for a finger that set off sideways over it (or a tap on its bar); one going up or
-        // down is scrolling the list, and the value stays as it was.
-        const ImGuiIO& io = ImGui::GetIO();
-        const float dx = std::fabs(io.MousePos.x - io.MouseClickedPos[0].x), dy = std::fabs(io.MousePos.y - io.MouseClickedPos[0].y);
-        if (activated)
-            st->SetInt(id + 8, 0);  // 0 undecided, 1 sliding, 2 scrolling
-        int mode = st->GetInt(id + 8, 0);
-        if (active && mode == 0 && (dx > 8 * s || dy > 8 * s))
-        {
-            mode = dx > dy ? 1 : 2;
-            st->SetInt(id + 8, mode);
-            if (mode == 1 && io.MouseClickedPos[0].x >= ba.x - 20 * s)
-                LogPress("slide", label);
+            st->SetInt(id + 8, io.MouseClickedPos[0].x >= ba.x - 20 * s && io.MouseClickedPos[0].x <= bb.x + 10 * s);  // on the bar
         }
-        const bool onBar = io.MouseClickedPos[0].x >= ba.x - 20 * s;
-        if (active && mode == 2)
-            *value = st->GetFloat(id + 7, *value);
-        else if (((active && mode == 1) || tapped) && onBar)
+        const bool onBar = st->GetInt(id + 8, 0) != 0;
+        const bool sliding = active && p.on && p.axis == 1 && onBar && !p.caught && p.fingers <= 1;
+        if (sliding || (tapped && onBar && io.MouseReleased[0]))
         {
-            float t = std::clamp((ImGui::GetIO().MousePos.x - ba.x) / (bb.x - ba.x), 0.0f, 1.0f);
+            float t = std::clamp((io.MousePos.x - ba.x) / (bb.x - ba.x), 0.0f, 1.0f);
             float v = min + t * (max - min);
             if (step > 0)
                 v = min + std::round((v - min) / step) * step;
             *value = std::clamp(v, min, max);
         }
-        if (*value != old && !active && tapped)
+        if (*value != old && !sliding && io.MouseReleased[0])
             fprintf(stderr, "[menu]   %.*s: %g -> %g (a tap on its bar)\n", int(strcspn(label, "#")), label, old, *value);
-        if (ImGui::IsItemDeactivated() && st->GetInt(id + 8, 0) == 1 && *value != st->GetFloat(id + 7, *value))
+        if (ImGui::IsItemDeactivated() && !tapped && *value != st->GetFloat(id + 7, *value))
             fprintf(stderr, "[menu]   %.*s: %g -> %g (slid)\n", int(strcspn(label, "#")), label, st->GetFloat(id + 7, *value), *value);
         if (focused && NavLeft())
             *value = std::max(min, *value - step);
@@ -844,7 +912,7 @@ namespace port::theme
             const bool lit = i <= tip;
             ImU32 c = off ? TEXT_OFF : lit ? Mix(NEON_DEEP, NEON, 0.45f + 0.55f * f) : Alpha(LINE, 0.55f);
             if (i == tip && !off)
-                c = active ? NEON_CORE : NEON;
+                c = sliding ? NEON_CORE : NEON;
             Slant(d, sa, sb, 3 * s, c, 0);
         }
         if (tip >= 0 && !off)
@@ -864,13 +932,13 @@ namespace port::theme
         const ImVec2 a = ImGui::GetCursorScreenPos();
         const bool pressed = Tapped(ImGui::InvisibleButton("##a", ImVec2(w, h)), label);
         const ImGuiID id = ImGui::GetItemID();
-        const bool hot = ImGui::IsItemFocused() || ImGui::IsItemHovered() || ImGui::IsItemActive();
+        const bool hot = Hot(ImGui::IsItemHovered(), ImGui::IsItemFocused(), ImGui::IsItemActive());
         const bool off = Disabled();
         NoteHelp(help);
         ImGui::PopID();
         const ImVec2 b(a.x + w, a.y + h);
         ImDrawList* d = ImGui::GetWindowDrawList();
-        const float focus = Anim(id, hot && !off ? 1.0f : 0.0f), press = Anim(id + 1, ImGui::IsItemActive() ? 1.0f : 0.0f, 20.0f);
+        const float focus = Anim(id, hot && !off ? 1.0f : 0.0f), press = Anim(id + 1, Held(ImGui::IsItemActive()) ? 1.0f : 0.0f, 20.0f);
         RowPlate(d, a, b, focus, press);
         RowLabel(d, a, h, label, off);
         const ImU32 col = off ? TEXT_OFF : danger ? WARM : NEON;
@@ -919,17 +987,91 @@ namespace port::theme
         return cached;
     }
 
-    void NoteList(bool dragging, float velocity)
+    float TouchSlop() { return Slop(); }
+
+    void StopGlide() { s_glide = 0.0f; }
+
+    void DragScroll(bool enabled)
     {
-        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+        // The list under the finger, as an Android list: it follows a finger that went up or down past the slop
+        // (from where it was then: no jump), a flick glides on and slows down, and a finger landing while it glides
+        // stops it there - that touch presses nothing (Track: caught).
+        static bool dragging = false, owned = false;
+        static float anchorY = 0.0f, anchorScroll = 0.0f;
+        static double lastMove = 0.0;
+        struct Sample { double t; float y; };
+        static Sample samples[16];
+        static int nSamples = 0;
+        Press& p = Track();
+        const ImGuiIO& io = ImGui::GetIO();
+        const double now = ImGui::GetTime();
+        const float dt = std::min(io.DeltaTime, 0.1f), dp = Dp();
+        if (!enabled)
+            s_glide = 0.0f;  // (a question came up over the list)
+        if (s_glide != 0.0f && ui::FingersDown() > 0)
         {
-            s_glideAtPress = std::fabs(s_listVel) > 0.0f && !s_listDragging;
-            s_scrolledThisPress = false;
+            fprintf(stderr, "[menu] list: a finger stopped its glide (%.0f dp/s)\n", std::fabs(s_glide) / dp);
+            s_glide = 0.0f;
+            if (p.on && p.fresh)
+                p.caught = true;
+            else
+                s_catchNext = true;  // (its press comes later: ui.cpp holds it a moment)
+        }
+        if (p.fresh)
+            owned = enabled && ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+        if (enabled && owned && p.on && io.MouseDown[0] && p.axis == 2)
+        {
+            if (!dragging)
+            {
+                dragging = true;
+                anchorY = io.MousePos.y;
+                anchorScroll = ImGui::GetScrollY();
+                nSamples = 0;
+                lastMove = now;
+            }
+            if (nSamples && io.MousePos.y != samples[(nSamples - 1) % 16].y)
+                lastMove = now;
+            samples[nSamples++ % 16] = { now, io.MousePos.y };
+            ImGui::SetScrollY(std::clamp(anchorScroll - (io.MousePos.y - anchorY), 0.0f, ImGui::GetScrollMaxY()));
+            p.scrolled = true;
+            s_glide = 0.0f;
+            return;
         }
         if (dragging)
-            s_scrolledThisPress = true;
-        s_listDragging = dragging;
-        s_listVel = velocity;
+        {
+            // Let go: the finger's speed over its last tenth of a second (none if it rested before lifting).
+            dragging = false;
+            if (io.MousePos.y != samples[(nSamples - 1) % 16].y)
+                lastMove = now;
+            samples[nSamples++ % 16] = { now, io.MousePos.y };
+            float v = 0.0f;
+            const int n = std::min(nSamples, 16);
+            const Sample& last = samples[(nSamples - 1) % 16];
+            for (int i = n - 1; i >= 1; i--)
+            {
+                const Sample& first = samples[(nSamples - 1 - i) % 16];
+                if (last.t - first.t <= 0.1 && last.t > first.t)
+                {
+                    v = float((last.y - first.y) / (last.t - first.t));
+                    break;
+                }
+            }
+            if (now - lastMove > 0.06)
+                v = 0.0f;
+            v = std::clamp(v, -8000.0f * dp, 8000.0f * dp);
+            s_glide = std::fabs(v) >= 120.0f * dp ? -v : 0.0f;
+            fprintf(stderr, "[menu] list: scrolled %.0f dp, let go at %.0f dp/s%s\n", (anchorY - io.MousePos.y) / dp,
+                std::fabs(v) / dp, s_glide != 0.0f ? ": it glides" : "");
+        }
+        if (s_glide != 0.0f)
+        {
+            const float y = ImGui::GetScrollY() + s_glide * dt, maxY = ImGui::GetScrollMaxY();
+            ImGui::SetScrollY(std::clamp(y, 0.0f, maxY));
+            s_glide *= std::exp(-3.5f * dt);
+            if (std::fabs(s_glide) < 25.0f * dp || y <= 0.0f || y >= maxY)
+                s_glide = 0.0f;
+        }
+        DropScrolledFocus();
     }
 
     const char* FocusedHelp() { return s_help; }
