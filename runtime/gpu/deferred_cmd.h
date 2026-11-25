@@ -18,6 +18,7 @@
 #include <vulkan/vulkan.h>
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -27,14 +28,20 @@
 
 namespace gpu::dcr
 {
+    // Called by Add every 64 commands, and by Publish (the renderer wakes its recorder: commands are replayed
+    // while the rest of the submission is still being recorded).
+    inline void (*g_notify)() = nullptr;
+
     class Stream
     {
     public:
+        // The recording side (one thread) appends; the replaying side (another) reads what was published.
         void Reset()
         {
             m_block = 0;
             m_used = 0;
-            m_ops.clear();
+            m_count = 0;
+            m_published.store(0, std::memory_order_relaxed);
             m_big.clear();
         }
 
@@ -43,7 +50,7 @@ namespace gpu::dcr
             n = (n + 15) & ~size_t(15);
             if (n > kBlock)
             {
-                m_big.emplace_back(new uint8_t[n]);
+                m_big.emplace_back(new uint8_t[n]);  // (as the blocks: the pointer stays valid)
                 return m_big.back().get();
             }
             if (m_blocks.empty() || m_used + n > kBlock)
@@ -51,7 +58,10 @@ namespace gpu::dcr
                 if (!m_blocks.empty())
                     m_block++;
                 if (m_block >= m_blocks.size())
+                {
+                    // (Pointers handed out stay valid when the vector grows: they point into the blocks.)
                     m_blocks.emplace_back(new uint8_t[kBlock]);
+                }
                 m_used = 0;
             }
             void* p = m_blocks[m_block].get() + m_used;
@@ -75,28 +85,50 @@ namespace gpu::dcr
             static_assert(std::is_trivially_copyable_v<F> && std::is_trivially_destructible_v<F>);
             void* p = Alloc(sizeof(F));
             new (p) F(f);
-            m_ops.push_back({ [](VkCommandBuffer cb, const void* arg) { (*static_cast<const F*>(arg))(cb); }, p });
+            const size_t chunk = m_count / kChunkOps;
+            if (!m_chunks[chunk])
+                m_chunks[chunk].reset(new Op[kChunkOps]);
+            m_chunks[chunk][m_count % kChunkOps] = { [](VkCommandBuffer cb, const void* arg) { (*static_cast<const F*>(arg))(cb); }, p };
+            m_count++;
+            if ((m_count & 63) == 0)
+                Publish();
         }
 
-        void Replay(VkCommandBuffer cb) const
+        // Everything added so far, for the replaying side.
+        void Publish()
         {
-            for (const Op& op : m_ops)
-                op.run(cb, op.arg);
+            m_published.store(m_count, std::memory_order_release);
+            if (g_notify)
+                g_notify();
         }
 
-        size_t Ops() const { return m_ops.size(); }
+        size_t Published() const { return m_published.load(std::memory_order_acquire); }
+
+        // Commands [from, to) (to <= Published()).
+        void Replay(VkCommandBuffer cb, size_t from, size_t to) const
+        {
+            for (size_t i = from; i < to; i++)
+            {
+                const Op& op = m_chunks[i / kChunkOps][i % kChunkOps];
+                op.run(cb, op.arg);
+            }
+        }
 
     private:
         static constexpr size_t kBlock = 256 * 1024;
+        static constexpr size_t kChunkOps = 1024, kChunks = 1024;  // (a submission has ~2-20 thousand)
         struct Op
         {
             void (*run)(VkCommandBuffer, const void*);
             const void* arg;
         };
+        // Arena blocks and op chunks never move once made: the replaying side reads them while more are added.
         std::vector<std::unique_ptr<uint8_t[]>> m_blocks;
         std::vector<std::unique_ptr<uint8_t[]>> m_big;
         size_t m_block = 0, m_used = 0;
-        std::vector<Op> m_ops;
+        std::unique_ptr<Op[]> m_chunks[kChunks];
+        size_t m_count = 0;
+        std::atomic<size_t> m_published{ 0 };
     };
 
     // Where the renderer's command buffer's commands go now (null: to Vulkan).

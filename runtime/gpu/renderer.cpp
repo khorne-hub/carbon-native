@@ -987,13 +987,17 @@ namespace gpu::renderer
         // the hand-over (its fence signals only after the recorder's submit and the GPU), so every wait for a
         // submission works as before; video::WaitGpuIdle and the presenter's frame wait for the recorder to drain
         // first (DrainRecorder). By default with ARM's driver (Mali); NFSMW_DEFER_CMD=0/1: off/on anywhere.
-        bool s_deferCmd = false;  // (set at Initialize, before any recording)
+        bool s_deferCmd = false;  // (set at Initialize, before any recording): the recorder thread runs
+        bool s_deferAlt = false;  // NFSMW_DEFER_CMD=alt (measurement): deferred in odd 120-frame [perf] windows only
+        bool s_deferNow = false;  // the submission being recorded goes through the recorder
         dcr::Stream s_streams[kSlots];
-        struct RecJob { uint32_t slot; uint64_t number; };
+        // A job is opened when its submission begins (the recorder replays its commands as they are published,
+        // while the rest is still being recorded) and closed when it is submitted.
+        struct RecJob { uint32_t slot; uint64_t number; bool closed; };
         std::mutex s_recMutex;
         std::condition_variable s_recCv, s_recDoneCv;
         std::deque<RecJob> s_recJobs;
-        uint64_t s_recPushed = 0, s_recDone = 0;  // submission numbers handed over / submitted (under s_recMutex)
+        uint64_t s_recClosed = 0, s_recDone = 0;  // submission numbers closed / submitted (under s_recMutex)
         uint64_t s_recFront = 0;                   // the presenter's frame's submission (under s_recMutex)
         std::atomic<uint64_t> s_recNs{ 0 }, s_recOps{ 0 };  // the recorder's replay+submit time and commands so far
 
@@ -1009,14 +1013,32 @@ namespace gpu::renderer
                     s_recCv.wait(lock, [] { return !s_recJobs.empty(); });
                     job = s_recJobs.front();
                 }
-                const auto t0 = std::chrono::steady_clock::now();
                 Submission& sub = s_submissions[job.slot];
+                dcr::Stream& stream = s_streams[job.slot];
                 vkResetCommandBuffer(sub.cmd, 0);
                 VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
                 bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
                 Check(pushfb::BeginCommandBuffer(sub.cmd, &bi), "vkBeginCommandBuffer");
-                s_streams[job.slot].Replay(sub.cmd);
-                s_recOps.fetch_add(s_streams[job.slot].Ops(), std::memory_order_relaxed);
+                uint64_t replayNs = 0;
+                size_t done = 0;
+                for (;;)
+                {
+                    const size_t published = stream.Published();
+                    if (published > done)
+                    {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        stream.Replay(sub.cmd, done, published);
+                        replayNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+                        done = published;
+                        continue;
+                    }
+                    std::unique_lock lock(s_recMutex);
+                    if (s_recJobs.front().closed && stream.Published() == done)
+                        break;
+                    s_recCv.wait(lock, [&] { return stream.Published() > done || s_recJobs.front().closed; });
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                s_recOps.fetch_add(done, std::memory_order_relaxed);
                 Check(vkEndCommandBuffer(sub.cmd), "vkEndCommandBuffer");
                 VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
                 si.commandBufferCount = 1;
@@ -1030,7 +1052,7 @@ namespace gpu::renderer
                     std::lock_guard lock(s_submitMutex);
                     sub.submitted = std::chrono::steady_clock::now();
                 }
-                s_recNs.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                s_recNs.fetch_add(replayNs + uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
                     std::memory_order_relaxed);
                 {
                     std::lock_guard lock(s_recMutex);
@@ -1048,7 +1070,7 @@ namespace gpu::renderer
                 return;
             CpWaitTimer wait(CP_WAIT_FLUSH);  // (the [hitch] lines' "flush")
             std::unique_lock lock(s_recMutex);
-            s_recDoneCv.wait(lock, [] { return s_recJobs.empty(); });
+            s_recDoneCv.wait(lock, [] { return s_recDone >= s_recClosed; });
         }
 
         void Begin()
@@ -1063,12 +1085,18 @@ namespace gpu::renderer
             }
             vkResetFences(s_dev, 1, &sub.fence);
             s_cmd = sub.cmd;
-            if (s_deferCmd)
+            s_deferNow = s_deferCmd && (!s_deferAlt || s_frame / 120 % 2 == 1);
+            if (s_deferNow)
             {
                 // (Its last replay finished before its fence signalled.)
                 s_streams[s_slot].Reset();
                 dcr::g_cb = s_cmd;
                 dcr::g_stream = &s_streams[s_slot];
+                {
+                    std::lock_guard lock(s_recMutex);
+                    s_recJobs.push_back({ s_slot, s_submissionCounter, false });
+                }
+                s_recCv.notify_all();
             }
             else
             {
@@ -1241,18 +1269,20 @@ namespace gpu::renderer
                 vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_timestamps, s_slot * 2 + 1);
             Submission& sub = s_submissions[s_slot];
             sub.number = s_submissionCounter;
-            if (s_deferCmd)
+            if (s_deferNow)
             {
                 dcr::g_stream = nullptr;
+                s_streams[s_slot].Publish();
                 {
                     std::lock_guard lock(s_recMutex);
-                    s_recJobs.push_back({ s_slot, s_submissionCounter });
-                    s_recPushed = s_submissionCounter;
+                    s_recJobs.back().closed = true;  // (the open job is the newest)
+                    s_recClosed = s_submissionCounter;
                 }
-                s_recCv.notify_one();
+                s_recCv.notify_all();
             }
             else
             {
+            DrainRecorder();  // (=alt: what the recorder holds goes to the queue first)
             Check(vkEndCommandBuffer(s_cmd), "vkEndCommandBuffer");
             VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
             si.commandBufferCount = 1;
@@ -1597,6 +1627,7 @@ namespace gpu::renderer
         uint32_t s_shadowWaitCount[kShadowUses] = {};
         uint64_t s_shadowWaitBytes[kShadowUses] = {};
 
+        const bool s_logLatencyShadow = std::getenv("NFSMW_LOG_LATENCY") != nullptr;
         void EnsureShadow(uint32_t base, uint32_t size, ShadowUse use = kShadowOther)
         {
             if (!s_shadowMode || size == 0)
@@ -1621,9 +1652,17 @@ namespace gpu::renderer
             {
                 const auto t0 = std::chrono::steady_clock::now();
                 WaitForSubmission(busy);
-                s_shadowWaitMs[use] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                const double waited = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                s_shadowWaitMs[use] += waited;
                 s_shadowWaitCount[use]++;
                 s_shadowWaitBytes[use] += size;
+                static int logged = 0;
+                if (s_logLatencyShadow && logged < 40)
+                {
+                    logged++;
+                    fprintf(stderr, "[shadow] wait %.1f ms for %08X +%u (use %d, frame %llu, submission %llu of %llu)\n", waited, base, size,
+                        int(use), (unsigned long long)s_frame, (unsigned long long)busy, (unsigned long long)s_submissionCounter);
+                }
             }
             if (s_shadowSynced.size() > 65536)
                 s_shadowSynced.clear();
@@ -1971,7 +2010,7 @@ namespace gpu::renderer
             const char* v = std::getenv("NFSMW_SNAP_STATIC");
             return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
         }();
-        uint64_t s_snapStaticSkipped = 0, s_snapStaticBytes = 0;
+        uint64_t s_snapStaticSkipped = 0, s_snapStaticBytes = 0, s_snapDynamicCopies = 0;
         bool StaticSmallRange(uint32_t base, uint32_t size)
         {
             struct Entry
@@ -10103,10 +10142,15 @@ void main()
                 const char* v = std::getenv("NFSMW_SERIAL_PIPELINES");
                 s_serialPipelines = v ? v[0] == '1' : DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY;
                 const char* defer = std::getenv("NFSMW_DEFER_CMD");
-                s_deferCmd = defer ? defer[0] == '1' : DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY;
+                s_deferAlt = defer && std::strcmp(defer, "alt") == 0;
+                s_deferCmd = defer ? defer[0] == '1' || s_deferAlt : DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY;
                 if (s_deferCmd)
                 {
                     // (Started before anything is recorded: Initialize itself submits and waits.)
+                    dcr::g_notify = [] {
+                        std::lock_guard lock(s_recMutex);  // (no wakeup lost between the recorder's check and its wait)
+                        s_recCv.notify_all();
+                    };
                     std::thread(RecorderThread).detach();
                     fprintf(stderr, "[renderer] Vulkan commands recorded and submitted on their own thread (NFSMW_DEFER_CMD=0: on the command processor)\n");
                 }
@@ -11742,6 +11786,18 @@ void main()
         if (g_eagerWrites || s_shadowMode)
         {
             constexpr uint32_t kSnapshotMax = 64 * 1024;
+            // Android port: a larger range the CPU keeps rewriting (DynamicVertexRange) is copied too, up to this:
+            // read from the GPU's copy, its next store waited for the GPU to finish the draw that read it, and the
+            // GPU runs a frame or two behind (Mali, Main Street: a 74 KB buffer rewritten every frame cost the
+            // command processor ~50 ms a frame in [shadow] waits). NFSMW_SNAP_DYNAMIC_KB (default 512; 0 off).
+            static const uint32_t kSnapshotDynamicMax = [] {
+                const char* v = std::getenv("NFSMW_SNAP_DYNAMIC_KB");
+#ifdef __ANDROID__
+                return uint32_t(v ? std::atoi(v) : 512) * 1024u;
+#else
+                return uint32_t(v ? std::atoi(v) : 0) * 1024u;
+#endif
+            }();
             using Range = SnapshotRange;
             // HFR M3: the draw's vertex indices (with VGT_INDX_OFFSET), for a
             // large buffer the CPU rewrites (a triple-buffered dynamic one:
@@ -11812,15 +11868,20 @@ void main()
                         const uint32_t* vf = &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + constant * 2];
                         Range r{ vf[0] & 0x1FFFFFFC, ((vf[1] >> 2) & 0xFFFFFF) * 4 };
                         r.size = std::min<uint32_t>(r.size, uint32_t(kSharedSize) - r.base);
+                        // (Whether the whole buffer is rewritten, before narrowing it to the draw's vertices.)
+                        const bool dynamicRange = r.size > kSnapshotMax && kSnapshotDynamicMax && DynamicVertexRange(r.base, r.size);
                         if (r.size > kSnapshotMax && shader == s_vs && NarrowVerticesOn())
                             narrow(r, constant);
                         if (r.size == 0 || std::any_of(copies, copies + copyCount, [&](const Range& c) { return c.base == r.base && c.size == r.size; }))
                             continue;
                         const bool snapStatic = s_shadowMode &&
                             (s_snapStaticMode == 1 || (s_snapStaticMode == 2 && s_frame / 120 % 2 == 1));
-                        if (g_eagerWrites && r.size <= kSnapshotMax && copyCount < 4 &&
+                        const bool dynamicCopy = dynamicRange && r.size > kSnapshotMax && r.size <= kSnapshotDynamicMax;
+                        if (dynamicCopy)
+                            s_snapDynamicCopies++;
+                        if (g_eagerWrites && (r.size <= kSnapshotMax || dynamicCopy) && copyCount < 4 &&
                             !writewatch::GpuWritePending(r.base, r.size) && !writewatch::AnyGpuOwned(r.base, r.size) &&
-                            !(snapStatic && StaticSmallRange(r.base, r.size) && (s_snapStaticSkipped++, s_snapStaticBytes += r.size, true)))
+                            !(snapStatic && !dynamicCopy && StaticSmallRange(r.base, r.size) && (s_snapStaticSkipped++, s_snapStaticBytes += r.size, true)))
                         {
                             copies[copyCount++] = r;
                             copyBytes += (r.size + 255) & ~255u;
@@ -13280,7 +13341,7 @@ void main()
             return;
         std::unique_lock lock(s_recMutex);
         const uint64_t want = s_recFront;
-        s_recDoneCv.wait(lock, [want] { return s_recDone >= want || s_recJobs.empty(); });
+        s_recDoneCv.wait(lock, [want] { return s_recDone >= want || s_recDone >= s_recClosed; });
     }
 
     void Submit()
