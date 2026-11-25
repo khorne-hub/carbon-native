@@ -1,9 +1,10 @@
 # The hottest recompiled functions, hottest first: simpleperf samples of the
 # game's threads (render g2, main, sound g10, g9...) on a Moto g06 (free roam
 # with the owner's save) and an Anbernic RG406V (quick race), 2026-11-25.
-# Used by recomp/CMakeLists.txt to link them together (SB_HOT_ORDER) and, when
-# SB_FAST_REGS is on, rewritten with the guest registers as locals
-# (scripts/fast_regs.py). One function per line (sub_XXXXXXXX), # comments.
+# Used by recomp/CMakeLists.txt when asked for (both off by default: measured,
+# no gain on these phones): SB_HOT_ORDER links them together, SB_FAST_REGS
+# rewrites them with the guest registers as locals (scripts/fast_regs.py).
+# One function per line (sub_XXXXXXXX), # comments.
 sub_82777F30
 sub_82469390
 sub_826FBD70

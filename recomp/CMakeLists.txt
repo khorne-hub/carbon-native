@@ -58,6 +58,13 @@ endif()
 if(IOS)
     target_compile_options(NfsmwRecompLib PRIVATE -mcpu=apple-a15)
 endif()
+# The recompiled code's optimization level (the build type's by default: -O3
+# in Release). SB_RECOMP_OPT=-O2/-Os: smaller code for a game whose threads
+# stall on instruction fetch.
+set(SB_RECOMP_OPT "" CACHE STRING "Optimization flag for the recompiled code only (empty: the build type's)")
+if(SB_RECOMP_OPT)
+    target_compile_options(NfsmwRecompLib PRIVATE ${SB_RECOMP_OPT})
+endif()
 
 # The hottest recompiled functions (config/carbon/hot_functions.txt, from
 # simpleperf on a Moto g06 and an Anbernic RG406V: the game's render, main and
@@ -65,9 +72,11 @@ endif()
 # the code, in that order (lld --symbol-ordering-file, every function is its
 # own section): ~70 000 functions over ~40 MB scatter the hot ones over
 # thousands of pages, and the phones' instruction TLBs and caches miss on them.
-# Only the layout changes. SB_HOT_ORDER=OFF: the recompiler's address order.
+# Only the layout changes. Measured on the Anbernic (counters, ABAB): the
+# render thread's instruction TLB walks -34 %, its instruction cache refills
+# +11 %, the same cycles: off by default.
 set(SB_HOT_LIST ${ROOT}/config/carbon/hot_functions.txt)
-option(SB_HOT_ORDER "Link the hottest recompiled functions together" ON)
+option(SB_HOT_ORDER "Link the hottest recompiled functions together" OFF)
 set(SB_HOT_ORDER_FILE "" CACHE INTERNAL "lld symbol ordering file for SpeedBreaker")
 if(SB_HOT_ORDER AND SB_GAME STREQUAL "carbon" AND EXISTS ${SB_HOT_LIST} AND NOT SB_MSVC_FRONTEND AND NOT APPLE)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${SB_HOT_LIST})
