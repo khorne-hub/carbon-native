@@ -1556,6 +1556,12 @@ namespace port::touch
     // Racing and not paused (the game's own state and pause count): the renderer's 3D resolution applies.
     bool RacingUnpaused() { return Racing() && !GamePaused(); }
 
+    bool RacingScene()
+    {
+        static const bool pauseFull = [] { const char* v = std::getenv("NFSC_PAUSE_FULL"); return v && v[0] == '1'; }();
+        return Racing() && (!pauseFull || !GamePaused());
+    }
+
     void Merge(uint16_t& buttons, float& lx, float&, float&, float& ry, float& lt, float& rt)
     {
         std::lock_guard lock(s_mutex);
