@@ -1097,9 +1097,19 @@ namespace gpu::renderer
         uint32_t s_constPackedLen[2] = {};
         int s_constPackedCur = 0;  // [cur]: the last upload's
         const int s_constDedup = [] { const char* v = std::getenv("NFSMW_CONST_DEDUP"); return v && v[0] == '1' ? 1 : 0; }();
-        // NFSMW_INDEX_FIRST=1: the ring bound once as the index buffer (per index type), each draw's indices found
-        // by its first index instead of a bind at their offset. Also "+idxfirst" in an NFSMW_COST_CYCLE mode.
-        const int s_indexFirst = [] { const char* v = std::getenv("NFSMW_INDEX_FIRST"); return v && v[0] == '1' ? 1 : 0; }();
+        // NFSMW_INDEX_FIRST: the ring bound once as the index buffer (per index type), each draw's indices found by
+        // its first index instead of a bind at their offset (the same indices). Android: on by default (nfsc-gpu6,
+        // the Galaxy's Adreno 830 in a race's pause, same run: with NFSMW_DEAD_PASS -0.46 ms of GPU a frame, -0.19
+        // alone); 0: off, alt: odd 120-frame windows only; or "+idxfirst" in an NFSMW_COST_CYCLE mode.
+        const int s_indexFirst = [] {
+            const char* v = std::getenv("NFSMW_INDEX_FIRST");
+#ifdef __ANDROID__
+            constexpr int kDefault = 1;
+#else
+            constexpr int kDefault = 0;
+#endif
+            return !v ? kDefault : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+        }();
         // NFSMW_PC_PARTIAL=1: a draw's push constants pushed from the first word that changed to the last one (most
         // draws change a few words of the 116 bytes). Also "+pcpart" in an NFSMW_COST_CYCLE mode.
         const int s_pcPartial = [] { const char* v = std::getenv("NFSMW_PC_PARTIAL"); return v && v[0] == '1' ? 1 : 0; }();
@@ -3875,9 +3885,19 @@ namespace gpu::renderer
         // 600 frames had neither (one pass a frame, never resolved; not a depth image textures sample in place) holds
         // pictures nobody sees: its draws are left out (no pass, no load and store). Should something start to read
         // one (a resolve, a second pass in a frame), it is drawn again from then on: that once, what it read is the
-        // last picture drawn there (for a clear, the same). 0: off, 1: on, alt (measurement): odd 120-frame windows;
-        // or "+dead" in an NFSMW_COST_CYCLE mode.
-        const int s_deadPass = [] { const char* v = std::getenv("NFSMW_DEAD_PASS"); return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0; }();
+        // last picture drawn there (for a clear, the same). In a race and in the city: the 640-pitch 7e3 target and its
+        // depth (a full-screen clear, 1560x1472 on the Galaxy) and the wide 320-pitch one with its depth (a clear where
+        // the rear-view mirror would be drawn, which is always off); left out, the floor reflection's two passes are one.
+        // Android: on by default; 0: off, alt (measurement): odd 120-frame windows; or "+dead" in an NFSMW_COST_CYCLE mode.
+        const int s_deadPass = [] {
+            const char* v = std::getenv("NFSMW_DEAD_PASS");
+#ifdef __ANDROID__
+            constexpr int kDefault = 1;
+#else
+            constexpr int kDefault = 0;
+#endif
+            return !v ? kDefault : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+        }();
         struct DeadOpen
         {
             RenderTarget* t[5] = {};
@@ -16666,7 +16686,7 @@ void main()
         if (useIndices)
         {
             const VkIndexType type = indices16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
-            if (s_indexFirst || (CostFlagsNow() & CostMode::kIndexFirst))
+            if (s_indexFirst == 1 || (s_indexFirst == 2 && s_frame / 120 % 2 == 1) || (CostFlagsNow() & CostMode::kIndexFirst))
             {
                 static uint64_t boundEpoch = 0;
                 static VkIndexType boundType = VK_INDEX_TYPE_MAX_ENUM;
