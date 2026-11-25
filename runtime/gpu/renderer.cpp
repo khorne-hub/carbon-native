@@ -13112,6 +13112,7 @@ void main()
         if (fresh || bound.pipeline != pipeline)
         {
             vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            s_stats.pipelineBinds++;
             bound.pipeline = pipeline;
         }
         if (fresh || memcmp(&bound.viewport, &viewport, sizeof(viewport)) != 0)
@@ -13181,6 +13182,7 @@ void main()
         {
             vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 0, 1, &set0, 1, &dynamicOffset);
             bound.setOffset = uint32_t(constantsOffset);
+            s_stats.constantBinds++;
         }
 #else
         uint32_t dynamicOffset = uint32_t(constantsOffset);
@@ -13215,6 +13217,7 @@ void main()
             if (!same)
             {
                 dcr::PushCached(&pushfb::PushCached, s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 1, writeCount, writes);
+                s_stats.textureBinds++;
                 bound.textureLayout = layout.pipeline;
                 bound.textureCount = writeCount;
                 for (uint32_t i = 0; i < writeCount; i++)
@@ -13222,7 +13225,10 @@ void main()
             }
         }
         if (fresh || memcmp(&bound.pc, &pc, sizeof(pc)) != 0)
+        {
             pushConstants(pc);
+            s_stats.pushes++;
+        }
 
         // Guest memory this draw reads when the GPU runs it: vertex data, and
         // indices when the shader fetches them itself.
@@ -14472,6 +14478,7 @@ void main()
         s_stats.gpuBusyUs = s_gpuBusyUs.load();
         s_stats.gpuExecUs = s_gpuExecNs.load() / 1000;
         s_stats.staticRanges = s_snapStaticSkipped;
+        s_stats.dynamicCopies = s_snapDynamicCopies;
         s_stats.staticBytes = s_snapStaticBytes;
         return s_stats;
     }

@@ -730,6 +730,16 @@ namespace gpu
                     unsigned long long hits = 0, misses = 0;
                     unsigned held = 0;
                     pushfb::CacheStats(hits, misses, held);
+                    {
+                        // Per-draw state changes over the last 300 frames.
+                        static renderer::Stats lastBinds{};
+                        const double draws = double(std::max<uint64_t>((st.draws - st.tileSkips) - (lastBinds.draws - lastBinds.tileSkips), 1));
+                        fprintf(stderr, "[gpu] per real draw: %.2f pipeline binds, %.2f constant set binds, %.2f texture set binds, %.2f push constants; "
+                            "%llu rewritten vertex ranges copied\n", double(st.pipelineBinds - lastBinds.pipelineBinds) / draws,
+                            double(st.constantBinds - lastBinds.constantBinds) / draws, double(st.textureBinds - lastBinds.textureBinds) / draws,
+                            double(st.pushes - lastBinds.pushes) / draws, (unsigned long long)(st.dynamicCopies - lastBinds.dynamicCopies));
+                        lastBinds = st;
+                    }
                     if (st.staticRanges)
                         fprintf(stderr, "[gpu] static vertex ranges read in place: %llu (%llu MB not copied)\n",
                             (unsigned long long)st.staticRanges, (unsigned long long)(st.staticBytes >> 20));
