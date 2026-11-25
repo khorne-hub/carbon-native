@@ -52,6 +52,7 @@
 #ifdef __ANDROID__
 #include <kernel/heap.h>
 #include <port/port_adpf.h>
+#include <port/port_settings.h>
 #include <port/port_touch.h>
 #endif
 
@@ -753,7 +754,15 @@ namespace hfr
 #endif
         // Verified on the Galaxy S25 Ultra (port/port_fps.cpp HighRateReady): NFSMW_HFR_CARBON=0 turns it off.
         const char* verified = std::getenv("NFSMW_HFR_CARBON");
-        const bool asked = settings::GetBool(settings::Id::SmoothMotion) && !(verified && verified[0] == '0') && !std::getenv("NFSC_SAFE_MODE");
+        bool wanted = settings::GetBool(settings::Id::SmoothMotion);
+#ifdef __ANDROID__
+        // Android: our frame-rate target decides (Settings > Graphics > Target FPS above 60), not settings.toml's
+        // smooth_motion (the menu's change only reached it once the runtime's settings were saved: a launch at 120
+        // ran at 60). NFSMW_HFR=0/1 still forces it for a run.
+        if (!std::getenv("NFSMW_HFR"))
+            wanted = port::PeekTargetFps() > 60;
+#endif
+        const bool asked = wanted && !(verified && verified[0] == '0') && !std::getenv("NFSC_SAFE_MODE");
         s_enabled = hc::kHooksReady && asked;
         if (asked && !hc::kHooksReady)
             fprintf(stderr, "[hfr] Smooth Motion asked for, but NFS: Carbon's hooks aren't connected yet (game/carbon/hfr_carbon.h, "

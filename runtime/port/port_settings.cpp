@@ -3,7 +3,6 @@
 #ifdef __ANDROID__
 #include "port_settings.h"
 
-#include <game/hfr.h>
 
 #include <SDL3/SDL.h>
 
@@ -83,11 +82,9 @@ namespace port
     // Auto's 3D resolution: 100 % unless the low-end mode is on; then by the GPU, measured racing (MALI.md, round 2).
     int SceneScaleAuto()
     {
-        // Smooth Motion (120 FPS: two pictures a world step): the scene at 80 %, the HUD and menus sharp. On the
-        // Galaxy S25 Ultra (Adreno 830) two full pictures a step need the GPU near its top clock, which its thermal
-        // limits take away within minutes (G120.md); at 80 % they fit at ~700 MHz.
-        if (hfr::Enabled() && !LowEndActive())
-            return kSmoothSceneScale;
+        // (Smooth Motion keeps 100 %: tried 80 % for 120 FPS on the Galaxy S25 Ultra, G120.md; the owner found the
+        // softer picture worse than 60, and in the city two pictures a step didn't fit even then. The player can
+        // lower the 3D resolution by hand.)
         if (!LowEndActive() || !std::strstr(s_gpu, "Mali"))
             return 100;  // (safe mode turns the low-end mode on anywhere: only Mali was measured)
         // Two cores or fewer of the small Bifrost GPUs (Moto g06: Mali-G52 MC2): 25 %. At 50 % its game menus (the
@@ -129,6 +126,18 @@ namespace port
         const bool es = locales && count > 0 && locales[0] && locales[0]->language && !std::strcmp(locales[0]->language, "es");
         SDL_free(locales);
         return es ? Lang::Es : Lang::En;
+    }
+
+    int PeekTargetFps()
+    {
+        if (s_loaded)
+            return P().fps;
+        std::ifstream in(File());
+        std::string line;
+        while (in && std::getline(in, line))
+            if (line.rfind("fps=", 0) == 0)
+                return std::atoi(line.c_str() + 4);
+        return Prefs{}.fps;
     }
 
     void LoadPrefs()

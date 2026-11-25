@@ -106,10 +106,11 @@ namespace port
     // The 3D resolution in effect (Prefs::sceneScale, Auto resolved), 50..100 %, and what Auto picks on this GPU.
     int SceneScalePercent();
     int SceneScaleAuto();
-    // Auto's 3D resolution while Smooth Motion draws in-between pictures (port_settings.cpp SceneScaleAuto).
-    inline constexpr int kSmoothSceneScale = 80;
     const char* GpuName();
     void LoadPrefs();
+    // The frame-rate target in nfsc-port.ini (Prefs::fps), read without loading the rest: Smooth Motion is decided
+    // at launch (game/carbon/hfr.cpp hfr::Init), before port::Init loads the settings.
+    int PeekTargetFps();
     bool SavePrefs();
     std::filesystem::path DataDir();   // XDG_DATA_HOME/speedbreaker-carbon
     std::filesystem::path GameDir();   // NFSMW_GAME_DIR
