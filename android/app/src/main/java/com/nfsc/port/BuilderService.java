@@ -443,6 +443,11 @@ public class BuilderService extends Service {
             if (was.length >= 4 && was[0].equals("running") && was[2].equals("compile")) {
                 int jobs = 0;
                 try { jobs = Integer.parseInt(was[3].trim()); } catch (NumberFormatException ignored) { }
+                if (jobs > 1 && !closedForMemory(was[1])) {
+                    say("the run before stopped while compiling with " + jobs + " compilers, not for memory (the app was closed"
+                            + " or updated): as many at a time as before");
+                    jobs = 0;
+                }
                 if (jobs > 1) {
                     say("the run before died while compiling with " + jobs + " compilers (the app closed by Android, most likely "
                             + "for memory): " + Math.max(1, jobs / 2) + " at a time at most");
@@ -877,6 +882,30 @@ public class BuilderService extends Service {
         if (parts != null)
             for (File f : parts)
                 f.delete();
+    }
+
+    /** Whether the app's process that ran the build started at `startedText` (ms) was closed by Android for memory, as
+     *  Android 11 and later say (ApplicationExitInfo); before Android 11 there's no telling: yes. A player who closes
+     *  the app (force stop, an update) doesn't get a slower build for it. */
+    private boolean closedForMemory(String startedText) {
+        if (Build.VERSION.SDK_INT < 30)
+            return true;
+        long started;
+        try { started = Long.parseLong(startedText.trim()); } catch (NumberFormatException e) { return true; }
+        try {
+            ActivityManager am = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            for (android.app.ApplicationExitInfo e : am.getHistoricalProcessExitReasons(null, 0, 10)) {
+                if (e.getTimestamp() < started)
+                    continue;
+                say("how the run before ended: reason " + e.getReason() + " (" + e.getDescription() + ", importance "
+                        + e.getImportance() + ")");
+                if (e.getReason() == android.app.ApplicationExitInfo.REASON_LOW_MEMORY)
+                    return true;
+            }
+            return false;
+        } catch (RuntimeException e) {
+            return true;
+        }
     }
 
     /** state.txt while running: its stage and the compilers at work (see run()). */
