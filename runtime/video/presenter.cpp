@@ -284,6 +284,7 @@ namespace video
             double tSum = 0.0;
         } s_fgCounts;
         int64_t s_fgLogAt = 0;
+        std::atomic<int64_t> s_fgMakingUntil{ 0 };  // FrameGenMaking: the HUD was up for frame generation until then
         uint64_t s_fgPacingMade = 0;  // ReadAndroidTimings: made pictures seen on screen
         // The [framegen] window lines (FrameGenLog): what the driver says was shown since the window began
         // (ReadAndroidTimings): every present, made pictures, Smooth Motion's in-between ones, the game's own.
@@ -5567,6 +5568,7 @@ void main()
             if (state != 1 && lines < 40)
                 fprintf(stderr, "[framegen] making pictures (%d HUD parts up)\n", n), lines++;
             state = 1;
+            s_fgMakingUntil.store(NowNs() + 500'000'000, std::memory_order_relaxed);
             keep = true;
             // The HUD's boxes in the picture's pixels, a few pixels wider all round, with the last picture's (the HUD
             // moves little; a part that was there is kept unwarped too).
@@ -7255,6 +7257,15 @@ void main()
         double period = 0;
         int64_t grid = 0;
         return GuestVblank().HoldMultiple() == 2 && HfrOffered() && !HfrGrid(period, grid);
+#else
+        return false;
+#endif
+    }
+
+    bool FrameGenMaking()
+    {
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+        return NowNs() < s_fgMakingUntil.load(std::memory_order_relaxed) && FrameGenChosen();
 #else
         return false;
 #endif

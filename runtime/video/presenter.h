@@ -79,6 +79,9 @@ namespace video
     // refresh, timed presents): the presenter makes them (video/frame_gen.h),
     // so Smooth Motion draws none (game/carbon/hfr.cpp).
     bool FrameGenChosen();
+    // Any thread: chosen, and the presenter made pictures in the last half
+    // second (the HUD up): Smooth Motion draws none meanwhile.
+    bool FrameGenMaking();
 #ifdef __ANDROID__
     // Android port, main thread: the display's rate now (the app's report:
     // SDL's mode stays the one the surface was made at), for the guest
