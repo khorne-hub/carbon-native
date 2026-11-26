@@ -190,8 +190,12 @@ public class NfscActivity extends SDLActivity {
         } else if (lib.isFile() && importAsked(ext)) {
             jlog("the import page, asked from Settings > System (to update the game's code or files)");
         } else if (lib.isFile() && !codeReady()) {
-            jlog("game's code: built on this phone with another version of the app (" + BuilderTools.readText(BuilderService.libId(this))
-                + ", this app's kit " + BuilderTools.apkKitId(this) + "): the page, to update it");
+            if (BuilderService.libBuiltHere(this))
+                jlog("game's code: built on this phone with another version of the app (" + BuilderTools.readText(BuilderService.libId(this))
+                    + ", this app's kit " + BuilderTools.apkKitId(this) + "): the page, to update it");
+            else
+                jlog("game's code: not built here and from another version of the app (" + BuilderService.foreignCurrent(this)
+                    + "): the page, to build it");
         } else if (lib.isFile()) {
             try {
                 startMarker(ext);
@@ -289,7 +293,8 @@ public class NfscActivity extends SDLActivity {
         missingPage = new MissingPage(this, this::restartApp, this::finish, this::pickImportFolder, this::importButton,
             () -> shareFile(newestNativeLog(), "text/plain"), this::startBuild, () -> BuilderService.stop(this), this::startOverBuild);
         addContentView(missingPage, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        boolean outdated = gameLib().isFile() && !codeReady() && BuilderService.libBuiltHere(this);
+        // (built here with another kit, or put there by hand for another version of the app)
+        boolean outdated = gameLib().isFile() && gameLib().length() >= MIN_GAME_LIB && !codeReady();
         if (codeReady())
             missingPage.codeStatus(1, Look.L("Código del juego: listo", "The game's code: ready"));
         else if (outdated)
@@ -695,8 +700,42 @@ public class NfscActivity extends SDLActivity {
     /** The game's code in the private folder (the real one, not the test runtime); one built on this phone only with
      *  this version of the app's kit (BuilderService.libCurrent: else it is built again, see showMissingPage). */
     boolean codeReady() {
-        File lib = gameLib();
-        return lib.isFile() && lib.length() >= MIN_GAME_LIB && (!BuilderService.libBuiltHere(this) || BuilderService.libCurrent(this));
+        return BuilderService.codeReady(this);
+    }
+
+    /** A library's version markers against this app's: null when it carries NFSC_PORT_ABI=<PORT_ABI> and
+     *  NFSC_PORT_VERSION=<version>, else why not (BuilderService.foreignCurrent). */
+    static String libVersionCheck(File f, String version) {
+        String abi = null, ver = null, tail = "";
+        byte[] buf = new byte[1 << 20];
+        try (InputStream in = new FileInputStream(f)) {
+            for (int k; (abi == null || ver == null) && (k = in.read(buf)) > 0; ) {
+                String s = tail + new String(buf, 0, k, java.nio.charset.StandardCharsets.ISO_8859_1);
+                if (abi == null)
+                    abi = markValue(s, "NFSC_PORT_ABI=");
+                if (ver == null)
+                    ver = markValue(s, "NFSC_PORT_VERSION=");
+                tail = s.substring(Math.max(0, s.length() - 64));
+            }
+        } catch (Exception e) {
+            return String.valueOf(e);
+        }
+        if (!Integer.toString(PORT_ABI).equals(abi))
+            return "version marker " + abi + ", this app's " + PORT_ABI;
+        if (ver == null || !ver.equals(version))
+            return "made for the app " + (ver != null ? ver : "before 1.0.0") + ", this one is " + version;
+        return null;
+    }
+
+    /** The digits and dots right after `mark` in `s`, or null (not there, or cut at the end: the next read has it). */
+    static String markValue(String s, String mark) {
+        int i = s.indexOf(mark);
+        if (i < 0)
+            return null;
+        int b = i + mark.length(), e = b;
+        while (e < s.length() && (Character.isDigit(s.charAt(e)) || s.charAt(e) == '.'))
+            e++;
+        return e < s.length() ? s.substring(b, e) : null;
     }
 
     /** A library this app can load: an ELF for arm64 of the game's size carrying this APK's version marker

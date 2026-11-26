@@ -140,10 +140,32 @@ public class BuilderService extends Service {
         return job.active() || imp.status.equals("running") || (w != null && w.isAlive());
     }
 
-    /** The game's code there is the real one, and if built here, with this APK's kit (NfscActivity.codeReady). */
+    /** The game's code there is the real one: if built here, with this APK's kit; if not (put there with adb, or a
+     *  libspeedbreaker.so imported), made for this version of the app (foreignCurrent). NfscActivity.codeReady. */
     static boolean codeReady(Context c) {
         File lib = new File(c.getFilesDir(), NfscActivity.GAME_LIB);
-        return lib.isFile() && lib.length() >= NfscActivity.MIN_GAME_LIB && (!libBuiltHere(c) || libCurrent(c));
+        return lib.isFile() && lib.length() >= NfscActivity.MIN_GAME_LIB && (libBuiltHere(c) ? libCurrent(c) : foreignCurrent(c) == null);
+    }
+
+    /** A library that wasn't built here: null when its markers are this app's (NFSC_PORT_ABI, NFSC_PORT_VERSION), else
+     *  why not. An update of the app keeps a library put there by hand, which was loaded as it was whatever its version
+     *  (an older runtime forever, or one the new app can't talk to); now the page updates it (builds the code) as it does
+     *  one built here with another kit. Read once for each library and version of the app (files/libspeedbreaker.checked). */
+    static String foreignCurrent(Context c) {
+        File lib = new File(c.getFilesDir(), NfscActivity.GAME_LIB), stamp = new File(c.getFilesDir(), "libspeedbreaker.checked");
+        String version = Notices.version(c);
+        String key = lib.length() + " " + lib.lastModified() + " " + NfscActivity.PORT_ABI + " " + version;
+        String[] s = BuilderTools.readText(stamp).split("\n", 2);
+        if (s.length == 2 && s[0].equals(key))
+            return s[1].equals("ok") ? null : s[1];
+        String why = NfscActivity.libVersionCheck(lib, version);
+        NfscActivity.jlog("game's code (not built here, " + lib.length() + " bytes): " + (why != null ? why : "made for this version of the app"));
+        try {
+            BuilderTools.writeText(stamp, key + "\n" + (why != null ? why : "ok"));
+        } catch (IOException e) {
+            NfscActivity.jlog("libspeedbreaker.checked: " + e);
+        }
+        return why;
     }
 
     /** The room a build needs: the work folder's peak (the link: the kit, the objects, their archive and the library;
