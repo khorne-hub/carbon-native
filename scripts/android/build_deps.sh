@@ -61,7 +61,7 @@ ffmpeg)
     # avcodec_configuration()), and a full path would put this computer's folders (its user's name) into every
     # libspeedbreaker.so.
     HC=$(command -v "$HOST_CC")
-    PATH="$NDKBIN:$(dirname "$HC"):$PATH" bash "$ROOT/scripts/build_ffmpeg_xma.sh" "$DL/ffmpeg-7.1.1.tar.xz" "$OUT/ffmpeg-xma" \
+    PATH="$NDKBIN:$(unix_path "$(dirname "$HC")"):$PATH" bash "$ROOT/scripts/build_ffmpeg_xma.sh" "$DL/ffmpeg-7.1.1.tar.xz" "$OUT/ffmpeg-xma" \
         --enable-cross-compile --target-os=android --arch=aarch64 --cpu=armv8-a \
         --cc="clang$EXE" --cxx="clang++$EXE" --ar="llvm-ar$EXE" --nm="llvm-nm$EXE" --ranlib="llvm-ranlib$EXE" \
         --strip="llvm-strip$EXE" --extra-cflags="--target=aarch64-linux-android28 -O2" \
