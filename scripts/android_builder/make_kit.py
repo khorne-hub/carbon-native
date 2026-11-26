@@ -241,7 +241,13 @@ def main() -> None:
     compile += ["-g0", "-Ippc", "-I@KIT@/inc/xenonutils", "-I@KIT@/inc/simde", "-c", "@SRC@", "-o", "@OBJ@"]
     if not profile_src:
         raise SystemExit("the build has no PGO profile (-DSB_PGO=<file>.profdata): the release is built with one")
-    copy(profile_src, os.path.join(out, "profile", "carbon.profdata"))
+    # The build's profile names the runtime's file-local functions by this checkout's path (scripts/pgo/source_root.py):
+    # the kit's names them under a fixed root instead. The phone never compiles the runtime (only the game's code, whose
+    # functions carry no path), so its objects are the same; the kit carries no folder of this computer, and its
+    # COMPILE_ID doesn't change with the checkout it was built from (an update of the app only links again).
+    os.makedirs(os.path.join(out, "profile"), exist_ok=True)
+    subprocess.run([sys.executable, "-I", os.path.join(sb, "scripts", "pgo", "source_root.py"), tool(ndk, "llvm-profdata"),
+                    profile_src, os.path.join(out, "profile", "carbon.profdata"), "/speedbreaker-carbon"], check=True)
 
     # ---- headers: the ones the recompiled code includes (--deps), else all of them
     def add_tree(src_root: str, dst_root: str, only: set[str] | None) -> int:

@@ -57,12 +57,15 @@ ffmpeg)
         733984395e0dbbe5c046abda2dc49a5544e7e0e1e2366bba849222ae9e3a03b1 "$DL/ffmpeg-7.1.1.tar.xz"
     HOST_CC=${HOST_CC:-cc}
     command -v "$HOST_CC" >/dev/null 2>&1 || { echo "FFmpeg's configure needs a C compiler for this computer: set HOST_CC" >&2; exit 1; }
-    B=$(native_path "$NDKBIN")
-    PATH="$NDKBIN:$PATH" bash "$ROOT/scripts/build_ffmpeg_xma.sh" "$DL/ffmpeg-7.1.1.tar.xz" "$OUT/ffmpeg-xma" \
+    # The tools by name, found on PATH: configure writes its command line into the libraries (avutil and
+    # avcodec_configuration()), and a full path would put this computer's folders (its user's name) into every
+    # libspeedbreaker.so.
+    HC=$(command -v "$HOST_CC")
+    PATH="$NDKBIN:$(dirname "$HC"):$PATH" bash "$ROOT/scripts/build_ffmpeg_xma.sh" "$DL/ffmpeg-7.1.1.tar.xz" "$OUT/ffmpeg-xma" \
         --enable-cross-compile --target-os=android --arch=aarch64 --cpu=armv8-a \
-        --cc="$B/clang$EXE" --cxx="$B/clang++$EXE" --ar="$B/llvm-ar$EXE" --nm="$B/llvm-nm$EXE" --ranlib="$B/llvm-ranlib$EXE" \
-        --strip="$B/llvm-strip$EXE" --extra-cflags="--target=aarch64-linux-android28 -O2" \
-        --extra-ldflags="--target=aarch64-linux-android28" --host-cc="$HOST_CC"
+        --cc="clang$EXE" --cxx="clang++$EXE" --ar="llvm-ar$EXE" --nm="llvm-nm$EXE" --ranlib="llvm-ranlib$EXE" \
+        --strip="llvm-strip$EXE" --extra-cflags="--target=aarch64-linux-android28 -O2" \
+        --extra-ldflags="--target=aarch64-linux-android28" --host-cc="$(basename "$HC")"
     touch "$OUT/ffmpeg-xma/.built"; echo "FFmpeg-XMA: $OUT/ffmpeg-xma";;
 *) echo "build_deps.sh: $w? (sdl3, vkh, glslang, ffmpeg)" >&2; exit 2;;
 esac; done

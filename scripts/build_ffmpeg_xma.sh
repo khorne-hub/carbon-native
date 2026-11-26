@@ -43,8 +43,10 @@ make install DESTDIR="$WORK/stage" > "$WORK/install.log"
 rm -rf "$PREFIX/include" "$PREFIX/lib"
 mv "$WORK/stage/usr/local/include" "$WORK/stage/usr/local/lib" "$PREFIX/"
 # The check: no folder of this machine in the libraries.
+# (On Windows, Git Bash: also as C:/Users/<name>, the form a tool given by its full path is written in.)
+WHOME=$(cygpath -m "${HOME:-/}" 2>/dev/null || true)
 for lib in "$PREFIX"/lib/libavcodec.a "$PREFIX"/lib/libavutil.a; do
-    if strings -a "$lib" | grep -qF -e "$WORK" -e "$ROOT" -e "$PREFIX" ${HOME:+-e "$HOME"}; then
+    if grep -a -qF -e "$WORK" -e "$ROOT" -e "$PREFIX" ${HOME:+-e "$HOME"} ${WHOME:+-e "$WHOME/"} "$lib"; then
         echo "build_ffmpeg_xma.sh: $lib names a folder of this machine" >&2
         exit 1
     fi
