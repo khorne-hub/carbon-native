@@ -3,7 +3,7 @@
 // nfsc-android: NFS: Carbon's Smooth Motion hooks (game/carbon/hfr.cpp), the
 // part that needs the game. Each entry is Most Wanted's (game/hfr.cpp) with
 // what Carbon's equivalent must do; the XEX tells where it is
-// (our notes on Smooth Motion, section 4: how to find each one).
+// (each one found in the XEX's code against Most Wanted's own).
 //
 // Until every function below is found SB_CARBON_HFR_HOOKS stays 0: none of
 // the hooks is compiled, hfr::Enabled() is false for every run, and the game

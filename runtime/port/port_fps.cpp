@@ -13,7 +13,7 @@
 // movies stay at 60 steps a second exactly as at 60, and each step is drawn
 // once more between the last one and it, from the cars' and cameras' poses
 // blended half-way (the render's side effects put back after it). Measured on
-// the Galaxy S25 Ultra (nfsc-g120).
+// the Galaxy S25 Ultra (at 120 Hz).
 //
 // 30 is the runtime's own 30 (one guest vblank every other refresh, two steps
 // a frame, the speed kept); no cap turns V-Sync off (the newest picture at

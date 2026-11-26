@@ -2,9 +2,9 @@ plugins {
     id 'com.android.application'
 }
 
-// nfsc-android. The .so files come already built (our build script copies them into
-// jniLibs): Gradle only packs them. The APK never carries the game's code: libspeedbreaker.so (the runtime with the
-// code recompiled from the player's own default.xex) is built on a PC and copied to the phone.
+// nfsc-android. The .so files come already built (scripts/android/build_apk.sh copies them into jniLibs): Gradle only
+// packs them. The APK never carries the game's code: libspeedbreaker.so (the runtime with the code recompiled from the
+// player's own default.xex) is built on the player's phone by the app (BuilderService), from the builder's kit.
 
 // The version: ../version.properties, the one place it is set (the runtime reads it too).
 def version = new Properties()
