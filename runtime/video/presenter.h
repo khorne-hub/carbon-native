@@ -181,6 +181,9 @@ namespace video
         // fewer and lighter passes, and Auto internal resolution at 1x.
         bool integratedGpuDefaults = false;
 #endif
+        // NFSMW_TILE_PROPS=1 (measurement, Adreno): vkGetDynamicRenderingTilePropertiesQCOM where the device has
+        // VK_QCOM_tile_properties (the renderer logs each pass kind's tile size once); nullptr otherwise.
+        PFN_vkGetDynamicRenderingTilePropertiesQCOM tileProperties = nullptr;
     };
 
     // nullptr when running headless.
