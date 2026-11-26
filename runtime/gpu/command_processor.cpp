@@ -212,6 +212,100 @@ namespace gpu
         std::atomic<uint64_t> s_draws{ 0 };
         std::atomic<uint32_t> s_counter{ 0 };        // Xenia's counter_: swaps + vblanks (two threads count)
         uint64_t s_binMask = ~0ull, s_binSelect = ~0ull;
+
+        // nfsc-mali10: the later tiles' replays of a buffer, not read again (Android port, the CP's time on Malis).
+        // Untiled rendering (renderer.cpp TileShift) draws tile 0 over the whole frame and drops every draw of the
+        // later tiles; at 720p with 2x MSAA Carbon draws its scene in two tiles, each a call of the same indirect
+        // buffer under its window offset, so the CP still read and applied half of a frame's draws for nothing (an
+        // open view over the city: 3,500 of 7,200, with their constants and states). A buffer called under tile 0
+        // (MSAA on, window offsets on, offset 0) is recorded as it runs: the registers it writes (their last values),
+        // the last vertex and pixel shader it loads, the bin mask and select if it sets them, and whether it holds
+        // anything else: a packet other than register and constant writes, shader loads, draws, bin masks and
+        // calls of further buffers (which run inside the recording), a predicated packet, a write to a register
+        // with a side effect (a fence, the ring's pointer, the gamma ramp, the tile's own offset, scissor or
+        // target), or a draw a later tile wouldn't drop (no MSAA, offsets off, a resolve). The same buffer called
+        // again that frame under a later tile's offset, with the same target and recorded clean, isn't read: its
+        // registers, shaders and bins are set as it left them, which is what reading it did (its draws are dropped
+        // either way). NFSC_TILE_REPLAY=0: read as before; =alt: skipped in odd 120-frame windows only (A/B).
+        int s_trMode = [] {
+            const char* v = std::getenv("NFSC_TILE_REPLAY");
+#ifdef __ANDROID__
+            return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
+#else
+            return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '0' ? 0 : 1;
+#endif
+        }();
+        bool s_trRec = false;              // recording a tile 0 buffer
+        const char* s_trUnclean = nullptr; // why the one being recorded can't be skipped
+        uint64_t s_trBits[(REGISTER_COUNT + 63) / 64];  // the registers a later tile's run writes
+        uint32_t s_trVals[REGISTER_COUNT];               // their last value in that run
+        uint64_t s_trDraws = 0;
+        struct TrShader
+        {
+            bool set = false;
+            const uint32_t* words = nullptr;  // guest memory (IM_LOAD), or `copy` (IM_LOAD_IMMEDIATE)
+            uint32_t dwords = 0;
+            std::vector<uint32_t> copy;
+        };
+        TrShader s_trShader[2];
+        // Predicated packets (D3D's tiling: one applies where the bin select meets the bin mask). Carbon's: the masks
+        // FFFFFFFF (every tile) and 80000000 (the first tile only: tile 0's select has bit 31, the later ones' 0xC,
+        // 0x30 don't). A packet that runs under tile 0 is of the later tiles' run too (s_trLater) if its mask holds
+        // every low bit, of tile 0's alone if none; another mask, or one left out under tile 0: not recorded. Only
+        // what the later tiles' run does is replayed (its registers' last values, shaders, bin mask), and a later
+        // tile's select is checked to be of that kind (low bits, no bit 31) before it is.
+        bool s_trLater = true;      // the packet being run runs under the later tiles too
+        bool s_trLaterBase = true;  // the buffer being run does (a call from a first-tile packet: none of it)
+        bool s_trBinMaskSet = false, s_trBinSelSet = false;
+        uint64_t s_trBinMaskLater = 0;  // the last bin mask the later tiles' run sets (s_trBinMaskSet)
+        bool s_trEntryMaskUsed = false; // a predicated packet before any mask set: tested with the mask as called
+        bool s_trMaskPending = false;   // a bin mask set by the packet being run (a later tiles' one)
+        uint64_t s_trEntryMask = 0;
+        constexpr uint64_t kTrLowBits = 0x7FFFFFFFull, kTrFirstTile = 0x80000000ull;
+        uint64_t s_trSelects[4] = {};  // the later tiles' selects seen (0xC, 0x30 at 720p)
+        uint32_t s_trSelectCount = 0;
+        uint64_t s_trSelectEpoch = 0;  // (forgotten every 600 frames: the menus' tiles aren't the city's)
+        bool s_trSomeTiles = false;    // the recording took a mask of some tiles by those selects
+        struct TrRecord
+        {
+            uint32_t ptr = 0, length = 0;
+            uint64_t frame = 0, draws = 0;
+            std::vector<std::pair<uint32_t, uint32_t>> regs;
+            TrShader shader[2];
+            bool binMaskSet = false;
+            uint64_t binMask = 0;
+            bool entryMaskUsed = false;
+            uint64_t entryMask = 0;
+            uint32_t selectCount = 0;  // someTiles: the later tiles' selects it was recorded for
+            uint64_t selects[4] = {};
+            bool someTiles = false;
+        };
+        std::vector<TrRecord> s_trRecords;
+        struct TrCounts { uint64_t recorded, unclean, skipped, skippedDraws, read, readDraws, predicateMisses; } s_tr{};
+        void TrUnclean(const char* why)
+        {
+            if (!s_trUnclean)
+                s_trUnclean = why;
+            s_trRec = false;  // (buffers it calls from here on may record on their own)
+        }
+        // Before a register write while recording (its value: TrValue / TrValues after it).
+        void TrNote(uint32_t index, uint32_t count)
+        {
+            const uint32_t end = std::min(index + count, REGISTER_COUNT);
+            if (s_trLater)
+                for (uint32_t i = index; i < end; i++)
+                    s_trBits[i >> 6] |= 1ull << (i & 63);
+            // (Targets, scissors and the raster state may change inside: each draw is checked as it comes. The window
+            // offset is what tells the tiles apart.)
+            auto hits = [&](uint32_t lo, uint32_t hi) { return index <= hi && end > lo; };
+            if (hits(0x0578, 0x057F) || hits(0x01C5, 0x01C5))
+                TrUnclean("a fence or the ring's pointer");
+            else if (hits(0x2080, 0x2080))
+                TrUnclean("the window offset");
+            else if (count == 1 && video::display_gamma::IsLutRegister(index))
+                TrUnclean("the gamma ramp");
+        }
+        bool TrOn() { return s_trMode == 1 || (s_trMode == 2 && s_frames.load(std::memory_order_relaxed) / 120 % 2 == 1); }
         std::atomic<bool> s_started{ false };
         std::atomic<uint32_t> s_vblanks{ 0 };        // guest vblank interrupts raised
         // The WAIT_REG_MEM being polled past its first check, for the hang
@@ -377,6 +471,12 @@ namespace gpu
         {
             if (index >= REGISTER_COUNT)
                 return;
+            if (s_trRec)
+            {
+                TrNote(index, 1);
+                if (s_trLater)
+                    s_trVals[index] = value;
+            }
             s_regs[index] = value;
             if (index >= 0x4000 && index < 0x4928)  // float/fetch/bool/loop constants
                 renderer::g_constantsDirty.store(true, std::memory_order_relaxed);
@@ -433,6 +533,8 @@ namespace gpu
         // shader constants in runs.
         void WriteRegistersBulk(uint32_t base, const uint8_t* src, uint32_t count)
         {
+            if (s_trRec)
+                TrNote(base, count);
             memcpy(MmioRegister(base), src, size_t(count) * 4);
             for (uint32_t m = 0; m < count; m++)
             {
@@ -440,6 +542,8 @@ namespace gpu
                 memcpy(&v, src + size_t(m) * 4, 4);
                 s_regs[base + m] = ByteSwap(v);
             }
+            if (s_trRec && s_trLater)
+                memcpy(s_trVals + base, s_regs + base, size_t(count) * 4);
             if (base < 0x4928 && base + count > 0x4000)  // float/fetch/bool/loop constants
                 renderer::g_constantsDirty.store(true, std::memory_order_relaxed);
         }
@@ -574,10 +678,322 @@ namespace gpu
             fputs(FormatHistory().c_str(), stderr);
         }
 
+        // nfsc-mali10, NFSC_IB_STATS=1 (measuring): what the indirect buffers entered while a later tile's window offset is
+        // set cost the CP (untiled rendering skips their draws: tile 0 drew the whole frame), every 5 s; and the
+        // top-level buffers of a few frames (address, size, window offset, draws) once.
+        const bool s_ibStats = [] { const char* v = std::getenv("NFSC_IB_STATS"); return v && v[0] == '1'; }();
+        int s_ibDepth = 0;
+        uint64_t s_ibLaterNs = 0, s_ibLater = 0, s_ibLaterDraws = 0, s_ibAllNs = 0, s_ibAll = 0, s_ibAllDraws = 0;
+        void ExecuteBuffer(Reader& r, PPCContext& ctx);
+        void IbStatsRun(Reader& ib, PPCContext& ctx, uint32_t ptr, uint32_t length);
+
+        // A buffer called (s_trMode): with window offset 0 it runs recorded (a tile 0's call; anything else turns
+        // unclean at its first draw); under a later tile's offset, with MSAA and offsets on as it starts and recorded
+        // clean this frame, it isn't read (its state set as it left it). True: done here; false: run it as usual.
+        uint64_t s_trRecId = 0;
+        size_t s_trUsed = 0;  // s_trRecords in use (this frame's); the rest kept for their vectors
+        std::unordered_map<const char*, uint64_t> s_trWhy;  // why tile 0's buffers with draws weren't recorded (10 s)
+        void TrLog()
+        {
+            if (s_trMode == 2)
+            {
+                // (=alt: each switch logged, the marks of an A/B: "[tiles] alt 1" skipping, "alt 0" reading.)
+                static int was = -1;
+                const int on = TrOn() ? 1 : 0;
+                if (on != was)
+                {
+                    was = on;
+                    fprintf(stderr, "[tiles] alt %d\n", on);
+                }
+            }
+            static auto last = std::chrono::steady_clock::now();
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last < std::chrono::seconds(10))
+                return;
+            last = now;
+            fprintf(stderr, "[tiles] in 10 s, later tiles' buffers: %llu skipped (%llu draws not read), %llu read (%llu draws); "
+                "tile 0's recorded clean %llu, not %llu; predicates not met %llu; masks/select now %016llX/%016llX%s\n",
+                (unsigned long long)s_tr.skipped, (unsigned long long)s_tr.skippedDraws, (unsigned long long)s_tr.read,
+                (unsigned long long)s_tr.readDraws, (unsigned long long)s_tr.recorded, (unsigned long long)s_tr.unclean,
+                (unsigned long long)s_tr.predicateMisses, (unsigned long long)s_binMask, (unsigned long long)s_binSelect,
+                s_trMode == 2 ? " (alt)" : "");
+            for (const auto& [why, n] : s_trWhy)
+                fprintf(stderr, "[tiles]   not recorded (MSAA): %s %llu\n", why, (unsigned long long)n);
+            s_trWhy.clear();
+            s_tr = TrCounts{};
+        }
+        bool TrCall(Reader& ib, PPCContext& ctx, uint32_t ptr, uint32_t length)
+        {
+            const uint64_t frame = s_frames.load(std::memory_order_relaxed);
+            TrLog();
+            if (s_regs[0x2080] != 0)
+            {
+                // A later tile's: its draws dropped only with MSAA and window offsets on (else drawn as usual), and
+                // not a resolve's EDRAM mode left from before it (its draws would resolve until it sets its own).
+                if (((s_regs[0x2000] >> 16) & 3) == 0 || !((s_regs[0x2205] >> 16) & 1) || (s_regs[0x2208] & 7) == 6)
+                    return false;
+                // (The selects later tiles use, for the masks of some tiles: see ExecuteType3.)
+                if ((s_binSelect & kTrLowBits) != 0 && (s_binSelect & ~kTrLowBits) == 0 && s_trSelectCount < 4 &&
+                    std::find(s_trSelects, s_trSelects + s_trSelectCount, s_binSelect) == s_trSelects + s_trSelectCount)
+                    s_trSelects[s_trSelectCount++] = s_binSelect;
+                if (TrOn())
+                    for (size_t i = 0; i < s_trUsed; i++)
+                    {
+                        const TrRecord& rec = s_trRecords[i];
+                        if (rec.ptr != ptr || rec.length != length || rec.frame != frame)
+                            continue;
+                        // A later tile's select (low bits, not the first tile's bit 31: its predicated packets run as
+                        // the recording took them), and the mask as called the same where the recording tested with it.
+                                const bool applies = (s_binSelect & kTrLowBits) != 0 && (s_binSelect & ~kTrLowBits) == 0 &&
+                            (!rec.entryMaskUsed || s_binMask == rec.entryMask) &&
+                            (!rec.someTiles || std::find(rec.selects, rec.selects + rec.selectCount, s_binSelect) != rec.selects + rec.selectCount);
+                        if (!applies)
+                        {
+                            s_tr.predicateMisses++;
+                            static int logged = 0;
+                            if (logged < 12)
+                            {
+                                logged++;
+                                fprintf(stderr, "[tiles] predicates not as recorded: buffer %08X, select %llX, mask %llX (recorded with %llX: %d)\n",
+                                    ptr, (unsigned long long)s_binSelect, (unsigned long long)s_binMask, (unsigned long long)rec.entryMask,
+                                    int(rec.entryMaskUsed));
+                            }
+                            break;
+                        }
+                        for (const auto& [index, value] : rec.regs)
+                            WriteRegister(index, value);
+                        for (uint32_t t = 0; t < 2; t++)
+                            if (rec.shader[t].set)
+                                renderer::LoadShader(t, rec.shader[t].words ? rec.shader[t].words : rec.shader[t].copy.data(),
+                                    rec.shader[t].dwords);
+                        if (rec.binMaskSet)
+                            s_binMask = rec.binMask;
+                        s_tr.skipped++;
+                        s_tr.skippedDraws += rec.draws;
+                        return true;
+                    }
+                s_tr.read++;
+                const uint64_t d0 = s_draws.load(std::memory_order_relaxed);
+                if (s_ibStats)
+                    IbStatsRun(ib, ctx, ptr, length);
+                else
+                    ExecuteBuffer(ib, ctx);
+                s_tr.readDraws += s_draws.load(std::memory_order_relaxed) - d0;
+                return true;
+            }
+            // Offset 0: recorded as it runs.
+            if (s_trUsed && s_trRecords[0].frame != frame)
+                s_trUsed = 0;
+            if (frame / 600 != s_trSelectEpoch)
+            {
+                s_trSelectEpoch = frame / 600;
+                s_trSelectCount = 0;
+            }
+            std::memset(s_trBits, 0, sizeof(s_trBits));
+            s_trUnclean = nullptr;
+            s_trDraws = 0;
+            for (TrShader& sh : s_trShader)
+                sh = TrShader{};
+            s_trBinMaskSet = s_trBinSelSet = false;
+            s_trEntryMaskUsed = false;
+            s_trEntryMask = s_binMask;
+            s_trLater = s_trLaterBase = true;
+            s_trSomeTiles = false;
+            const uint64_t id = ++s_trRecId;
+            s_trRec = true;
+            if (s_ibStats)
+                IbStatsRun(ib, ctx, ptr, length);
+            else
+                ExecuteBuffer(ib, ctx);
+            // Clean: still recording (TrUnclean stops it), no buffer inside started a recording of its own.
+            const bool clean = s_trRec && s_trRecId == id && !s_trUnclean;
+            s_trRec = false;
+            if (!clean || s_trDraws == 0)
+            {
+                if (!clean && s_trDraws)
+                {
+                    s_tr.unclean++;
+                    if (s_trUnclean && ((s_regs[0x2000] >> 16) & 3) != 0)
+                        s_trWhy[s_trUnclean]++;
+                    static std::unordered_set<const char*> logged;
+                    if (s_trUnclean && (((s_regs[0x2000] >> 16) & 3) != 0) && logged.insert(s_trUnclean).second)
+                        fprintf(stderr, "[tiles] a buffer (%08X, %u dwords, %llu draws) with MSAA not recorded: %s\n", ptr, length,
+                            (unsigned long long)s_trDraws, s_trUnclean);
+                }
+                return true;
+            }
+            if (s_trUsed >= 64)
+                return true;
+            if (s_trUsed == s_trRecords.size())
+                s_trRecords.emplace_back();
+            TrRecord& rec = s_trRecords[s_trUsed++];
+            rec.ptr = ptr;
+            rec.length = length;
+            rec.frame = frame;
+            rec.draws = s_trDraws;
+            rec.regs.clear();
+            for (uint32_t w = 0; w < (REGISTER_COUNT + 63) / 64; w++)
+                for (uint64_t bits = s_trBits[w]; bits; bits &= bits - 1)
+                {
+                    const uint32_t index = w * 64 + uint32_t(__builtin_ctzll(bits));
+                    rec.regs.emplace_back(index, s_trVals[index]);
+                }
+            rec.shader[0] = s_trShader[0];
+            rec.shader[1] = s_trShader[1];
+            rec.binMaskSet = s_trBinMaskSet;
+            rec.binMask = s_trBinMaskLater;
+            rec.entryMaskUsed = s_trEntryMaskUsed;
+            rec.entryMask = s_trEntryMask;
+            rec.someTiles = s_trSomeTiles;
+            rec.selectCount = s_trSelectCount;
+            std::copy(s_trSelects, s_trSelects + 4, rec.selects);
+            s_tr.recorded++;
+            return true;
+        }
+
+        void IbStatsRun(Reader& ib, PPCContext& ctx, uint32_t ptr, uint32_t length)
+        {
+            const uint32_t wo = s_regs[0x2080];
+            const bool msaa = ((s_regs[0x2000] >> 16) & 3) != 0;
+            const bool woEn = (s_regs[0x2205] >> 16) & 1;
+            const bool later = s_ibDepth == 0 && msaa && woEn && wo != 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            const uint64_t d0 = s_draws.load(std::memory_order_relaxed), w0 = renderer::g_cpWaitNs;
+            s_ibDepth++;
+            ExecuteBuffer(ib, ctx);
+            s_ibDepth--;
+            if (s_ibDepth)
+                return;
+            // (Busy: the waits inside left out, as the CP's busy time.)
+            const uint64_t wall = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            const uint64_t ns = wall - std::min(wall, renderer::g_cpWaitNs - w0);
+            const uint64_t d = s_draws.load(std::memory_order_relaxed) - d0;
+            s_ibAllNs += ns;
+            s_ibAll++;
+            s_ibAllDraws += d;
+            if (later)
+            {
+                s_ibLaterNs += ns;
+                s_ibLater++;
+                s_ibLaterDraws += d;
+            }
+            static int logged = 0;
+            if (logged < 300 && d >= 20)
+            {
+                logged++;
+                fprintf(stderr, "[ibs] buffer %08X %u dwords: window offset %08X msaa %d offset on %d, %llu draws, %.2f ms\n", ptr, length, wo,
+                    int(msaa), int(woEn), (unsigned long long)d, double(ns) / 1e6);
+            }
+            static auto last = std::chrono::steady_clock::now();
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last >= std::chrono::seconds(5))
+            {
+                fprintf(stderr, "[ibs] 5 s: top-level buffers %llu (%llu draws, %.1f ms), of them under a later tile's offset %llu (%llu draws, %.1f ms)\n",
+                    (unsigned long long)s_ibAll, (unsigned long long)s_ibAllDraws, double(s_ibAllNs) / 1e6, (unsigned long long)s_ibLater,
+                    (unsigned long long)s_ibLaterDraws, double(s_ibLaterNs) / 1e6);
+                s_ibLaterNs = s_ibLater = s_ibLaterDraws = s_ibAllNs = s_ibAll = s_ibAllDraws = 0;
+                last = now;
+            }
+        }
+
         bool ExecuteType3(Reader& r, uint32_t packet, PPCContext& ctx)
         {
             uint32_t opcode = (packet >> 8) & 0x7F;
             uint32_t count = ((packet >> 16) & 0x3FFF) + 1;
+
+            if (s_trRec)
+            {
+                // Recording a tile 0 buffer (see s_trMode): what it holds besides what a replay sets again.
+                s_trLater = s_trLaterBase;
+                if (packet & 1)
+                {
+                    // Applied here (else a later tile might apply what tile 0 didn't): the mask it was tested with.
+                    if ((s_binSelect & s_binMask) == 0 || opcode == PM4_XE_SWAP)
+                    {
+                        TrUnclean("a predicated packet left out");
+                        static int logged = 0;
+                        if (logged < 12)
+                        {
+                            logged++;
+                            fprintf(stderr, "[tiles] predicated packet left out under tile 0: opcode %02X, select %llX, mask %llX (set inside %d)\n",
+                                opcode, (unsigned long long)s_binSelect, (unsigned long long)s_binMask, int(s_trBinMaskSet));
+                        }
+                    }
+                    else
+                    {
+                        if (!s_trBinMaskSet)
+                            s_trEntryMaskUsed = true;
+                        const uint64_t m = s_binMask;
+                        // A mask of some tiles (a draw over part of the screen: 0x3F, 0xC...): of the later tiles' run
+                        // if it holds every later tile's select seen (s_trSelects: 0xC and 0x30 at 720p), of tile 0's
+                        // alone if none of them.
+                        uint32_t hit = 0;
+                        for (uint32_t i = 0; i < s_trSelectCount; i++)
+                            hit += (m & s_trSelects[i]) != 0;
+                        if ((m & ~(kTrLowBits | kTrFirstTile)) != 0)
+                            TrUnclean("a bin mask past bit 31");
+                        else if ((m & kTrLowBits) == 0)
+                            s_trLater = false;  // the first tile's alone
+                        else if ((m & kTrLowBits) == kTrLowBits)
+                            ;  // every tile's
+                        else if (s_trSelectCount && hit == s_trSelectCount)
+                            s_trSomeTiles = true;
+                        else if (s_trSelectCount && hit == 0)
+                        {
+                            s_trLater = false;
+                            s_trSomeTiles = true;
+                        }
+                        else
+                            TrUnclean("a bin mask of some tiles");
+                    }
+                }
+                switch (opcode)
+                {
+                case PM4_NOP: case PM4_INVALIDATE_STATE: case PM4_CONTEXT_UPDATE: case PM4_WAIT_FOR_IDLE:
+                case PM4_SET_CONSTANT: case PM4_LOAD_ALU_CONSTANT: case PM4_SET_CONSTANT2: case PM4_SET_SHADER_CONSTANTS:
+                case PM4_IM_LOAD: case PM4_IM_LOAD_IMMEDIATE: case PM4_INDIRECT_BUFFER: case PM4_INDIRECT_BUFFER_PFD:
+                // An event (VGT_EVENT_INITIATOR, a register); the screen extents D3D's tiling asks for (the same constant
+                // words to the same address each time: what tile 0 stored is there); a visibility query's status bits
+                // (ORed in: the same again).
+                case PM4_EVENT_WRITE: case PM4_EVENT_WRITE_EXT:
+                    break;
+                case PM4_VIZ_QUERY:
+                    TrNote(REG_PA_SC_VIZ_QUERY_STATUS_0, 2);
+                    break;
+                case PM4_SET_BIN_MASK: case PM4_SET_BIN_MASK_LO: case PM4_SET_BIN_MASK_HI:
+                    if (!s_trLater)
+                        TrUnclean("a first tile's bin mask");
+                    else
+                        s_trMaskPending = true;  // (its value taken after it runs: ExecuteBuffer)
+                    break;
+                case PM4_SET_BIN_SELECT: case PM4_SET_BIN_SELECT_LO: case PM4_SET_BIN_SELECT_HI:
+                    s_trBinSelSet = true;
+                    TrUnclean("the bin select");  // (what tells the tiles' predicated packets apart)
+                    break;
+                case PM4_DRAW_INDX: case PM4_DRAW_INDX_2:
+                {
+                    // A draw a later tile drops (renderer.cpp Draw: TileShift), not a resolve.
+                    const uint32_t mode = s_regs[0x2208] & 7;  // RB_MODECONTROL edram_mode
+                    if (mode == 6)
+                        TrUnclean("a resolve");
+                    else if (((s_regs[0x2000] >> 16) & 3) == 0 || !((s_regs[0x2205] >> 16) & 1))
+                        TrUnclean("a draw without MSAA or window offsets");
+                    s_trDraws++;
+                    break;
+                }
+                default:
+                {
+                    static const std::vector<std::string> names = [] {
+                        std::vector<std::string> v(128);
+                        for (int i = 0; i < 128; i++)
+                            v[i] = std::format("another packet ({:02X})", i);
+                        return v;
+                    }();
+                    TrUnclean(names[opcode & 0x7F].c_str());
+                }
+                    break;
+                }
+            }
 
             if ((packet & 1) && ((s_binSelect & s_binMask) == 0 || opcode == PM4_XE_SWAP))
             {
@@ -915,6 +1331,25 @@ namespace gpu
                 uint32_t length = r.Read() & 0xFFFFF;
                 r.Skip(count - 2);
                 Reader ib{ Physical(ptr), length * 4 + 4, 0, length * 4 };  // +4: never wrap
+                if (s_trMode && !s_trRec && TrCall(ib, ctx, ptr, length))
+                    return true;
+                if (s_trRec)
+                {
+                    // Recording: a call from a first tile's packet is the first tile's all through.
+                    const bool base = s_trLaterBase;
+                    s_trLaterBase = s_trLater;
+                    if (s_ibStats)
+                        IbStatsRun(ib, ctx, ptr, length);
+                    else
+                        ExecuteBuffer(ib, ctx);
+                    s_trLaterBase = base;
+                    return true;
+                }
+                if (s_ibStats)
+                {
+                    IbStatsRun(ib, ctx, ptr, length);
+                    return true;
+                }
                 ExecuteBuffer(ib, ctx);
                 return true;
             }
@@ -1177,6 +1612,11 @@ namespace gpu
                 uint32_t id = d & 0x3F;
                 if (d & 0x100)
                     s_regs[id < 32 ? REG_PA_SC_VIZ_QUERY_STATUS_0 : REG_PA_SC_VIZ_QUERY_STATUS_1] |= 1u << (id & 31);
+                if (s_trRec && s_trLater)
+                {
+                    s_trVals[REG_PA_SC_VIZ_QUERY_STATUS_0] = s_regs[REG_PA_SC_VIZ_QUERY_STATUS_0];
+                    s_trVals[REG_PA_SC_VIZ_QUERY_STATUS_1] = s_regs[REG_PA_SC_VIZ_QUERY_STATUS_1];
+                }
                 return true;
             }
 
@@ -1240,6 +1680,14 @@ namespace gpu
                 const auto* words = reinterpret_cast<const uint32_t*>(Physical(addrType & ~3u));
                 DumpShader(addrType & 3, words, startSize & 0xFFFF);
                 renderer::LoadShader(addrType & 3, words, startSize & 0xFFFF);
+                if (s_trRec && s_trLater && (addrType & 3) < 2)
+                {
+                    TrShader& sh = s_trShader[addrType & 3];
+                    sh.set = true;
+                    sh.words = words;
+                    sh.dwords = startSize & 0xFFFF;
+                    sh.copy.clear();
+                }
                 return true;
             }
             case PM4_IM_LOAD_IMMEDIATE:
@@ -1255,6 +1703,14 @@ namespace gpu
                 r.Skip(count - 2 - size);
                 DumpShader(type & 3, words.data(), size);
                 renderer::LoadShader(type & 3, words.data(), size);
+                if (s_trRec && s_trLater && (type & 3) < 2)
+                {
+                    TrShader& sh = s_trShader[type & 3];
+                    sh.set = true;
+                    sh.copy = words;
+                    sh.words = nullptr;
+                    sh.dwords = size;
+                }
                 return true;
             }
 
@@ -1282,6 +1738,8 @@ namespace gpu
                     continue;
                 if ((packet >> 30) != 2)
                     Record(packet, r);
+                if (s_trRec)
+                    s_trLater = s_trLaterBase;  // (type 3 packets: their predicate may say otherwise)
                 switch (packet >> 30)
                 {
                 case 0:  // write `count` registers from `base` (or one register repeatedly)
@@ -1310,6 +1768,15 @@ namespace gpu
                     break;
                 case 3:
                     ExecuteType3(r, packet, ctx);
+                    if (s_trMaskPending)
+                    {
+                        s_trMaskPending = false;
+                        if (s_trRec)
+                        {
+                            s_trBinMaskSet = true;
+                            s_trBinMaskLater = s_binMask;
+                        }
+                    }
                     break;
                 }
             }
