@@ -5738,7 +5738,12 @@ void main()
         {
             if (GuestVblankDivider() == 2 && GuestVblank().HoldMultiple() == 4)
                 return 2;  // (steady at 120: the game at 30, three made pictures a pair)
-            static int most = 0;
+            // At 120 with generated pictures (a guest vblank every 2nd refresh) the refreshes a late game picture leaves
+            // get made pictures too, up to 2 a pair, by default (nfsc-fps, FPS.md: Galaxy on its battery profile, racing,
+            // 84 -> 109 shown a second and the worst 1 % on screen 41.6 -> 25 ms, the game 43 -> 31 a second). Not at 30
+            // on a 60 Hz panel (frame generation at 30: its own pairs). NFSC_FRAMEGEN_FILL=0|1|2|alt:<s>[:n] decides.
+            constexpr int kFillAt120 = 2;
+            static int most = -1;  // (-1: not chosen by env.txt)
             static double alt = 0.0;
             static const bool parsed = [] {
                 const char* v = std::getenv("NFSC_FRAMEGEN_FILL");
@@ -5760,6 +5765,8 @@ void main()
                 return true;
             }();
             (void)parsed;
+            if (most < 0)
+                return GuestVblankDivider() == 1 ? kFillAt120 : 0;
             if (alt <= 0.0)
                 return most;
             static const int64_t start = NowNs();
