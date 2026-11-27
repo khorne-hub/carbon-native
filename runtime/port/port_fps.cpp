@@ -88,7 +88,10 @@ namespace port::fps
         // Safe mode: 60 at most, for this start only (the choice stays saved).
         const int fps = SafeMode() && (P().fps == 0 || P().fps > 60) ? 60 : P().fps;
         // The game's rate (the runtime's Frame Rate: 30, 60 or Auto).
-        const int game = fps == 30 ? 30 : fps < 0 ? settings::kFrameRateAuto : 60;
+        // Steady frame rate (SteadyWanted): 60, or 90/120 with generated in-between pictures, as Auto (an even 30
+        // when 60 isn't held; at 120 the presenter then makes three pictures between each two of the game's).
+        const bool steady = SteadyWanted() && (fps == 60 || (fps > 60 && FrameGenWanted()));
+        const int game = fps == 30 ? 30 : fps < 0 || steady ? settings::kFrameRateAuto : 60;
         if (settings::GetInt(settings::Id::FrameRate) != game)
             settings::Set(settings::Id::FrameRate, game);
         // No cap: V-Sync off; any cap: on (the display paces the pictures).
@@ -100,7 +103,11 @@ namespace port::fps
         if (settings::GetBool(settings::Id::SmoothMotion) != smooth && !std::getenv("NFSC_FPS"))  // (NFSC_FPS: settings.toml left as saved)
             settings::Set(settings::Id::SmoothMotion, smooth ? 1.0 : 0.0);
         // The display: the chosen rate (0: the fastest it has), or 60.
-        const float hz = fps == 0 ? 1000.0f : fps > 60 ? float(fps) : 60.0f;
+        float hz = fps == 0 ? 1000.0f : fps > 60 ? float(fps) : 60.0f;
+        // NFSC_PANEL_HZ=<hz> (env.txt, measurements only): the display asked for that rate instead (the game's own
+        // rate as chosen: 60 on a 120 Hz panel, each frame held 2 refreshes).
+        if (const char* v = std::getenv("NFSC_PANEL_HZ"); v && std::atoi(v) >= 30)
+            hz = float(std::atoi(v));
         jni::SetRefreshRate(hz);
         jni::SetSustained(P().sustained);
         jni::KeepScreenOn(P().keepOn);

@@ -38,6 +38,15 @@ namespace port
         // In-between pictures at Target FPS 90/120: 0 Auto (FrameGenWanted), 1 generated from the game's two around
         // them (video/frame_gen.h: a few compute passes), 2 redrawn by the game (Smooth Motion: nearly a frame each).
         int frameGen = 0;
+        // Frame generation at 30 (the MH ports' "Frame generation"): with the game at 30 on a 60 Hz screen, a picture
+        // made between each two of the game's (video/frame_gen.h), 60 shown. Off by default.
+        bool frameGen30 = false;
+        // Steady frame rate (the MH ports' "Steady frame rate"): when the phone can't hold the target, an even half
+        // instead of swinging between the two. 60: the game at 60 or an even 30 (Frame Rate Auto's rule, video/
+        // frame_rate_policy.h); 90/120 with generated in-between pictures: the game at 60, or at an even 30 with three
+        // made pictures between each two (120 shown); 90/120 redrawn: an even 60 while two pictures a step don't fit
+        // (game/carbon/hfr.cpp, from the next start). Off by default.
+        bool steady = false;
         // Touch controls.
         bool touch = true;
         Steer steer = Steer::Buttons;  // arrows, as mobile racing games
@@ -140,6 +149,11 @@ namespace port
     // measurements) decides for a start, the saved choice untouched.
     bool FrameGenWanted();
     bool FrameGenAutoWanted();
+    // Any thread: frame generation at 30 (Prefs::frameGen30); NFSC_FRAMEGEN30=0|1|alt:<s> (env.txt, measurements)
+    // decides for a start (alt: on and off in turns of s seconds), the saved choice untouched.
+    bool FrameGen30Wanted();
+    // Any thread: Prefs::steady; NFSC_STEADY=0|1 (env.txt, measurements) decides for a start.
+    bool SteadyWanted();
     bool SavePrefs();
     std::filesystem::path DataDir();   // XDG_DATA_HOME/speedbreaker-carbon
     std::filesystem::path GameDir();   // NFSMW_GAME_DIR

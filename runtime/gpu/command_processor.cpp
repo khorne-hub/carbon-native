@@ -1959,8 +1959,10 @@ namespace gpu
             uint64_t slips = 0, count = 0, holdChanges = 0;
             while (true)
             {
+                const int divider = video::GuestVblankDivider();
+                clock.SetDivider(divider, video::HoldAtDivider());
                 next = clock.Next(next);
-                for (int k = video::GuestVblankDivider(); k > 1; k--)  // Frame Rate 30: every other refresh
+                for (int k = divider; k > 1; k--)  // Frame Rate 30: every other refresh
                     next = clock.Next(next);
                 // To the vblank in guest time: a suspension before it moves
                 // it on by exactly the time suspended, so the guest sees one

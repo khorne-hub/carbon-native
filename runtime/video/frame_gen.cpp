@@ -273,7 +273,8 @@ layout(set = 0, binding = 3, rgba8) uniform writeonly image2D gen;
 layout(set = 0, binding = 4, rgba8) uniform writeonly image2D hist;
 layout(set = 0, binding = 5) uniform sampler2D hm;  // B's 1/4 level: its green, the HUD's mask
 layout(push_constant) uniform P { vec4 a; vec4 b; vec4 c; } u;
-// a: size, 1 / size; b: t, 1 = make the picture (0: B into the history only), the same-pixel threshold, -;
+// a: size, 1 / size; b: t, 1 = make the picture (0: B into the history only), the same-pixel threshold, 1 = B not
+// into the history (a second picture of the pair: it is there);
 // c: 1 / the field's size in pixels, the poor-match cost range
 bool in_hud(vec2 x) { return texelFetch(hm, ivec2(x * 0.25), 0).g > 0.5; }
 float maxc(vec4 d) { return max(max(d.r, d.g), d.b); }
@@ -295,7 +296,8 @@ void main()
     if (p.x >= int(u.a.x) || p.y >= int(u.a.y))
         return;
     vec4 c1 = texelFetch(pb, p, 0);
-    imageStore(hist, p, vec4(c1.rgb, 1.0));
+    if (u.b.w < 0.5)
+        imageStore(hist, p, vec4(c1.rgb, 1.0));
     if (u.b.y < 0.5)
         return;
     vec4 c0 = texelFetch(pa, p, 0);
@@ -360,7 +362,7 @@ void main()
             Pass levels, search, refine, clean, compose;
             VkSampler nearest = VK_NULL_HANDLE, linear = VK_NULL_HANDLE;
             uint32_t w = 0, h = 0, lw[5] = {}, lh[5] = {}, fw[5] = {}, fh[5] = {};
-            Img hist[3], lv[3][5], fd[5], vm, gen;
+            Img hist[3], lv[3][5], fd[5], vm, gen[3];  // gen[1], gen[2]: more pictures of a pair (made when first asked for)
             int ring = 0;  // the newest history slot
             int have = 0;  // pictures in a row the history holds
             std::vector<VkImageView> views[kSlots];  // the game's pictures' views, per frame slot
@@ -368,6 +370,7 @@ void main()
             VkQueryPool queries = VK_NULL_HANDLE;
             float tsPeriod = 1.0f;
             bool timed[kSlots] = {};
+            int timedMore[kSlots] = {};  // more pictures of the pair timed in that slot
             Stats stats;
             // tests
             int evalLeft = 0, evalEvery = 20, shotsLeft = 0, shotsEvery = 60;
@@ -444,7 +447,7 @@ void main()
             vkCreateSampler(s.device, &sci, nullptr, &s.nearest);
             sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
             vkCreateSampler(s.device, &sci, nullptr, &s.linear);
-            // GPU time: two timestamps a frame slot, where the queue has them.
+            // GPU time: three timestamps a frame slot (the start, the pair's picture, its more pictures), where the queue has them.
             uint32_t families = 0;
             vkGetPhysicalDeviceQueueFamilyProperties(s_gpu.physical, &families, nullptr);
             std::vector<VkQueueFamilyProperties> props(families);
@@ -456,7 +459,7 @@ void main()
             {
                 VkQueryPoolCreateInfo qi{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
                 qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-                qi.queryCount = kSlots * 2;
+                qi.queryCount = kSlots * 3;
                 if (vkCreateQueryPool(s.device, &qi, nullptr, &s.queries) != VK_SUCCESS)
                     s.queries = VK_NULL_HANDLE;
             }
@@ -543,7 +546,8 @@ void main()
             for (int k = 1; k <= 4; k++)
                 FreeImg(s.fd[k]);
             FreeImg(s.vm);
-            FreeImg(s.gen);
+            for (Img& g : s.gen)
+                FreeImg(g);
             if (s.readback)
             {
                 vkDestroyBuffer(s.device, s.readback, nullptr);
@@ -561,7 +565,7 @@ void main()
         // frames in flight are done with the old ones: Record's caller waits for them first, see Paired).
         bool ImagesFor(uint32_t w, uint32_t h)
         {
-            if (s.w == w && s.h == h && s.gen.image)
+            if (s.w == w && s.h == h && s.gen[0].image)
                 return true;
             FreeImages();
             s.lw[1] = (w + 3) / 4, s.lh[1] = (h + 3) / 4;
@@ -580,7 +584,7 @@ void main()
             for (int k = 1; k <= 4 && ok; k++)
                 ok = MakeImg(s.fd[k], VK_FORMAT_R16G16B16A16_SFLOAT, s.fw[k], s.fh[k]);
             ok = ok && MakeImg(s.vm, VK_FORMAT_R16G16B16A16_SFLOAT, s.fw[1], s.fh[1]) &&
-                MakeImg(s.gen, VK_FORMAT_R8G8B8A8_UNORM, w, h, VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+                MakeImg(s.gen[0], VK_FORMAT_R8G8B8A8_UNORM, w, h, VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
             if (!ok)
             {
                 fprintf(stderr, "[framegen] its images (%ux%u) could not be made\n", w, h);
@@ -619,7 +623,8 @@ void main()
             for (int k = 1; k <= 4; k++)
                 add(s.fd[k]);
             add(s.vm);
-            add(s.gen);
+            for (Img& g : s.gen)
+                add(g);
             if (!b.empty())
                 vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
                     uint32_t(b.size()), b.data());
@@ -706,12 +711,13 @@ void main()
             Dispatch(cmd, s.clean, bm, 2, pm, sizeof(pm), s.fw[1], s.fh[1]);
         }
 
-        // pass 5 (and the history): make 0 B into the history only, 1 the made picture too
-        void RecordCompose(VkCommandBuffer cmd, VkImageView pb, int a, int b, float t, bool make)
+        // pass 5 (and the history): make 0 B into the history only, 1 the made picture too, into gen[k]; `again`: a
+        // second picture of the pair (B is in the history already)
+        void RecordCompose(VkCommandBuffer cmd, VkImageView pb, int a, int b, float t, bool make, int k = 0, bool again = false)
         {
-            const float pc[12] = { float(s.w), float(s.h), 1.0f / float(s.w), 1.0f / float(s.h), t, make ? 1.0f : 0.0f, 1.5f / 255.0f, 0,
-                1.0f / (16.0f * float(s.fw[1])), 1.0f / (16.0f * float(s.fh[1])), s.conf[0], s.conf[1] };
-            const Bind bc[] = { Tex(s.hist[a].view, true), Tex(pb, true), Tex(s.vm.view, true), Store(s.gen.view), Store(s.hist[b].view),
+            const float pc[12] = { float(s.w), float(s.h), 1.0f / float(s.w), 1.0f / float(s.h), t, make ? 1.0f : 0.0f, 1.5f / 255.0f,
+                again ? 1.0f : 0.0f, 1.0f / (16.0f * float(s.fw[1])), 1.0f / (16.0f * float(s.fh[1])), s.conf[0], s.conf[1] };
+            const Bind bc[] = { Tex(s.hist[a].view, true), Tex(pb, true), Tex(s.vm.view, true), Store(s.gen[k].view), Store(s.hist[b].view),
                 Tex(s.lv[b][1].view, false) };
             Dispatch(cmd, s.compose, bc, 6, pc, sizeof(pc), s.w, s.h);
         }
@@ -826,7 +832,7 @@ void main()
     }
 
     bool Record(const Gpu& gpu, VkCommandBuffer cmd, uint32_t slot, VkImage real, uint32_t w, uint32_t h, bool make, float t,
-        const Hud& hud, Out& out, uint32_t components)
+        const Hud& hud, Out& out, uint32_t components, const float* moreT, int more)
     {
         out = {};
         if (slot >= kSlots || !real || w < 64 || h < 64)
@@ -870,10 +876,17 @@ void main()
         const bool eval = EvalDue();
         const int gap = eval ? 2 : 1;
         make = (make || eval) && s.have >= gap;
+        // More pictures of the pair (shown before the pair's own: fill), each its own image.
+        more = make && !eval && moreT ? std::clamp(more, 0, 2) : 0;
+        for (int j = 0; j < more; j++)
+            if (!s.gen[1 + j].image && !MakeImg(s.gen[1 + j], VK_FORMAT_R8G8B8A8_UNORM, w, h, VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+                more = j;
+        if (more)
+            ToGeneral(cmd);
         if (make && s.queries)
         {
-            vkCmdResetQueryPool(cmd, s.queries, slot * 2, 2);
-            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.queries, slot * 2);
+            vkCmdResetQueryPool(cmd, s.queries, slot * 3, 3);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.queries, slot * 3);
         }
         RecordLevels(cmd, pb, w, h, b, hud);
         const int a = (b + 3 - gap) % 3;
@@ -881,16 +894,21 @@ void main()
             RecordField(cmd, a, b);
         RecordCompose(cmd, pb, a, b, eval ? 0.5f : std::clamp(t, 0.05f, 0.95f), make);
         if (make && s.queries)
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queries, slot * 3 + 1);
+        for (int j = 0; j < more; j++)
+            RecordCompose(cmd, pb, a, b, std::clamp(moreT[j], 0.05f, 0.95f), true, 1 + j, true);
+        if (make && s.queries)
         {
-            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queries, slot * 2 + 1);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queries, slot * 3 + 2);
             s.timed[slot] = true;
+            s.timedMore[slot] = more;
         }
         s.ring = b;
         s.have = std::min(s.have + 1, 3);
         if (eval)
         {
             // the made picture is between the history's two older slots; the truth the one in the middle
-            const VkImage images[4] = { s.hist[a].image, s.hist[(b + 2) % 3].image, s.hist[b].image, s.gen.image };
+            const VkImage images[4] = { s.hist[a].image, s.hist[(b + 2) % 3].image, s.hist[b].image, s.gen[0].image };
             CopySample(cmd, slot, images, 4, 1, 0.5f);
             s.evalLeft--;
             s.evalAt = s.pictures + uint64_t(s.evalEvery);
@@ -904,10 +922,14 @@ void main()
             return true;
         s.stats.made++;
         s.madeCount++;
-        out.made = s.gen.image;
+        out.made = s.gen[0].image;
+        for (int j = 0; j < more; j++)
+            out.more[j] = s.gen[1 + j].image;
+        out.moreCount = more;
+        s.stats.more += uint64_t(more);
         if (s.shotsLeft > 0 && s.pendingSlot < 0 && s.madeCount % uint64_t(s.shotsEvery) == 0)
         {
-            const VkImage images[3] = { s.hist[a].image, s.gen.image, s.hist[b].image };
+            const VkImage images[3] = { s.hist[a].image, s.gen[0].image, s.hist[b].image };
             CopySample(cmd, slot, images, 3, 2, t);
             s.shotsLeft--;
         }
@@ -921,7 +943,7 @@ void main()
 
     bool SizeChanges(uint32_t w, uint32_t h)
     {
-        return s.tried > 0 && s.gen.image && (s.w != w || s.h != h);
+        return s.tried > 0 && s.gen[0].image && (s.w != w || s.h != h);
     }
 
     void Restart()
@@ -939,16 +961,21 @@ void main()
         if (s.timed[slot])
         {
             s.timed[slot] = false;
-            uint64_t ts[2];
-            if (vkGetQueryPoolResults(s.device, s.queries, slot * 2, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
-                ts[1] >= ts[0])
+            uint64_t ts[3];
+            if (vkGetQueryPoolResults(s.device, s.queries, slot * 3, 3, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+                ts[1] >= ts[0] && ts[2] >= ts[1])
             {
-                const double ms = double(ts[1] - ts[0]) * double(s.tsPeriod) / 1e6;
+                const double ms = double(ts[1] - ts[0]) * double(s.tsPeriod) / 1e6, moreMs = double(ts[2] - ts[1]) * double(s.tsPeriod) / 1e6;
                 if (ms < 100.0)
                 {
                     s.stats.gpuMs += ms;
                     s.stats.gpuMaxMs = std::max(s.stats.gpuMaxMs, ms);
                     s.stats.gpuN++;
+                }
+                if (s.timedMore[slot] && moreMs < 100.0)
+                {
+                    s.stats.moreMs += moreMs;
+                    s.stats.moreN += uint32_t(s.timedMore[slot]);
                 }
             }
         }
@@ -964,8 +991,9 @@ void main()
     {
         if (!image || s.tried <= 0)
             return false;
-        if (image == s.gen.image)
-            return true;
+        for (const Img& g : s.gen)
+            if (g.image && image == g.image)
+                return true;
         for (const Img& im : s.hist)
             if (image == im.image)
                 return true;

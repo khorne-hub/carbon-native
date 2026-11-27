@@ -42,6 +42,8 @@ namespace video::framegen
     {
         VkImage made = VK_NULL_HANDLE;
         VkImage kept = VK_NULL_HANDLE;
+        VkImage more[2] = {};  // more pictures of the pair (Record's moreT), in their order
+        int moreCount = 0;
     };
 
     // Main thread, recording frame slot `slot` (of at most 4) of the
@@ -51,8 +53,11 @@ namespace video::framegen
     // to `real` too. False when nothing could be recorded (the history starts
     // over). `components`: 0, `real` is RGBA8; else viewed as RGBA8 with these
     // components (video::SubmitFrontImage's: a renderer image of guest words).
+    // `more` (up to 2) more pictures of the same pair at moreT (each before t:
+    // shown before the picture at t, on the refreshes the last game picture
+    // would have stayed on screen), from the same motion: one pass each.
     bool Record(const Gpu& gpu, VkCommandBuffer cmd, uint32_t slot, VkImage real, uint32_t w, uint32_t h, bool make, float t,
-        const Hud& hud, Out& out, uint32_t components = 0);
+        const Hud& hud, Out& out, uint32_t components = 0, const float* moreT = nullptr, int more = 0);
     // The history holds the last game picture of this size (a picture can be
     // made with the next).
     bool Paired(uint32_t w, uint32_t h);
@@ -72,9 +77,9 @@ namespace video::framegen
     // For the log: made pictures and their GPU time since the last call.
     struct Stats
     {
-        uint64_t made = 0, kept = 0;
-        double gpuMs = 0.0, gpuMaxMs = 0.0;
-        uint32_t gpuN = 0;
+        uint64_t made = 0, kept = 0, more = 0;
+        double gpuMs = 0.0, gpuMaxMs = 0.0, moreMs = 0.0;  // moreMs: the more pictures' passes (moreN of them timed)
+        uint32_t gpuN = 0, moreN = 0;
     };
     Stats TakeStats();
 
