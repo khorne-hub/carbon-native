@@ -1498,6 +1498,9 @@ namespace video
             // present times (two a step with Smooth Motion) beside the one on
             // screen; with 3 the acquire blocked the main thread a refresh.
             info.minImageCount = std::max(caps.minImageCount, s_androidTiming ? 4u : 2u);
+            // NFSC_SWAP_IMAGES=<n> (measurements): that many (the main thread's wait for one: the [ritmo] line).
+            if (const char* v = std::getenv("NFSC_SWAP_IMAGES"); v && std::atoi(v) >= 2)
+                info.minImageCount = std::max(caps.minImageCount, uint32_t(std::atoi(v)));
 #else
             info.minImageCount = std::max(caps.minImageCount, 2u);
 #endif
