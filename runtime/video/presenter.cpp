@@ -5693,6 +5693,8 @@ void main()
 
         int FrameGenFill()
         {
+            if (GuestVblankDivider() == 2 && GuestVblank().HoldMultiple() == 4)
+                return 2;  // (steady at 120: the game at 30, three made pictures a pair)
             static int most = 0;
             static double alt = 0.0;
             static const bool parsed = [] {
@@ -7605,8 +7607,18 @@ void main()
         // At 30 (port::FrameGen30Wanted): the game at 30 on a 60 Hz display, a guest vblank two refreshes held for its
         // refresh (VblankLock::SetDivider): a made picture on the first, the game's on the second (60 shown). Paused
         // a while when the game can't hold its 30 with it (FrameGen30Paused).
+        // Steady frame rate at 120 (port::SteadyWanted with generated pictures): the game at an even 30 (Frame Rate
+        // Auto), a guest vblank four refreshes: three made pictures (FrameGenFill) and the game's.
         if (GuestVblankDivider() == 2)
-            return port::FrameGen30Wanted() && GuestVblank().HoldMultiple() == 2 && !FrameGen30Paused();
+        {
+            if (FrameGen30Paused())
+                return false;
+            if (GuestVblank().HoldMultiple() == 2)
+                return port::FrameGen30Wanted();
+            double period = 0;
+            int64_t grid = 0;
+            return GuestVblank().HoldMultiple() == 4 && port::SteadyWanted() && port::FrameGenWanted() && HfrOffered() && !HfrGrid(period, grid);
+        }
         // Generated in-between pictures chosen (port::FrameGenWanted) and shown where Smooth Motion's would be at
         // 120 Hz: the guest vblank locked to every 2nd refresh, presents timed by the driver (not a 90 Hz grid).
         if (!port::FrameGenWanted() || GuestVblankDivider() != 1)

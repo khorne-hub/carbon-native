@@ -555,6 +555,22 @@ namespace port
                                 "more frame.")))
                         P().frameGen = k == 0 ? 1 : 2;
                 }
+                // Steady frame rate (the MH ports'). Live (at 90/120 redrawn: from the next start).
+                if (P().fps == 60 || P().fps > 60)
+                    if (Toggle(L("Ritmo parejo", "Steady frame rate"), &P().steady,
+                            L("Cuando el teléfono no llega al FPS objetivo, el juego va a una mitad pareja en vez de ir y venir entre "
+                              "las dos: 30 parejos en vez de 40 a 55 con objetivo 60. Con 120 y cuadros intermedios generados, el juego "
+                              "baja a 30 parejos y se arman tres cuadros entre cada dos: se siguen viendo 120, parejos, pero tres de "
+                              "cada cuatro son generados. Con 120 recalculados (desde el próximo arranque): 60 parejos mientras no "
+                              "entren dos cuadros por paso. Cada tanto prueba el ritmo entero y lo mantiene si el teléfono llega. Más "
+                              "suave a la vista, menos cuadros del juego. Apagado de fábrica.",
+                                "When the phone can't hold the target FPS, the game runs at an even half instead of swinging between "
+                                "the two: an even 30 rather than 40 to 55 on a 60 target. At 120 with generated in-between pictures, the "
+                                "game drops to an even 30 and three pictures are made between each two: still 120 shown, evenly, but "
+                                "three in four of them are made. At 120 redrawn (from the next start): an even 60 while two pictures a "
+                                "step don't fit. Now and then it tries the full rate again and keeps it when the phone holds it. Smoother "
+                                "to the eye, fewer of the game's frames. Off by default.")))
+                        fps::Apply();
                 // 30 (or Auto, at 30 when it drops): a picture made between each two of the game's, 60 shown (the MH
                 // ports' "Frame generation"; video/frame_gen.h). Live.
                 if (P().fps == 30 || P().fps < 0)

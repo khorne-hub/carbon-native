@@ -88,7 +88,10 @@ namespace port::fps
         // Safe mode: 60 at most, for this start only (the choice stays saved).
         const int fps = SafeMode() && (P().fps == 0 || P().fps > 60) ? 60 : P().fps;
         // The game's rate (the runtime's Frame Rate: 30, 60 or Auto).
-        const int game = fps == 30 ? 30 : fps < 0 ? settings::kFrameRateAuto : 60;
+        // Steady frame rate (SteadyWanted): 60, or 90/120 with generated in-between pictures, as Auto (an even 30
+        // when 60 isn't held; at 120 the presenter then makes three pictures between each two of the game's).
+        const bool steady = SteadyWanted() && (fps == 60 || (fps > 60 && FrameGenWanted()));
+        const int game = fps == 30 ? 30 : fps < 0 || steady ? settings::kFrameRateAuto : 60;
         if (settings::GetInt(settings::Id::FrameRate) != game)
             settings::Set(settings::Id::FrameRate, game);
         // No cap: V-Sync off; any cap: on (the display paces the pictures).

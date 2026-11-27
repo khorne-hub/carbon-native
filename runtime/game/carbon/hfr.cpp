@@ -804,7 +804,8 @@ namespace hfr
         if (s_enabled)
         {
             const char* adaptive = std::getenv("NFSC_HFR_ADAPTIVE");
-            s_fixedRate = !(adaptive && adaptive[0] == '1');
+            // (Steady frame rate, port::SteadyWanted: the adaptive rule, the player's choice.)
+            s_fixedRate = !(adaptive && adaptive[0] == '1') && !port::SteadyWanted();
             fprintf(stderr, "[hfr] %s\n", s_fixedRate ? "the chosen rate is kept: no going back to 60 for the load or the heat, only 2 s "
                                                         "at a cut (NFSC_HFR_ADAPTIVE=1: adaptive as before)"
                                                       : "adaptive (NFSC_HFR_ADAPTIVE=1): back to 60 while two pictures a step don't fit or "

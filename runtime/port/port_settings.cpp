@@ -227,6 +227,22 @@ namespace port
         return P().frameGen30;
     }
 
+    bool SteadyWanted()
+    {
+        static const int env = [] { const char* v = std::getenv("NFSC_STEADY"); return v && (v[0] == '0' || v[0] == '1') ? v[0] - '0' : -1; }();
+        if (env >= 0)
+            return env == 1;
+        if (s_loaded)
+            return P().steady;
+        // (Before the settings are loaded: game/carbon/hfr.cpp's Init at launch, as PeekTargetFps.)
+        std::ifstream in(File());
+        std::string line;
+        while (in && std::getline(in, line))
+            if (line.rfind("steady=", 0) == 0)
+                return std::atoi(line.c_str() + 7) != 0;
+        return Prefs{}.steady;
+    }
+
     int PeekTargetFps()
     {
         if (s_fpsEnv != -2)
@@ -276,6 +292,7 @@ namespace port
             else if (k == "scene_scale") p.sceneScale = i;
             else if (k == "frame_gen") p.frameGen = i;
             else if (k == "frame_gen30") p.frameGen30 = i != 0;
+            else if (k == "steady") p.steady = i != 0;
             else if (k == "sustained") p.sustained = i != 0;
             else if (k == "keep_on") p.keepOn = i != 0;
             else if (k == "touch") p.touch = i != 0;
@@ -370,7 +387,7 @@ namespace port
         o << "# nfsc-android: the port's options (the runtime's are in settings.toml)\n"
           << "lang=" << (p.lang == Lang::En ? "en" : "es") << "\nfps=" << (s_fpsEnv != -2 && p.fps == s_fpsEnv ? s_fpsFile : p.fps) << "\nfps_counter=" << p.fpsCounter << "\nsustained=" << p.sustained << "\nkeep_on=" << p.keepOn
           << "\nlow_end=" << p.lowEnd << "\nlow_end_applied=" << p.lowEndApplied << "\nlow_end_linear_applied=" << p.lowEndLinearApplied << "\nscene_scale=" << p.sceneScale << "\nframe_gen=" << p.frameGen
-          << "\nframe_gen30=" << p.frameGen30
+          << "\nframe_gen30=" << p.frameGen30 << "\nsteady=" << p.steady
           << "\ntouch=" << p.touch << "\nsteer=" << steer[int(p.steer)] << "\ntilt_range=" << p.tiltRange
           << "\ntilt_deadzone=" << p.tiltDeadzone << "\ntilt_center=" << p.tiltCenter << "\nsteer_smooth=" << p.steerSmooth
           << "\nsteer_speed=" << p.steerSpeed << "\nopacity=" << p.opacity << "\nhaptics=" << p.haptics
