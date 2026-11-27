@@ -4,6 +4,7 @@
 #include <stdafx.h>
 #include "port_touch.h"
 #include "port_jni.h"
+#include "port_pics.h"
 #include "port_settings.h"
 #include "port_theme.h"
 
@@ -301,6 +302,27 @@ namespace port::touch
         std::atomic<float> s_camPitch{ 0.0f };  // radians (CameraPitch)
         // A controller's right stick (PadCamera), its deadzone applied: the camera as the drag moves it.
         std::atomic<float> s_padCamX{ 0.0f }, s_padCamY{ 0.0f };
+        // A long press on an empty spot hides every control (the gear too), another shows them again (Prefs::longPressHide,
+        // as our MH ports' LongPressHide): a finger alone on the screen, landed where no control is and kept still for
+        // kHideHoldMs (a ring fills round it from kHideRingMs on). Hidden, the free part of the screen is the whole of it:
+        // a drag still turns the camera, the menus' gestures still work; nothing else is pressed. The editor shows them.
+        struct LongPress
+        {
+            SDL_FingerID finger = 0;
+            float x0 = 0, y0 = 0;
+            uint64_t t0 = 0;
+            bool done = false;  // it acted: once a press
+        } s_lp;
+        std::vector<SDL_FingerID> s_down;  // the fingers on the screen (outside our menu)
+        bool s_userHidden = false;
+        uint64_t s_hideNoteUntil = 0;      // the line saying how to show them again, until then
+        bool s_hideNoteFirst = false;      // the first time ever: where to turn it off too
+        constexpr uint64_t kHideHoldMs = 750, kHideRingMs = 250;
+        // The player's pictures on the buttons (Touch > Button images, port_pics.h): a control's id -> the picture's
+        // name; kept in the profile with the layout. The editor's as it opened (CANCEL puts it back), its Picture panel.
+        std::map<std::string, std::string> s_images, s_editImages;
+        bool s_picOpen = false, s_picDelete = false;
+        int s_picPage = 0;
 
         bool Racing()
         {
@@ -344,6 +366,8 @@ namespace port::touch
         bool PadStyle() { return P().padStyle; }
         bool OnLayer(const Control& c)
         {
+            if (s_userHidden && !s_editing)
+                return false;  // (hidden by a long press)
             const int l = ActiveLayer();
             if (c.layer != kBoth && c.layer != l)
                 return false;
@@ -460,7 +484,8 @@ namespace port::touch
         bool Shown() { return s_active && P().touch && !(P().hideWithPad && s_lastPad > s_lastTouch); }
         // The controls hidden (a controller in use, or Touch controls off): the gear alone stays, a little fainter, and
         // answers, as our Monster Hunter ports' settings button does (the way to our menu without Back).
-        bool GearAlone() { return s_active && !s_editing && !Shown(); }
+        // (Not while a long press hid everything: the gear too, as our MH ports' settings button.)
+        bool GearAlone() { return s_active && !s_editing && !Shown() && !s_userHidden; }
         // The free part of the screen has gestures here (menus in racing style; racing, the camera's drag).
         bool GesturesHere() { return (ActiveLayer() == kMenu && !PadStyle()) || (ActiveLayer() == kRace && P().dragCamera); }
 
@@ -959,6 +984,80 @@ namespace port::touch
                 }
         }
 
+        // --- A long press on an empty spot: the controls hidden, or shown again -----
+        uint64_t NowMs();
+        bool FreeAt(float px, float py)  // s_mutex held
+        {
+            for (const Control& c : s_controls)
+                if (c.visible && OnLayer(c) && Hit(c, px, py, 0.15f))
+                    return false;
+            return true;
+        }
+
+        // Every finger event outside the editor and our menu, before the controls take it.
+        void LongPressEvent(const SDL_Event& e)
+        {
+            const SDL_FingerID f = e.tfinger.fingerID;
+            if (e.type == SDL_EVENT_FINGER_DOWN)
+            {
+                if (std::find(s_down.begin(), s_down.end(), f) == s_down.end())
+                    s_down.push_back(f);
+                s_lp = {};  // (a second finger: no long press)
+                if (s_down.size() == 1 && P().longPressHide && P().touch && s_active && !s_editing)
+                {
+                    const float px = e.tfinger.x * W(), py = e.tfinger.y * H();
+                    std::lock_guard lock(s_mutex);
+                    if (FreeAt(px, py))
+                        s_lp = { f, px, py, NowMs(), false };
+                }
+                return;
+            }
+            if (e.type == SDL_EVENT_FINGER_MOTION)
+            {
+                if (f == s_lp.finger && !s_lp.done && std::hypot(e.tfinger.x * W() - s_lp.x0, e.tfinger.y * H() - s_lp.y0) > theme::TouchSlop())
+                    s_lp = {};  // (a drag: the camera's, a menu's step)
+                return;
+            }
+            std::erase(s_down, f);
+            if (f == s_lp.finger)
+                s_lp = {};
+        }
+
+        // Every frame: the press held long enough acts.
+        void StepLongPress()
+        {
+            if (!P().longPressHide && s_userHidden)
+            {
+                s_userHidden = false;  // (turned off while they were hidden: shown again)
+                fprintf(stderr, "[touch] controls shown again (Long press hides the controls turned off)\n");
+            }
+            if (!s_lp.finger || s_lp.done || NowMs() - s_lp.t0 < kHideHoldMs)
+                return;
+            if (!P().longPressHide || s_editing || !s_active)
+            {
+                s_lp = {};
+                return;
+            }
+            s_lp.done = true;
+            s_userHidden = !s_userHidden;
+            if (P().haptics)
+                jni::Vibrate(20);
+            fprintf(stderr, "[touch] controls %s by a long press\n", s_userHidden ? "hidden" : "shown again");
+            s_hideNoteUntil = 0;
+            if (s_userHidden)
+            {
+                s_hideNoteFirst = !P().hideHintSeen;
+                s_hideNoteUntil = NowMs() + (s_hideNoteFirst ? 6000 : 2500);
+                // (tests, env.txt NFSC_HINT_KEEP=1: the player's first time left for them)
+                static const bool keep = [] { const char* v = std::getenv("NFSC_HINT_KEEP"); return v && v[0] == '1'; }();
+                if (s_hideNoteFirst && !keep)
+                {
+                    P().hideHintSeen = true;
+                    SavePrefs();
+                }
+            }
+        }
+
         // --- The game's HUD: the editor's third layer ----------------------
         void DrawControl(ImDrawList* d, const Control& c, float alpha);
         void Dashed(ImDrawList* d, ImVec2 a, ImVec2 b, ImU32 col, float thick);
@@ -1297,8 +1396,8 @@ namespace port::touch
         // --- The editor ---------------------------------------------------
         bool EditorEvent(const SDL_Event& e)
         {
-            if (s_editAsk)
-                return false;  // the question takes every touch (ImGui's)
+            if (s_editAsk || s_picOpen)
+                return false;  // the question (or the Picture panel) takes every touch (ImGui's)
             const float px = e.tfinger.x * W(), py = e.tfinger.y * H();
             const bool inBar = px >= s_barA.x && px <= s_barB.x && py >= s_barA.y && py <= s_barB.y;
             if (s_editLayer == kGameHud)
@@ -1435,9 +1534,28 @@ namespace port::touch
             void Circle(float cx, float cy, float r) const { NeonCircle(d, At(cx, cy), r * u, col, thick, alpha, true); }
         };
 
+        // The player's picture on a button (Touch > Button images): round, inside its ring. False: none (or no room for
+        // its texture): the button's own icon.
+        bool DrawPicture(ImDrawList* d, const Control& c, ImVec2 o, float r, float alpha)
+        {
+            auto it = s_images.find(c.id);
+            ImTextureRef tex;
+            ImVec2 size;
+            if (it == s_images.end() || !pics::Texture(it->second, tex, size) || size.x < 1.0f || size.y < 1.0f)
+                return false;
+            // (the picture's middle square fills the circle)
+            const float rr = r * 0.82f, k = std::min(size.x, size.y);
+            const ImVec2 uv0((size.x - k) * 0.5f / size.x, (size.y - k) * 0.5f / size.y), uv1(1.0f - uv0.x, 1.0f - uv0.y);
+            d->AddImageRounded(tex, ImVec2(o.x - rr, o.y - rr), ImVec2(o.x + rr, o.y + rr), uv0, uv1,
+                IM_COL32(255, 255, 255, int(255.0f * std::clamp(alpha, 0.0f, 1.0f))), rr);
+            return true;
+        }
+
         // A button's icon (by its id), in a circle of radius r.
         void Icon(ImDrawList* d, const Control& c, ImVec2 o, float r, ImU32 col, float alpha)
         {
+            if (DrawPicture(d, c, o, r, alpha))
+                return;
             const float s = S();
             const Pen pen{ d, o, r * 0.5f, std::max(1.6f * s, r * 0.055f), alpha, col };
             const std::string id = c.id;
@@ -1984,9 +2102,155 @@ namespace port::touch
             }
         }
 
+        // The long press's ring round the finger, and the line once they hide (the first time ever, where to turn it off).
+        void DrawHideCues(ImDrawList* d)
+        {
+            const float s = S();
+            const uint64_t now = NowMs();
+            if (s_lp.finger && !s_lp.done && now - s_lp.t0 > kHideRingMs)
+            {
+                const float p = std::clamp(float(now - s_lp.t0 - kHideRingMs) / float(kHideHoldMs - kHideRingMs), 0.0f, 1.0f);
+                const float r = 0.065f * H();
+                NeonCircle(d, ImVec2(s_lp.x0, s_lp.y0), r, pal::NEON, 1.0f * s, 0.25f, true);
+                NeonArc(d, ImVec2(s_lp.x0, s_lp.y0), r, -IM_PI * 0.5f, -IM_PI * 0.5f + p * 2.0f * IM_PI, pal::NEON, 3.0f * s, 0.6f + 0.4f * p, true);
+            }
+            if (!s_userHidden || now >= s_hideNoteUntil)
+                return;
+            const float left = float(s_hideNoteUntil - now) / 1000.0f, a = std::clamp(left / 0.5f, 0.0f, 1.0f);
+            const char* one = L("CONTROLES OCULTOS: MANTENÉ APRETADO UN LUGAR VACÍO PARA MOSTRARLOS", "CONTROLS HIDDEN: HOLD AN EMPTY SPOT TO SHOW THEM AGAIN");
+            const char* two = s_hideNoteFirst ? L("SE APAGA EN AJUSTES > TÁCTIL", "TURN IT OFF IN SETTINGS > TOUCH") : nullptr;
+            const ImVec2 e1 = HudExtent(15, one, 0.12f), e2 = two ? HudExtent(13, two, 0.12f) : ImVec2(0, 0);
+            const float w = std::max(e1.x, e2.x), h = e1.y + (two ? e2.y + 6 * s : 0.0f);
+            const ImVec2 a0(std::round((W() - w) * 0.5f) - 18 * s, 0.05f * H()), a1(a0.x + w + 36 * s, a0.y + h + 16 * s);
+            d->AddRectFilled(a0, a1, pal::Alpha(pal::VOID_, 0.78f * a));
+            NeonLine(d, ImVec2(a0.x, a1.y), ImVec2(a1.x, a1.y), pal::NEON, 1.6f * s, a, true);
+            Hud(d, ImVec2(std::round((W() - e1.x) * 0.5f), a0.y + 8 * s), 15, pal::Alpha(pal::TEXT, a), one, 0.0f, 0.12f);
+            if (two)
+                Hud(d, ImVec2(std::round((W() - e2.x) * 0.5f), a0.y + 14 * s + e1.y), 13, pal::Alpha(pal::NEON, a), two, 0.0f, 0.12f);
+        }
+
+        // The editor's Picture panel: the player's pictures, a page of them; one tapped goes on the button picked (or,
+        // with Delete on, is deleted); ADD copies one in.
+        void DrawPicPanel()
+        {
+            const ImGuiIO& io = ImGui::GetIO();
+            const float s = S();
+            Control* sel = s_selected >= 0 && s_selected < int(s_controls.size()) ? &s_controls[s_selected] : nullptr;
+            if (!sel || sel->kind != Kind::Button)
+            {
+                s_picOpen = false;
+                return;
+            }
+            if (const std::string added = pics::PollAdded(); !added.empty())
+            {
+                s_images[sel->id] = added;  // (the picture just added goes on the button)
+                s_picDelete = false;
+            }
+            const std::vector<std::string> all = pics::List();
+            constexpr int kPerPage = 6;
+            const int pages = std::max(1, (int(all.size()) + kPerPage - 1) / kPerPage);
+            s_picPage = std::clamp(s_picPage, 0, pages - 1);
+            ImGui::SetNextWindowPos(ImVec2(0, 0));
+            ImGui::SetNextWindowSize(io.DisplaySize);
+            ImGui::SetNextWindowFocus();
+            ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(0, 0, 0, 0));
+            ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+            ImGui::Begin("##port_pics", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+            ImDrawList* d = ImGui::GetWindowDrawList();
+            d->AddRectFilled(ImVec2(0, 0), io.DisplaySize, pal::Alpha(pal::VOID_, 0.80f));
+            const float pw = std::min(760 * s, io.DisplaySize.x - 30 * s), ph = std::min(470 * s, io.DisplaySize.y - 20 * s);
+            const ImVec2 pa((io.DisplaySize.x - pw) * 0.5f, (io.DisplaySize.y - ph) * 0.5f), pb(pa.x + pw, pa.y + ph);
+            Plate(d, pa, pb, 18 * s, true, 0.97f);
+            char title[128];
+            snprintf(title, sizeof(title), "%s  ·  %s", s_picDelete ? L("BORRAR IMÁGENES", "DELETE PICTURES") : L("IMAGEN DEL BOTÓN", "THE BUTTON'S PICTURE"), Label(*sel));
+            Hud(d, ImVec2(pa.x + 24 * s, pa.y + 18 * s), 20, s_picDelete ? pal::WARM : kText, title, 0.5f, 0.1f);
+            NeonLine(d, ImVec2(pa.x + 24 * s, pa.y + 54 * s), ImVec2(pa.x + 200 * s, pa.y + 54 * s), s_picDelete ? pal::WARM : pal::NEON, 1.6f * s);
+            // The page's pictures: three by two.
+            const float gap = 12 * s, top = pa.y + 66 * s, bottomBar = 52 * s + 18 * s;
+            const float cell = std::min((pw - 48 * s - 2 * gap) / 3.0f, (pb.y - bottomBar - top - gap - 10 * s) / 2.0f);
+            const float gx = pa.x + (pw - (3 * cell + 2 * gap)) * 0.5f;
+            const auto mine = s_images.find(sel->id);
+            if (all.empty())
+            {
+                ImGui::SetCursorScreenPos(ImVec2(pa.x + 24 * s, top + 10 * s));
+                ImGui::PushTextWrapPos(pb.x - 24 * s);
+                ImGui::PushFont(nullptr, TextSize(16));
+                ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kTextDim));
+                ImGui::TextUnformatted(L("Todavía no hay imágenes. AGREGAR copia una tuya (PNG, JPG o WebP) para ponerla en los botones. Lo "
+                                         "que agregues es tu responsabilidad.",
+                    "No pictures yet. ADD copies one of yours (PNG, JPG or WebP) to put on the buttons. What you add is your own "
+                    "responsibility."));
+                ImGui::PopStyleColor();
+                ImGui::PopFont();
+                ImGui::PopTextWrapPos();
+            }
+            for (int k = 0; k < kPerPage; k++)
+            {
+                const int i = s_picPage * kPerPage + k;
+                if (i >= int(all.size()))
+                    break;
+                const ImVec2 c0(gx + float(k % 3) * (cell + gap), top + float(k / 3) * (cell + gap)), c1(c0.x + cell, c0.y + cell);
+                ImGui::SetCursorScreenPos(c0);
+                char id[24];
+                snprintf(id, sizeof(id), "##pic%d", i);
+                const bool on = mine != s_images.end() && mine->second == all[i];
+                if (Button(id, ImVec2(cell, cell), on && !s_picDelete))
+                {
+                    if (s_picDelete)
+                    {
+                        pics::Remove(all[i]);
+                        std::erase_if(s_images, [&](const auto& kv) { return kv.second == all[i]; });
+                    }
+                    else
+                        s_images[sel->id] = all[i];
+                }
+                ImTextureRef tex;
+                ImVec2 size;
+                const float m = 10 * s;
+                if (pics::Texture(all[i], tex, size) && size.x >= 1 && size.y >= 1)
+                {
+                    // (whole, centred in its cell)
+                    const float f = std::min((cell - 2 * m) / size.x, (cell - 2 * m - 16 * s) / size.y);
+                    const ImVec2 mid((c0.x + c1.x) * 0.5f, (c0.y + c1.y) * 0.5f - 8 * s), half(size.x * f * 0.5f, size.y * f * 0.5f);
+                    d->AddImage(tex, ImVec2(mid.x - half.x, mid.y - half.y), ImVec2(mid.x + half.x, mid.y + half.y));
+                }
+                Caption(d, ImVec2((c0.x + c1.x) * 0.5f, c1.y - 20 * s), all[i].c_str(), s_picDelete ? pal::WARM_SOFT : on ? pal::NEON : pal::TEXT_DIM, 1.0f);
+                if (s_picDelete)
+                    NeonLine(d, ImVec2(c0.x + m, c0.y + m), ImVec2(c1.x - m, c1.y - m), pal::WARM, 2.0f * s, 0.6f, true);
+            }
+            // ADD, DELETE, the pages, DONE.
+            const float bw = (pw - 48 * s - 4 * 10 * s) / 5.0f, bh = 52 * s, by = pb.y - bh - 18 * s;
+            float x = pa.x + 24 * s;
+            ImGui::SetCursorScreenPos(ImVec2(x, by));
+            if (Button(pics::Adding() ? L("ELIGIENDO...##picadd", "PICKING...##picadd") : L("AGREGAR##picadd", "ADD##picadd"), ImVec2(bw, bh), false,
+                    s_active && !pics::Adding()))
+                pics::RequestAdd();
+            x += bw + 10 * s;
+            ImGui::SetCursorScreenPos(ImVec2(x, by));
+            if (Button(s_picDelete ? L("NO BORRAR##picdel", "STOP DELETING##picdel") : L("BORRAR##picdel", "DELETE##picdel"), ImVec2(bw, bh), s_picDelete, !all.empty()))
+                s_picDelete = !s_picDelete;
+            x += bw + 10 * s;
+            ImGui::SetCursorScreenPos(ImVec2(x, by));
+            if (Button(L("<##picprev", "<##picprev"), ImVec2(bw, bh), false, s_picPage > 0))
+                s_picPage--;
+            x += bw + 10 * s;
+            ImGui::SetCursorScreenPos(ImVec2(x, by));
+            char next[32];
+            snprintf(next, sizeof(next), "%d / %d  >##picnext", s_picPage + 1, pages);
+            if (Button(next, ImVec2(bw, bh), false, s_picPage + 1 < pages))
+                s_picPage++;
+            x += bw + 10 * s;
+            ImGui::SetCursorScreenPos(ImVec2(x, by));
+            if (Button(L("LISTO##picdone", "DONE##picdone"), ImVec2(bw, bh), true))
+                s_picOpen = false;
+            ImGui::End();
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor();
+        }
+
         bool EditChanged()
         {
-            if (P().profile != s_editProfile || s_hudSaved != s_hudEditSaved)
+            if (P().profile != s_editProfile || s_hudSaved != s_hudEditSaved || s_images != s_editImages)
                 return true;
             std::lock_guard lock(s_mutex);
             if (s_controls.size() != s_editSaved.size())
@@ -2279,6 +2543,21 @@ namespace port::touch
                 if (Button(s_barBottom ? L("Barra arriba", "Bar up") : L("Barra abajo", "Bar down"), bs))
                     s_barBottom = !s_barBottom;
             }
+            // The picked button's picture (Touch > Button images).
+            if (!hudLayer && !s_profilesRow && sel && sel->kind == Kind::Button)
+            {
+                const auto it = s_images.find(sel->id);
+                char label[96];
+                snprintf(label, sizeof(label), "%s: %s##pic", L("Imagen", "Picture"), it != s_images.end() ? it->second.c_str() : L("ninguna", "none"));
+                if (Button(label, ImVec2(bs.x * 3 + 2 * 6 * s, bs.y)))
+                {
+                    s_picOpen = true;
+                    s_picDelete = false;
+                }
+                ImGui::SameLine();
+                if (Button(L("Sin imagen##picnone", "No picture##picnone"), bs, false, it != s_images.end()) && it != s_images.end())
+                    s_images.erase(it);
+            }
             ImGui::EndDisabled();
             s_barA = wa;
             s_barB = ImVec2(wa.x + ImGui::GetWindowSize().x, wa.y + ImGui::GetWindowSize().y);
@@ -2288,6 +2567,8 @@ namespace port::touch
             }
             if (s_editAsk)
                 DrawEditAsk();
+            else if (s_picOpen)
+                DrawPicPanel();
             // A layout picked for import.
             std::string picked;
             if (jni::TakePickedText(jni::Pick::Layout, picked))
@@ -2365,6 +2646,9 @@ namespace port::touch
 
     void BeginEdit()
     {
+        s_userHidden = false;  // (the editor shows them all, and they stay shown after it)
+        s_picOpen = false;
+        s_editImages = s_images;
         ReleaseAll();
         {
             std::lock_guard lock(s_mutex);
@@ -2428,6 +2712,8 @@ namespace port::touch
         }
         P().profile = s_editProfile;
         s_hudSaved = s_hudEditSaved;
+        s_images = s_editImages;
+        s_picOpen = false;
         ApplyHud();  // (the game draws its HUD where it was again)
         s_hudSel = -1;
         s_hudFinger = s_hudPinch = 0;
@@ -2445,6 +2731,11 @@ namespace port::touch
 
     void EditorBack()
     {
+        if (s_picOpen)
+        {
+            s_picOpen = false;  // (the Picture panel closes first)
+            return;
+        }
         if (s_editAsk)
             s_editAsk = false;
         else if (EditChanged())
@@ -2466,6 +2757,8 @@ namespace port::touch
         s_steerHeld = false;
         s_steerTarget = 0;
         s_g = {};
+        s_lp = {};
+        s_down.clear();  // (lifts under our menu aren't seen)
         s_pulses.clear();
         s_pulseBits = 0;
         s_pulseGas = s_pulseBrake = 0;
@@ -2591,6 +2884,8 @@ namespace port::touch
         default:
             return false;
         }
+        if (!s_editing)
+            LongPressEvent(e);
         if (s_editing)
             return EditorEvent(e);
         if (!s_active)
@@ -2615,6 +2910,7 @@ namespace port::touch
 
     void Update(double dt)
     {
+        StepLongPress();
         // The game's HUD for this screen's shape: the first frame, a profile loaded, the screen resized (here, not in
         // Draw: with the touch controls off or hidden by a controller nothing is drawn, and the HUD still goes so).
         if (ImGui::GetCurrentContext() && AspectKey() != s_hudAspect)
@@ -2742,6 +3038,7 @@ namespace port::touch
 
     void Draw()
     {
+        pics::Sweep();  // (the pictures' textures not drawn for a while given back)
         if (s_editing)
         {
             SetNeonBoost(1.0f);
@@ -2779,6 +3076,7 @@ namespace port::touch
             if (c.visible && OnLayer(c))
                 DrawControl(d, c, P().opacity * c.alpha);
         DrawGestures(d);
+        DrawHideCues(d);
         SetNeonBoost(0.0f);
     }
 
@@ -2853,6 +3151,9 @@ namespace port::touch
         o << "# nfsc touch layout v1: id x y size alpha visible\n";
         for (const Control& c : s_controls)
             o << c.id << ' ' << c.x << ' ' << c.y << ' ' << c.size << ' ' << c.alpha << ' ' << (c.visible ? 1 : 0) << '\n';
+        // The player's pictures on the buttons (port_pics.h): "image <control> <picture>" (a build from before skips them).
+        for (const auto& [id, name] : s_images)
+            o << "image " << id << ' ' << name << '\n';
 #if SB_GAME_CARBON
         // The game's HUD: a layout a screen shape, each part's offset (the front end's 640x480 units), size, hidden.
         if (!s_hudSaved.empty())
@@ -2876,11 +3177,21 @@ namespace port::touch
         std::istringstream in(text);
         std::string line;
         std::vector<Control> next = Defaults();
+        std::map<std::string, std::string> imagesNext;
         std::map<std::string, HudPlaces> hudNext;
         int n = 0;
         while (std::getline(in, line))
         {
             std::istringstream l(line);
+            if (line.rfind("image ", 0) == 0)
+            {
+                std::string tag, id, name;
+                if (l >> tag >> id >> name)
+                    for (const Control& c : next)
+                        if (id == c.id && c.kind == Kind::Button)
+                            imagesNext[id] = name;
+                continue;
+            }
 #if SB_GAME_CARBON
             if (line.rfind("hud ", 0) == 0)
             {
@@ -2925,6 +3236,7 @@ namespace port::touch
             s_controls = std::move(next);
         }
         s_hudSaved = std::move(hudNext);
+        s_images = std::move(imagesNext);
         s_hudAspect.clear();  // (Draw takes this shape's from it)
         return true;
     }
@@ -2940,6 +3252,7 @@ namespace port::touch
                 s_controls = Defaults();
             }
             s_hudSaved.clear();
+            s_images.clear();
             s_hudAspect.clear();
             return false;
         }
@@ -2969,6 +3282,7 @@ namespace port::touch
     {
         std::lock_guard lock(s_mutex);
         s_controls = Defaults();
+        s_images.clear();
     }
 }
 #endif

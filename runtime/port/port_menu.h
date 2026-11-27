@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // nfsc-android: what the menu and the missing-game screen share.
 #pragma once
+#include <SDL3/SDL_events.h>
 
 namespace port::menu
 {
+    // port::ProcessEvent, first: a key while Controller > Keys waits for one (it goes to that control; Esc or Back
+    // cancels), and its release. True: taken, nothing else sees it.
+    bool TakeKey(const SDL_Event& e);
     // Settings > System > Verify: the runtime's installer hashes the game's
     // folder against the disc's manifest on a thread; the result is a toast.
     void StartVerify();

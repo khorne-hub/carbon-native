@@ -6,9 +6,12 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace port::jni
 {
+    // Iso: any file, open (its descriptor): the game's image on the missing-game screen, a picture for the touch
+    // buttons in the game (port_pics.cpp: never both, the missing-game screen has no game).
     enum class Pick : int { Iso = 1, Folder = 2, Layout = 3 };
 
     void Vibrate(int ms);
@@ -53,6 +56,16 @@ namespace port::jni
     void SetSustained(bool on);
     // Keep the screen on while the game runs.
     void KeepScreenOn(bool on);
+    // A real keyboard with letters is connected (Android's InputDevice, asked at most every 2 s): Controller > Keys.
+    bool KeyboardConnected();
+    // A picture's file (PNG, JPG, WebP, BMP, GIF...) decoded by Android's BitmapFactory, no side over maxSide: RGBA,
+    // not premultiplied. False: not a picture Android reads.
+    struct Image
+    {
+        int width = 0, height = 0;
+        std::vector<uint8_t> rgba;
+    };
+    bool DecodeImage(const std::vector<uint8_t>& bytes, int maxSide, Image& out);
 
     // Settings > System > Your save and The app (the app's own screens, over the game: it pauses under them).
     enum class SaveScreen : int { Import = 0, Export = 1, Folder = 2 };

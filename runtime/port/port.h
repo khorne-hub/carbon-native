@@ -7,6 +7,7 @@
 // in here on Android only); nothing here changes another platform's build.
 #pragma once
 #include <SDL3/SDL_events.h>
+#include <SDL3/SDL_gamepad.h>
 
 #include <filesystem>
 #include <functional>
@@ -46,9 +47,11 @@ namespace port
     // display's refresh rate request; port_fps.cpp.
     int TargetFps();
 
-    // hid/input.cpp: the physical button the player mapped to `target`
-    // (Settings > Controller > Mapping); the identity by default.
-    int PadSource(int target);
+    // hid/input.cpp: the physical button of `pad` the player mapped to `target`
+    // (Settings > Controller > Mapping); the identity by default. With Face
+    // buttons by label, a face button is the one marked with its letter (a
+    // Nintendo-style pad's A on the right is the game's A).
+    int PadSource(SDL_Gamepad* pad, int target);
 
     // kernel/xam.cpp (any thread): an imported save went in (Settings > System > Import save, or one staged by adb):
     // its profiles ("ALIAS_GG, ALIAS_AAA"), the copy of the saves there were before (save_backups/<backup>; empty:

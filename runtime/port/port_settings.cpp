@@ -304,6 +304,10 @@ namespace port
             else if (k == "steer_speed") p.steerSpeed = f;
             else if (k == "opacity") p.opacity = f;
             else if (k == "haptics") p.haptics = i != 0;
+            else if (k == "phone_rumble") p.phoneRumble = std::clamp(i, 0, 100);
+            else if (k == "long_press_hide") p.longPressHide = i != 0;
+            else if (k == "hide_hint_seen") p.hideHintSeen = i != 0;
+            else if (k == "face_buttons") p.faceButtons = std::clamp(i, 0, 1);
             else if (k == "hide_with_pad") p.hideWithPad = i != 0;
             else if (k == "analog_pedals") p.analogPedals = i != 0;
             else if (k == "pedal_buttons_applied") p.pedalButtonsApplied = i != 0;
@@ -392,6 +396,8 @@ namespace port
           << "\ntouch=" << p.touch << "\nsteer=" << steer[int(p.steer)] << "\ntilt_range=" << p.tiltRange
           << "\ntilt_deadzone=" << p.tiltDeadzone << "\ntilt_center=" << p.tiltCenter << "\nsteer_smooth=" << p.steerSmooth
           << "\nsteer_speed=" << p.steerSpeed << "\nopacity=" << p.opacity << "\nhaptics=" << p.haptics
+          << "\nphone_rumble=" << p.phoneRumble << "\nlong_press_hide=" << p.longPressHide << "\nhide_hint_seen=" << p.hideHintSeen
+          << "\nface_buttons=" << p.faceButtons
           << "\nhide_with_pad=" << p.hideWithPad << "\nanalog_pedals=" << p.analogPedals << "\npedal_buttons_applied=" << p.pedalButtonsApplied << "\npad_style=" << p.padStyle
           << "\ndrag_camera=" << p.dragCamera << "\ncamera_speed=" << p.cameraSpeed << "\ncamera_invert=" << p.cameraInvert << "\ncrew_shown_applied=" << p.crewShownApplied << "\nprofile=" << p.profile
           << "\nlog_cap_mb=" << p.logCapMb << "\nlogs_kept=" << p.logsKept << "\ncheck_updates=" << p.checkUpdates << "\nrec_audio=" << p.recAudio << "\nui_scale=" << p.uiScale

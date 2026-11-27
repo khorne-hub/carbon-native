@@ -6,12 +6,17 @@
 #include <SDL3/SDL_system.h>
 #include <jni.h>
 
+#include <SDL3/SDL_timer.h>
+
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <string>
 #include <unistd.h>
+#include <vector>
 
 namespace port
 {
@@ -214,6 +219,166 @@ namespace port::jni
     void ExitApp()
     {
         WithActivity("exitGame", "()V", [&](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m); });
+    }
+
+    // Android's own classes by JNI from here (android.view.InputDevice, android.graphics.BitmapFactory): nothing of the
+    // app's, so an APK from before has all they need. A failure leaves an exception that is cleared: false / empty.
+    namespace
+    {
+        bool Clear(JNIEnv* env)
+        {
+            if (!env->ExceptionCheck())
+                return false;
+            env->ExceptionClear();
+            return true;
+        }
+    }
+
+    bool KeyboardConnected()
+    {
+        // Development (env.txt NFSC_KEYBOARD=1): as if one were connected (adb's key events come from a virtual device).
+        static const bool forced = [] { const char* v = std::getenv("NFSC_KEYBOARD"); return v && v[0] == '1'; }();
+        if (forced)
+            return true;
+        static bool connected = false, failed = false;
+        static uint64_t next = 0;
+        const uint64_t now = SDL_GetTicks();
+        if (failed || now < next)
+            return connected;
+        next = now + 2000;
+        JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+        if (!env || env->PushLocalFrame(64) < 0)
+            return connected;
+        bool found = false;
+        jclass dc = env->FindClass("android/view/InputDevice");
+        jmethodID ids = dc ? env->GetStaticMethodID(dc, "getDeviceIds", "()[I") : nullptr;
+        jmethodID get = dc ? env->GetStaticMethodID(dc, "getDevice", "(I)Landroid/view/InputDevice;") : nullptr;
+        jmethodID type = dc ? env->GetMethodID(dc, "getKeyboardType", "()I") : nullptr;
+        jmethodID virt = dc ? env->GetMethodID(dc, "isVirtual", "()Z") : nullptr;
+        jmethodID sources = dc ? env->GetMethodID(dc, "getSources", "()I") : nullptr;
+        const bool calls = ids && get && type && virt && sources;
+        jintArray list = calls && !Clear(env) ? static_cast<jintArray>(env->CallStaticObjectMethod(dc, ids)) : nullptr;
+        if (Clear(env) || !list)
+            failed = !calls;
+        else
+        {
+            const jsize n = env->GetArrayLength(list);
+            std::vector<jint> v(size_t(std::max<jsize>(n, 0)));
+            if (n > 0)
+                env->GetIntArrayRegion(list, 0, n, v.data());
+            for (jint id : v)
+            {
+                jobject d = env->CallStaticObjectMethod(dc, get, id);
+                if (Clear(env) || !d)
+                    continue;
+                // A real keyboard with letters (KEYBOARD_TYPE_ALPHABETIC), not the screen's (virtual) nor the volume keys.
+                const bool letters = env->CallIntMethod(d, type) == 2 && !env->CallBooleanMethod(d, virt) &&
+                    (env->CallIntMethod(d, sources) & 0x101) == 0x101;
+                if (!Clear(env) && letters)
+                    found = true;
+                env->DeleteLocalRef(d);
+            }
+        }
+        Clear(env);
+        env->PopLocalFrame(nullptr);
+        if (failed)
+            fprintf(stderr, "[port] keyboard: Android's InputDevice can't be asked (no Keys page)\n");
+        else if (found != connected)
+            fprintf(stderr, "[port] keyboard %s\n", found ? "connected: Controller > Keys shows" : "gone");
+        connected = found;
+        return connected;
+    }
+
+    bool DecodeImage(const std::vector<uint8_t>& bytes, int maxSide, Image& out)
+    {
+        out = {};
+        JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+        if (!env || bytes.empty() || bytes.size() > (32u << 20) || env->PushLocalFrame(32) < 0)
+            return false;
+        bool ok = false;
+        do
+        {
+            jclass bf = env->FindClass("android/graphics/BitmapFactory");
+            jclass oc = env->FindClass("android/graphics/BitmapFactory$Options");
+            jclass bc = env->FindClass("android/graphics/Bitmap");
+            if (Clear(env) || !bf || !oc || !bc)
+                break;
+            jmethodID decode = env->GetStaticMethodID(bf, "decodeByteArray", "([BIILandroid/graphics/BitmapFactory$Options;)Landroid/graphics/Bitmap;");
+            jmethodID oinit = env->GetMethodID(oc, "<init>", "()V");
+            jfieldID bounds = env->GetFieldID(oc, "inJustDecodeBounds", "Z");
+            jfieldID sample = env->GetFieldID(oc, "inSampleSize", "I");
+            jfieldID ow = env->GetFieldID(oc, "outWidth", "I");
+            jfieldID oh = env->GetFieldID(oc, "outHeight", "I");
+            jmethodID scaled = env->GetStaticMethodID(bc, "createScaledBitmap", "(Landroid/graphics/Bitmap;IIZ)Landroid/graphics/Bitmap;");
+            jmethodID width = env->GetMethodID(bc, "getWidth", "()I");
+            jmethodID height = env->GetMethodID(bc, "getHeight", "()I");
+            jmethodID pixels = env->GetMethodID(bc, "getPixels", "([IIIIIII)V");
+            jmethodID recycle = env->GetMethodID(bc, "recycle", "()V");
+            if (Clear(env) || !decode || !oinit || !bounds || !sample || !ow || !oh || !scaled || !width || !height || !pixels || !recycle)
+                break;
+            jbyteArray data = env->NewByteArray(jsize(bytes.size()));
+            if (!data || Clear(env))
+                break;
+            env->SetByteArrayRegion(data, 0, jsize(bytes.size()), reinterpret_cast<const jbyte*>(bytes.data()));
+            jobject opts = env->NewObject(oc, oinit);
+            if (!opts || Clear(env))
+                break;
+            // Its size first, then decoded at a power-of-two fraction near the size wanted (a photo of 4000 px isn't
+            // held whole), then scaled to it.
+            env->SetBooleanField(opts, bounds, JNI_TRUE);
+            env->CallStaticObjectMethod(bf, decode, data, 0, jsize(bytes.size()), opts);
+            const int w0 = env->GetIntField(opts, ow), h0 = env->GetIntField(opts, oh);
+            if (Clear(env) || w0 <= 0 || h0 <= 0)
+                break;
+            int k = 1;
+            while (std::max(w0, h0) / (k * 2) >= maxSide)
+                k *= 2;
+            env->SetBooleanField(opts, bounds, JNI_FALSE);
+            env->SetIntField(opts, sample, k);
+            jobject bmp = env->CallStaticObjectMethod(bf, decode, data, 0, jsize(bytes.size()), opts);
+            if (Clear(env) || !bmp)
+                break;
+            int w = env->CallIntMethod(bmp, width), h = env->CallIntMethod(bmp, height);
+            if (std::max(w, h) > maxSide)
+            {
+                const float f = float(maxSide) / float(std::max(w, h));
+                const int sw = std::max(1, int(float(w) * f + 0.5f)), sh = std::max(1, int(float(h) * f + 0.5f));
+                jobject fit = env->CallStaticObjectMethod(bc, scaled, bmp, sw, sh, JNI_TRUE);
+                if (Clear(env) || !fit)
+                    break;
+                if (!env->IsSameObject(fit, bmp))
+                    env->CallVoidMethod(bmp, recycle);
+                bmp = fit;
+                w = sw;
+                h = sh;
+            }
+            if (Clear(env) || w <= 0 || h <= 0)
+                break;
+            jintArray px = env->NewIntArray(jsize(w * h));
+            if (!px || Clear(env))
+                break;
+            env->CallVoidMethod(bmp, pixels, px, 0, w, 0, 0, w, h);
+            env->CallVoidMethod(bmp, recycle);
+            if (Clear(env))
+                break;
+            std::vector<jint> argb(size_t(w) * size_t(h));
+            env->GetIntArrayRegion(px, 0, jsize(argb.size()), argb.data());
+            out.width = w;
+            out.height = h;
+            out.rgba.resize(argb.size() * 4);
+            for (size_t i = 0; i < argb.size(); i++)
+            {
+                const uint32_t c = uint32_t(argb[i]);  // (ARGB, not premultiplied)
+                out.rgba[i * 4 + 0] = uint8_t(c >> 16);
+                out.rgba[i * 4 + 1] = uint8_t(c >> 8);
+                out.rgba[i * 4 + 2] = uint8_t(c);
+                out.rgba[i * 4 + 3] = uint8_t(c >> 24);
+            }
+            ok = true;
+        } while (false);
+        Clear(env);
+        env->PopLocalFrame(nullptr);
+        return ok;
     }
 }
 
