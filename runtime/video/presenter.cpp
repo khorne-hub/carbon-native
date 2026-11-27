@@ -6420,6 +6420,11 @@ void main()
                     keep = false;
                     framegen::Restart();
                     (room ? s_fgCounts.inTime : s_fgCounts.noRoom)++;
+                    // Presented as without it (when ready: FIFO), its earliest refresh kept as the last game picture's
+                    // (for the next one's place).
+                    s_fgRealAt = s_fg60RealAt;
+                    s_fg60RealAt = 0;
+                    s_fg60Delayed = false;
                     return;
                 }
             }
