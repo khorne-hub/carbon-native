@@ -340,7 +340,8 @@ namespace port::mods
             { 4, false, "Logo de Cooper Tire", "Cooper Tire logo", nullptr, nullptr },
         };
         std::atomic<uint32_t> s_cheatsWanted{ 0 };
-        std::atomic<int> s_cashAsked{ 0 };
+        std::atomic<int> s_cashAsked{ 0 };  // the cash to add at the game's next frame
+        int s_cashPick = 0;                 // how much a press adds (the menu's choice)
         std::atomic<int> s_tableSeen{ -1 };  // the game's frame saw its table (1), didn't (0), not yet asked (-1)
 
         // ---------------------------------------------------------------- Xenia's patch files
@@ -883,17 +884,26 @@ namespace port::mods
                 }
                 ImGui::PopID();
             }
-            // Castrol cash: what its code gives, at each press (not a switch; at once, not at SAVE).
-            if (ActionRow(L("Dinero de Castrol: +10.000", "Castrol cash: +10,000"), L("Sumar", "Add"),
-                    L("Suma 10.000 al dinero de la carrera profesional, como el código de la 360 (↓ ↑ ← ↓ → ↑ X B), cada vez que lo tocás. Queda en "
-                      "tu partida cuando el juego la guarda.",
-                      "Adds 10,000 to the career's cash, as the 360's code does (↓ ↑ ← ↓ → ↑ X B), each time you tap it. It stays in your save "
-                      "when the game saves it.")))
+            // Cash: what Castrol cash's code gives (its event: the career's cash, plus what it says), at each press (not a
+            // switch; not waiting for SAVE): its 10,000, or more.
+            static const int kAmounts[] = { 10000, 100000, 1000000 };
+            static const char* kAmountNames[] = { "10.000", "100.000", "1.000.000" };
+            static const char* kAmountNamesEn[] = { "10,000", "100,000", "1,000,000" };
+            Choice(L("Dinero: cuánto suma", "Cash: how much it adds"), &s_cashPick, P().lang == Lang::Es ? kAmountNames : kAmountNamesEn, 3,
+                L("10.000 es lo que da el código de la 360 «Castrol Cash» (↓ ↑ ← ↓ → ↑ X B).",
+                  "10,000 is what the 360's «Castrol Cash» code gives (↓ ↑ ← ↓ → ↑ X B)."));
+            s_cashPick = std::clamp(s_cashPick, 0, 2);
+            if (ActionRow(L("Dinero de la carrera", "Career cash"), L("Sumar", "Add"),
+                    L("Suma esa cantidad al dinero de la carrera profesional, como el código de Castrol, cada vez que lo tocás (al volver al "
+                      "juego). Queda en tu partida cuando el juego la guarda.",
+                      "Adds that much to the career's cash, as Castrol's code does, each time you tap it (when back in the game). It stays "
+                      "in your save when the game saves it.")))
             {
-                s_cashAsked++;
+                s_cashAsked += kAmounts[s_cashPick];
                 s_noteBad = false;
-                s_note = L("Dinero de Castrol: +10.000 al volver al juego.", "Castrol cash: +10,000 when back in the game.");
-                fprintf(stderr, "[mods] Castrol cash asked\n");
+                s_note = std::string(L("Dinero: +", "Cash: +")) + (P().lang == Lang::Es ? kAmountNames : kAmountNamesEn)[s_cashPick] +
+                    L(" al volver al juego.", " when back in the game.");
+                fprintf(stderr, "[mods] cash asked: +%d\n", kAmounts[s_cashPick]);
             }
             ImGui::EndDisabled();
         }
@@ -1098,7 +1108,7 @@ namespace port::mods
     }
 
     uint32_t CheatsWanted() { return s_started ? s_cheatsWanted.load(std::memory_order_relaxed) : 0; }
-    int TakeCashAwards() { return s_cashAsked.exchange(0); }
+    int TakeCashAwards() { return std::min(s_cashAsked.exchange(0), 100000000); }
     void NoteCheatTable(bool ready) { s_tableSeen.store(ready ? 1 : 0, std::memory_order_relaxed); }
 
     void MenuOpened()

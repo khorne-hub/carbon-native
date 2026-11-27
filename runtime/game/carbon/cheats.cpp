@@ -16,8 +16,8 @@
 //     unlock list at *(0x82C64314) (sub_821E62C0: hash, 1 appended at +16, its count at +20, when not there), every
 //     frame while on (+48 too). Not written into the profile's bits: off, they're gone at the next start, unless the
 //     game saved them itself.
-//   - Castrol cash (2): what sub_8266AF48 does for it, the event 6008 with 10000 to the object at *(0x82B887A8)
-//     (its vtable's +32): $10,000 more in the career, at each press of the menu's button.
+//   - Cash: what sub_8266AF48 does for Castrol cash (2), the event 6008 with 10000 to the object at *(0x82B887A8)
+//     (its vtable's +32: the career's cash plus that; the shops send it a price negated): the amount the menu asks.
 // Nothing runs without a cheat on or an award asked. Not with the European (PAL) disc (other addresses).
 #include <stdafx.h>
 #include <kernel/function.h>
@@ -89,8 +89,8 @@ namespace
     void Frame(PPCContext& ctx, uint8_t* base)
     {
         const uint32_t want = port::mods::CheatsWanted();
-        const int awards = port::mods::TakeCashAwards();
-        if (!want && !s_written && !awards)
+        const int cash = port::mods::TakeCashAwards();
+        if (!want && !s_written && !cash)
             return;
         const bool here = TableHere(base);
         port::mods::NoteCheatTable(here);
@@ -122,33 +122,29 @@ namespace
                 fprintf(stderr, "[cheats] the game's cheat %u off\n", id);
             }
         }
-        for (int i = 0; i < awards; i++)
+        if (cash > 0)
         {
-            // Castrol cash's event, as sub_8266AF48 sends it: (6008, 10000, -1, -1, -1) to the sink's vtable +32.
+            // Castrol cash's event, as sub_8266AF48 sends it: (6008, amount, -1, -1, -1) to the sink's vtable +32 (the
+            // career's cash: the shops send it the price negated, sub_82654410).
             const uint32_t sink = PPC_LOAD_U32(kCashSink);
-            if (!sink)
-            {
-                fprintf(stderr, "[cheats] Castrol cash: no career to give it to now\n");
-                break;
-            }
-            const uint32_t vtable = PPC_LOAD_U32(sink);
+            const uint32_t vtable = sink ? PPC_LOAD_U32(sink) : 0;
             const uint32_t fn = vtable >= PPC_IMAGE_BASE && vtable < PPC_IMAGE_BASE + PPC_IMAGE_SIZE ? PPC_LOAD_U32(vtable + 32) : 0;
             PPCFunc* call = fn >= PPC_CODE_BASE && fn < PPC_CODE_BASE + PPC_CODE_SIZE ? g_memory.FindFunction(fn) : nullptr;
             if (!call)
+                fprintf(stderr, "[cheats] cash: no career to give it to now (%08X, %08X)\n", sink, fn);
+            else
             {
-                fprintf(stderr, "[cheats] Castrol cash: the event's function %08X isn't the game's\n", fn);
-                break;
+                const PPCContext saved = ctx;
+                ctx.r3.u64 = sink;
+                ctx.r4.s64 = 6008;
+                ctx.r5.s64 = cash;
+                ctx.r6.s64 = -1;
+                ctx.r7.s64 = -1;
+                ctx.r8.s64 = -1;
+                call(ctx, base);
+                ctx = saved;
+                fprintf(stderr, "[cheats] cash: +%d (event 6008 to %08X, %08X)\n", cash, sink, fn);
             }
-            const PPCContext saved = ctx;
-            ctx.r3.u64 = sink;
-            ctx.r4.s64 = 6008;
-            ctx.r5.s64 = 10000;
-            ctx.r6.s64 = -1;
-            ctx.r7.s64 = -1;
-            ctx.r8.s64 = -1;
-            call(ctx, base);
-            ctx = saved;
-            fprintf(stderr, "[cheats] Castrol cash: +10000 (event 6008 to %08X, %08X)\n", sink, fn);
         }
     }
 }
