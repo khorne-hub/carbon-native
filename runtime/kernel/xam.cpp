@@ -323,17 +323,48 @@ static std::filesystem::path ContentRoot(const XCONTENT_DATA& data)
 #ifdef __ANDROID__
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <port/port.h>
 // Android port: saves put back from a PC (for tests, or a player's backup) go into `save_import/` beside `save/` (adb
 // can write there, and the app can read what it writes); the game's process copies them into `save/` here, before the
 // first scan, keeping each file's modification time (the game lists the newest profile first). Written by the app,
 // they are the app's (owner and SELinux categories): files `adb push` puts in `save/` itself the app can read but not
 // write ("Unable to save"), and on Android 15 run-as can't reach the app's external storage to fix them. Done once per
 // import: `save_import.done` (the app's) holds the import folder's time; a new import (a newer folder) runs again.
+// Settings > System > Import save (SaveActivity.java) stages a save there the same way, then restarts the app: the
+// profiles brought take the place of the ones of the same name, the others stay. Before anything is replaced, a copy of
+// the saves there were goes to save_backups/<date>-import/ (the newest 10 such copies kept), and the player is told
+// what came in (port::SavesImported). The import folder stays beside the app's own save/ when a save folder was chosen
+// (NFSC_SAVE_DIR): the saves go into that folder then.
+static void CopyKeepingTimes(const std::filesystem::path& from, const std::filesystem::path& to, uint32_t& files, uint32_t& failed)
+{
+    std::error_code ec;
+    for (auto it = std::filesystem::recursive_directory_iterator(from, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+    {
+        const std::filesystem::path rel = std::filesystem::relative(it->path(), from, ec), dst = to / rel;
+        if (it->is_directory(ec))
+        {
+            std::filesystem::create_directories(dst, ec);
+            continue;
+        }
+        std::filesystem::create_directories(dst.parent_path(), ec);
+        std::error_code ce;
+        const bool ok = std::filesystem::copy_file(it->path(), dst, std::filesystem::copy_options::overwrite_existing, ce);
+        struct stat st{};
+        if (ok && stat(it->path().c_str(), &st) == 0)
+        {
+            const struct timespec times[2] = { st.st_atim, st.st_mtim };
+            utimensat(AT_FDCWD, dst.c_str(), times, 0);
+        }
+        files += ok;
+        failed += !ok;
+    }
+}
+
 static void ImportSaves()
 {
     std::error_code ec;
     const std::filesystem::path save = GetSavePath(true);
-    const std::filesystem::path from = save.parent_path() / "save_import", done = save.parent_path() / "save_import.done";
+    const std::filesystem::path from = GetUserPath() / "save_import", done = GetUserPath() / "save_import.done";
     struct stat fs{};
     if (stat(from.c_str(), &fs) != 0 || !S_ISDIR(fs.st_mode))
         return;
@@ -343,6 +374,46 @@ static void ImportSaves()
         std::string was;
         if (in && std::getline(in, was) && was == stamp)
             return;
+    }
+    // The profiles that come in, and a copy of the saves there are before anything is replaced.
+    std::string names;
+    for (const auto& e : std::filesystem::directory_iterator(from, ec))
+        if (e.path().extension() == ".xcontent")
+            names += (names.empty() ? "" : ", ") + e.path().stem().string();
+    std::string backup;
+    uint32_t kept = 0, keptFailed = 0;
+    bool any = false;
+    for (const auto& e : std::filesystem::directory_iterator(save, ec))
+        any |= e.path().extension() == ".xcontent";
+    if (any)
+    {
+        char when[32];
+        const time_t now = time(nullptr);
+        struct tm tm{};
+        localtime_r(&now, &tm);
+        strftime(when, sizeof(when), "%Y-%m-%d_%H-%M-%S", &tm);
+        const std::filesystem::path backups = GetUserPath() / "save_backups";
+        std::filesystem::path keep = backups / (std::string(when) + "-import");
+        for (int n = 2; std::filesystem::exists(keep, ec); n++)
+            keep = backups / std::format("{}-import-{}", when, n);
+        CopyKeepingTimes(save, keep, kept, keptFailed);
+        backup = keep.filename().string();
+        std::vector<std::filesystem::path> old;
+        for (const auto& e : std::filesystem::directory_iterator(backups, ec))
+            if (e.is_directory(ec) && e.path().filename().string().find("-import") != std::string::npos)
+                old.push_back(e.path());
+        std::sort(old.begin(), old.end());
+        for (size_t i = 0; i + 10 < old.size(); i++)
+            std::filesystem::remove_all(old[i], ec);
+        fprintf(stderr, "[xam] the saves before the import kept in save_backups/%s: %u files%s\n", backup.c_str(), kept,
+            keptFailed ? std::format(", {} FAILED", keptFailed).c_str() : "");
+        if (keptFailed)
+        {
+            // (no copy, no import: what is there now stays as it is, and the import is tried again at the next start)
+            fprintf(stderr, "[xam] the import waits: the copy of the saves there are failed\n");
+            port::SavesImported(names, "", 1);
+            return;
+        }
     }
     uint32_t files = 0, failed = 0;
     for (auto it = std::filesystem::recursive_directory_iterator(from, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
@@ -386,7 +457,9 @@ static void ImportSaves()
             }
         }
     std::ofstream(done) << stamp << "\n";
-    fprintf(stderr, "[xam] saves imported from %s: %u files%s\n", from.c_str(), files, failed ? std::format(", {} FAILED", failed).c_str() : "");
+    fprintf(stderr, "[xam] saves imported from %s into %s: %u files (%s)%s\n", from.c_str(), save.c_str(), files, names.c_str(),
+        failed ? std::format(", {} FAILED", failed).c_str() : "");
+    port::SavesImported(names, backup, failed);
 }
 #endif
 

@@ -53,4 +53,15 @@ namespace port::jni
     void SetSustained(bool on);
     // Keep the screen on while the game runs.
     void KeepScreenOn(bool on);
+
+    // Settings > System > Your save and The app (the app's own screens, over the game: it pauses under them).
+    enum class SaveScreen : int { Import = 0, Export = 1, Folder = 2 };
+    void ShowSaves(SaveScreen which);
+    // Where the save is kept, for the row: the chosen folder as the player knows it, or empty (the game's own).
+    std::string SaveFolderShown();
+    // A shortcut on the home screen with a picture of the player's (ShortcutActivity).
+    void ShowShortcut();
+    // The app closes and opens again / closes (not a start that went wrong: the next one isn't in safe mode).
+    void RestartApp();
+    void ExitApp();
 }

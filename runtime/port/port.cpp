@@ -53,6 +53,15 @@ namespace port
         fprintf(stderr, "[port] NFS Carbon for Android %s (app %s%s)\n", SB_PORT_VERSION, app && *app ? app : "?",
             app && *app && std::string_view(app) != SB_PORT_VERSION ? ": this game's code was built for another version" : "");
         LoadPrefs();
+        // Sound in screen recordings (Settings > Sound, off by default; at the start, before the sound opens): SDL's
+        // AAudio stream without its low-latency mode. Low latency plays through the phone's MMAP path where it has
+        // one, which goes round the mixer a screen recorder listens to (Android's playback capture): the recordings had
+        // no sound. As the MH ports' [Audio] ScreenRecording.
+        if (P().recAudio)
+        {
+            SDL_SetHint(SDL_HINT_ANDROID_LOW_LATENCY_AUDIO, "0");
+            fprintf(stderr, "[port] sound in screen recordings: the sound without the low-latency mode\n");
+        }
         // Safe mode (the app saw the last start end before the game got going: NfscActivity): 60 FPS at most, the
         // low-end mode, no Smooth Motion, the renderer's compatible path (port_fps.cpp, hfr.cpp read it too). Quiet:
         // only this start, nothing of it saved.
@@ -196,6 +205,28 @@ namespace port
     int PadSource(int target)
     {
         return target >= 0 && target < kPadButtons ? P().padMap[target] : target;
+    }
+
+    void SavesImported(const std::string& profiles, const std::string& backup, unsigned failed)
+    {
+        // (the game's names, ALIAS_GG: the profile is GG)
+        std::string names;
+        for (size_t at = 0; at < profiles.size();)
+        {
+            size_t end = profiles.find(", ", at);
+            std::string one = profiles.substr(at, end == std::string::npos ? std::string::npos : end - at);
+            if (one.rfind("ALIAS_", 0) == 0)
+                one = one.substr(6);
+            names += (names.empty() ? "" : ", ") + one;
+            at = end == std::string::npos ? profiles.size() : end + 2;
+        }
+        if (failed)
+            ui::Toast(std::string(L("No se pudo importar la partida (", "The save couldn't be imported (")) + names +
+                L("). Tu partida quedó como estaba; probá otra vez desde Sistema > Importar partida.",
+                  "). Your save is as it was; try again from System > Import save."), 12.0);
+        else
+            ui::Toast(std::string(L("Partida importada: ", "Save imported: ")) + names +
+                (backup.empty() ? "." : L(". La que tenías quedó en una copia (save_backups).", ". The one you had is kept in a copy (save_backups).")), 10.0);
     }
 }
 #endif

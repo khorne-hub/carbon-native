@@ -67,6 +67,100 @@ namespace port
         bool s_tabDirty[kTabs] = {};
         bool s_ask = false;
         After s_askThen = After::Close;
+        // The question over the menu (s_ask): the unsaved changes; System > The app's Restart and Exit; and, after
+        // SAVE, a change that applies at the next start (Restart now / Later), as the MH ports' "Save and restart".
+        enum class Ask { Changes, Restart, Exit, RestartNow };
+        Ask s_askKind = Ask::Changes;
+        bool s_askProceed = false;   // RestartNow came from closing: Later goes on with s_askThen
+        std::string s_restartAsked;  // the changes RestartNow last asked about (not again for the same ones)
+
+        // What applies at the next start, as this run started (the menu's first opening: nothing else changes these).
+        struct Boot
+        {
+            bool valid = false;
+            int lowEnd = 0, logCapMb = 0, logsKept = 0;
+            bool recAudio = false;
+            // The runtime's options as stored then: one that waited for a start already (stored and running
+            // differing from the first) isn't a change of this run's.
+            std::array<double, settings::kCount> stored{};
+        };
+        Boot s_boot;
+
+        void TakeBoot()
+        {
+            if (s_boot.valid)
+                return;
+            s_boot = { true, P().lowEnd, P().logCapMb, P().logsKept, P().recAudio };
+            for (size_t i = 0; i < settings::kCount; i++)
+                s_boot.stored[i] = settings::GetStoredValue(Id(i));
+        }
+
+        // A runtime option changed in this run that takes effect at the next start.
+        bool RestartWaits(Id id)
+        {
+            return s_boot.valid && settings::RestartPending(id) && settings::GetStoredValue(id) != s_boot.stored[size_t(id)];
+        }
+
+        const char* Es(const char* en);  // (the runtime's labels in Spanish, below)
+
+        // The options changed (saved or not) that take effect only at the next start, by their names in the menu.
+        std::vector<std::string> RestartChanges()
+        {
+            std::vector<std::string> out;
+            if (!s_boot.valid)
+                return out;
+            if (P().lowEnd != s_boot.lowEnd)
+                out.push_back(L("Modo gama baja", "Low-end mode"));
+            // (Target FPS above 60 or back: Smooth Motion is set up at the start, game/carbon/hfr.cpp)
+            if (RestartWaits(Id::SmoothMotion))
+                out.push_back(L("FPS objetivo (90/120)", "Target FPS (90/120)"));
+            for (size_t i = 0; i < settings::kCount; i++)
+            {
+                const settings::Option& o = settings::Info(Id(i));
+                if (!o.hidden && !o.forced && RestartWaits(Id(i)))
+                    out.push_back(Es(o.label));
+            }
+            if (P().logCapMb != s_boot.logCapMb)
+                out.push_back(L("Tope del registro", "Log size cap"));
+            if (P().logsKept != s_boot.logsKept)
+                out.push_back(L("Registros guardados", "Logs kept"));
+            if (P().recAudio != s_boot.recAudio)
+                out.push_back(L("Sonido en grabaciones de pantalla", "Sound in screen recordings"));
+            return out;
+        }
+
+        std::string Joined(const std::vector<std::string>& v)
+        {
+            std::string s;
+            for (const std::string& x : v)
+                s += (s.empty() ? "" : ", ") + x;
+            return s;
+        }
+
+        // A row's mark, right after it (the last item is its row): AL REINICIAR, lit while its change waits for a start.
+        void RestartMark(const char* label, bool pending)
+        {
+            const float s = S();
+            const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+            const float w = TextExtent(18, label, std::strstr(label, "##")).x;
+            Badge(ImGui::GetWindowDrawList(), ImVec2(a.x + 32 * s + w, a.y + (b.y - a.y - 20 * s) * 0.5f), L("AL REINICIAR", "AT RESTART"),
+                pending ? kAmber : Alpha(kTextDim, 0.75f));
+        }
+
+        // The app closes and opens again / closes (the log written out first).
+        void RestartNow()
+        {
+            fprintf(stderr, "[port] the app restarts (System > The app)\n");
+            report::FlushLog();
+            jni::RestartApp();
+        }
+
+        void ExitNow()
+        {
+            fprintf(stderr, "[port] the app closes (System > The app)\n");
+            report::FlushLog();
+            jni::ExitApp();
+        }
 
         std::array<double, settings::kCount> StoredValues()
         {
@@ -90,13 +184,27 @@ namespace port
 
         bool Pending() { return s_saved.valid && (!(P() == s_saved.prefs) || StoredValues() != s_saved.stored); }
 
-        void SaveChanges()
+        // True when what was saved has a change that applies at the next start not asked about yet: the question
+        // (Restart now / Later) is up then.
+        bool SaveChanges()
         {
             SavePrefs();
             if (settings::Dirty() && !settings::Save())
                 ui::Toast(settings::LastError());
             TakeSnapshot();
+            const std::string restart = Joined(RestartChanges());
+            if (!restart.empty() && restart != s_restartAsked)
+            {
+                s_restartAsked = restart;
+                s_ask = true;
+                s_askKind = Ask::RestartNow;
+                s_askProceed = false;
+                fprintf(stderr, "[port] saved; at the next start: %s\n", restart.c_str());
+                return true;
+            }
+            s_restartAsked = restart;
             ui::Toast(L("Cambios guardados", "Changes saved"), 2.0);
+            return false;
         }
 
         void DiscardChanges()
@@ -144,10 +252,20 @@ namespace port
             if (Pending())
             {
                 s_ask = true;
+                s_askKind = Ask::Changes;
                 s_askThen = then;
             }
             else
                 Proceed(then);
+        }
+
+        // The question's way out (CANCEL, LATER, KEEP EDITING, Back): RestartNow after a close goes on with it.
+        void AskCancel()
+        {
+            s_ask = false;
+            if (s_askKind == Ask::RestartNow && s_askProceed)
+                Proceed(s_askThen);
+            s_askProceed = false;
         }
 
         const char* TabName(int t)
@@ -369,6 +487,8 @@ namespace port
             default:
                 break;
             }
+            if (o.apply == settings::Apply::Restart)
+                RestartMark(label, RestartWaits(id));
             ImGui::PopID();
         }
 
@@ -514,6 +634,9 @@ namespace port
                     P().fps = values[cur];
                     fps::Apply();
                 }
+                // (90/120 or back to 60 or less: Smooth Motion from the next start)
+                if (high && (P().fps > 60 || RestartWaits(Id::SmoothMotion)))
+                    RestartMark(L("FPS objetivo", "Target FPS"), RestartWaits(Id::SmoothMotion));
                 // 90/120: how the in-between pictures are made (video/frame_gen.h or Smooth Motion). Live.
                 if (P().fps > 60)
                 {
@@ -767,6 +890,7 @@ namespace port
                       "donde hace falta. Se aplica al reiniciar.",
                       "Less resolution and fewer effects so the game runs smoother on weaker phones. Auto: on by itself where it is "
                       "needed. Applies at the next start."));
+                RestartMark(L("Modo gama baja", "Low-end mode"), s_boot.valid && P().lowEnd != s_boot.lowEnd);
                 char now[160];
                 snprintf(now, sizeof(now), "%s: %s", L("Ahora", "Now"), LowEndActive() ? L("activo", "on") : L("apagado", "off"));
                 Note(now);
@@ -863,6 +987,12 @@ namespace port
             SbRow(Id::MuteInBackground);
             Note(L("El volumen de música y efectos por separado está en las opciones de audio del propio juego.",
                    "Music and effects volumes are in the game's own audio options."));
+            Toggle(L("Sonido en grabaciones de pantalla", "Sound in screen recordings"), &P().recAudio,
+                L("La grabación de pantalla del teléfono graba también el sonido del juego. El sonido va por el camino de siempre del "
+                  "teléfono en vez del más rápido, así que puede llegar un poco después. Se aplica al reiniciar.",
+                  "The phone's screen recorder records the game's sound too. The sound goes through the phone's usual path instead "
+                  "of its fastest one, so it may come a little later. Applies at the next start."));
+            RestartMark(L("Sonido en grabaciones de pantalla", "Sound in screen recordings"), s_boot.valid && P().recAudio != s_boot.recAudio);
         }
 
         std::string LatestLog()
@@ -899,6 +1029,39 @@ namespace port
             if (ActionRow(L("Verificar archivos del juego", "Verify the game's files"), L("Verificar", "Verify"),
                     L("Revisa que los archivos del juego estén completos y sin daños.", "Checks that the game's files are complete and undamaged.")))
                 menu::StartVerify();
+            // Your save (the MH ports' System > Your game rows): the app's own screens over the game, which pauses
+            // under them (NfscActivity.showSaves: SaveActivity, SaveFolderActivity).
+            Section(L("TU PARTIDA", "YOUR SAVE"));
+            if (ActionRow(L("Importar partida", "Import save"), L("Importar", "Import"),
+                    L("Trae tu partida de un .zip o una carpeta: una exportada acá, la de otro teléfono o la de Xenia (su carpeta "
+                      "content, o la 454107EC). Los perfiles que trae reemplazan a los del mismo nombre; los demás quedan. La que "
+                      "tenías queda guardada en una copia, y el juego se reinicia.",
+                      "Brings your save from a .zip or a folder: one exported here, another phone's or Xenia's (its content "
+                      "folder, or the 454107EC one). The profiles it brings replace the ones of the same name; the others stay. "
+                      "The one you had is kept in a copy, and the game restarts.")))
+                jni::ShowSaves(jni::SaveScreen::Import);
+            if (ActionRow(L("Exportar partida", "Export save"), L("Exportar", "Export"),
+                    L("Copia tu partida a un .zip o a una carpeta que elijas, para guardarla aparte, llevarla a otro teléfono o "
+                      "usarla en Xenia. Se copia lo último que guardaste en el juego.",
+                      "Copies your save to a .zip or a folder you choose, to keep it apart, take it to another phone or use it in "
+                      "Xenia. It copies what you last saved in the game.")))
+                jni::ShowSaves(jni::SaveScreen::Export);
+            {
+                static std::string shown;
+                static double asked = -10.0;
+                if (theme::Time() - asked > 2.0)  // (the app's answer, now and then: it may change on its screen)
+                {
+                    asked = theme::Time();
+                    shown = jni::SaveFolderShown();
+                }
+                if (ActionRow(L("Carpeta de partidas", "Save folder"), shown.empty() ? L("La del juego", "The game's") : shown.c_str(),
+                        L("Dónde se guarda tu partida. Elegí una carpeta que una app de sincronización comparta con tus otros "
+                          "teléfonos para llevar tu carrera entre ellos. Tu partida se copia ahí antes, y el juego se reinicia para "
+                          "usarla.",
+                          "Where your save is kept. Choose a folder a sync app shares with your other phones to carry your career "
+                          "between them. Your save is copied there first, and the game restarts to use it.")))
+                    jni::ShowSaves(jni::SaveScreen::Folder);
+            }
             Section(L("ACTUALIZACIONES", "UPDATES"));
             Toggle(L("Buscar actualizaciones", "Check for updates"), &P().checkUpdates,
                 L("Una vez por día como mucho, la app le pregunta a GitHub si hay una versión nueva y te avisa al abrirla. No manda "
@@ -925,14 +1088,17 @@ namespace port
                     cap = i;
             if (Choice(L("Tope del registro", "Log size cap"), &cap, capNames, 5, L("Pasado el tope se corta (se aplica al reiniciar).", "Cut past the cap (applies at the next start).")))
                 P().logCapMb = caps[cap];
+            RestartMark(L("Tope del registro", "Log size cap"), s_boot.valid && P().logCapMb != s_boot.logCapMb);
             static const int kept[] = { 3, 5, 10, 20 };
             static const char* keptNames[] = { "3", "5", "10", "20" };
             int k = 2;
             for (int i = 0; i < 4; i++)
                 if (kept[i] == P().logsKept)
                     k = i;
-            if (Choice(L("Registros guardados", "Logs kept"), &k, keptNames, 4, nullptr))
+            if (Choice(L("Registros guardados", "Logs kept"), &k, keptNames, 4, L("Los de sesiones más viejas se borran (se aplica al reiniciar).",
+                    "Older sessions' logs are deleted (applies at the next start).")))
                 P().logsKept = kept[k];
+            RestartMark(L("Registros guardados", "Logs kept"), s_boot.valid && P().logsKept != s_boot.logsKept);
             Section(L("AVANZADO", "ADVANCED"));
             if (ActionRow(L("Borrar caché de shaders", "Clear the shader cache"), L("Borrar", "Clear"),
                     L("Se vuelven a compilar al jugar (tirones la primera vez).", "They compile again while playing (hitches the first time)."), true))
@@ -953,6 +1119,33 @@ namespace port
                     P().padMap[i] = int8_t(i);
                 fps::Apply();
             }
+            // The app (the MH ports' System > The app): restart (what applies at the next start), exit, back.
+            Section(L("LA APP", "THE APP"));
+            if (ActionRow(L("Acceso directo en el inicio", "Home screen shortcut"), L("Crear", "Create"),
+                    L("Pone un acceso directo al juego en la pantalla de inicio, con una imagen que elijas de tu teléfono y el nombre "
+                      "que quieras. El ícono propio de la app queda como está.",
+                      "Puts a shortcut to the game on your home screen, with a picture you choose from your phone and the name you "
+                      "want. The app's own icon stays as it is.")))
+                jni::ShowShortcut();
+            const bool restartWaits = !RestartChanges().empty();
+            if (ActionRow(L("Reiniciar", "Restart"), restartWaits ? L("Pendiente", "Pending") : L("Reiniciar", "Restart"),
+                    L("Cierra el juego y lo vuelve a abrir, para los ajustes que se aplican al reiniciar. Guardá tu carrera en el juego antes.",
+                      "Closes the game and opens it again, for the settings that apply at the next start. Save your career in the game first.")))
+            {
+                s_ask = true;
+                s_askKind = Ask::Restart;
+            }
+            if (restartWaits)
+                RestartMark(L("Reiniciar", "Restart"), true);
+            if (ActionRow(L("Salir del juego", "Exit game"), L("Salir", "Exit"),
+                    L("Cierra el juego y la app. Guardá tu carrera en el juego antes: lo que no guardaste ahí se pierde.",
+                      "Closes the game and the app. Save your career in the game first: what you didn't save there is lost.")))
+            {
+                s_ask = true;
+                s_askKind = Ask::Exit;
+            }
+            if (ActionRow(L("Volver al juego", "Back to the game"), L("Volver", "Back"), L("Cierra este menú.", "Closes this menu.")))
+                Leave(After::Close);
         }
 
         void TabAbout()
@@ -1046,6 +1239,7 @@ namespace port
         touch::ReleaseAll();
         ResetFocusHelp();
         TakeSnapshot();
+        TakeBoot();
     }
 
     namespace menu
@@ -1053,7 +1247,7 @@ namespace port
         void Back()
         {
             if (s_ask)
-                s_ask = false;  // keep editing
+                AskCancel();  // keep editing, cancel, later
             else if (s_lookPreview)
             {
                 s_lookPreview = false;
@@ -1259,44 +1453,148 @@ namespace port
         ImGui::End();
         if (s_ask)
         {
-            // Save the changes? Over the menu, dimmed: SAVE / DISCARD / KEEP EDITING.
+            // The question over the menu, dimmed: save the changes? (SAVE / DISCARD / KEEP EDITING); restart or exit the
+            // game? (with the unsaved changes saved first, if wanted); a change saved that applies at the next start
+            // (RESTART NOW / LATER).
             ImGui::SetNextWindowPos(ImVec2(0, 0));
             ImGui::SetNextWindowSize(io.DisplaySize);
             ImGui::SetNextWindowFocus();
             ImGui::Begin("##port_menu_ask", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
             d = ImGui::GetWindowDrawList();
             d->AddRectFilled(ImVec2(0, 0), io.DisplaySize, Alpha(pal::VOID_, 0.72f));
-            const float pw = std::min(620 * s, io.DisplaySize.x - 40 * s), ph = 236 * s;
+            const bool unsaved = Pending();
+            const std::vector<std::string> later = RestartChanges();
+            const char* careful = L(" Guardá tu carrera en el juego antes: lo que no guardaste ahí se pierde.",
+                " Save your career in the game first: what you didn't save there is lost.");
+            std::string title, text;
+            switch (s_askKind)
+            {
+            case Ask::Changes:
+                title = L("¿GUARDAR CAMBIOS?", "SAVE CHANGES?");
+                text = L("Hay cambios sin guardar. Guardar los escribe; Descartar vuelve a como estaba.",
+                    "There are unsaved changes. Save writes them; Discard puts things back as they were.");
+                break;
+            case Ask::Restart:
+                title = L("¿REINICIAR EL JUEGO?", "RESTART THE GAME?");
+                text = std::string(L("El juego se cierra y vuelve a abrir.", "The game closes and opens again.")) + careful;
+                if (unsaved)
+                    text += L(" Tus cambios de los ajustes se guardan antes.", " Your changes to the settings are saved first.");
+                if (!later.empty())
+                    text += std::string(L("\nSe aplica al reiniciar: ", "\nApplies at the restart: ")) + Joined(later) + ".";
+                break;
+            case Ask::Exit:
+                title = L("¿SALIR DEL JUEGO?", "EXIT THE GAME?");
+                text = std::string(L("El juego y la app se cierran.", "The game and the app close.")) + careful;
+                if (unsaved)
+                    text += L(" Hay cambios de los ajustes sin guardar.", " There are unsaved changes to the settings.");
+                break;
+            case Ask::RestartNow:
+                title = L("SE APLICA AL REINICIAR", "APPLIES AT THE RESTART");
+                text = std::string(later.size() > 1 ? L("Estos ajustes se aplican al reiniciar el juego: ", "These settings apply when the game restarts: ")
+                                                     : L("Este ajuste se aplica al reiniciar el juego: ", "This setting applies when the game restarts: ")) +
+                    Joined(later) + L(". ¿Reiniciar ahora?", ". Restart now?") + careful +
+                    L(" Después: se aplica la próxima vez que abras el juego.", " Later: it applies the next time you open the game.");
+                break;
+            }
+            // The buttons: {label, main}, then what each does.
+            struct Choice2
+            {
+                const char* label;
+                bool main;
+                int what;  // 0 cancel, 1 save, 2 discard, 3 restart, 4 save and restart, 5 exit, 6 save and exit
+            };
+            std::vector<Choice2> buttons;
+            switch (s_askKind)
+            {
+            case Ask::Changes:
+                buttons = { { L("GUARDAR##asksave", "SAVE##asksave"), true, 1 }, { L("DESCARTAR##askdiscard", "DISCARD##askdiscard"), false, 2 },
+                    { L("SEGUIR EDITANDO##askback", "KEEP EDITING##askback"), false, 0 } };
+                break;
+            case Ask::Restart:
+                if (unsaved)
+                    buttons = { { L("GUARDAR Y REINICIAR##askrs", "SAVE AND RESTART##askrs"), true, 4 } };
+                else
+                    buttons = { { L("REINICIAR##askr", "RESTART##askr"), true, 3 } };
+                buttons.push_back({ L("CANCELAR##askc", "CANCEL##askc"), false, 0 });
+                break;
+            case Ask::Exit:
+                if (unsaved)
+                    buttons = { { L("GUARDAR Y SALIR##askes", "SAVE AND EXIT##askes"), true, 6 },
+                        { L("SALIR SIN GUARDAR##aske", "EXIT WITHOUT SAVING##aske"), false, 5 } };
+                else
+                    buttons = { { L("SALIR##aske", "EXIT##aske"), true, 5 } };
+                buttons.push_back({ L("CANCELAR##askc", "CANCEL##askc"), false, 0 });
+                break;
+            case Ask::RestartNow:
+                buttons = { { L("REINICIAR AHORA##askrn", "RESTART NOW##askrn"), true, 3 }, { L("DESPUÉS##askl", "LATER##askl"), false, 0 } };
+                break;
+            }
+            const float pw = std::min(buttons.size() > 2 ? 700 * s : 620 * s, io.DisplaySize.x - 40 * s);
+            ImGui::PushFont(nullptr, TextSize(16));
+            const float textH = ImGui::CalcTextSize(text.c_str(), nullptr, false, pw - 56 * s).y;
+            ImGui::PopFont();
+            const float bh = 52 * s, ph = std::max(236 * s, 78 * s + textH + 26 * s + bh + 22 * s);
             const ImVec2 pa((io.DisplaySize.x - pw) * 0.5f, (io.DisplaySize.y - ph) * 0.5f), pb(pa.x + pw, pa.y + ph);
             Plate(d, pa, pb, 18 * s, true, 0.97f);
-            Hud(d, ImVec2(pa.x + 28 * s, pa.y + 22 * s), 22, kText, L("¿GUARDAR CAMBIOS?", "SAVE CHANGES?"), 0.6f, 0.1f);
+            Hud(d, ImVec2(pa.x + 28 * s, pa.y + 22 * s), 22, s_askKind == Ask::RestartNow ? kAmber : kText, title.c_str(), 0.6f, 0.1f);
             NeonLine(d, ImVec2(pa.x + 28 * s, pa.y + 62 * s), ImVec2(pa.x + 200 * s, pa.y + 62 * s), pal::NEON, 1.6f * s);
             ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s, pa.y + 78 * s));
             ImGui::PushTextWrapPos(pb.x - 28 * s);
             ImGui::PushFont(nullptr, TextSize(16));
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kText));
-            ImGui::TextUnformatted(L("Hay cambios sin guardar. Guardar los escribe; Descartar vuelve a como estaba.",
-                "There are unsaved changes. Save writes them; Discard puts things back as they were."));
+            ImGui::TextUnformatted(text.c_str());
             ImGui::PopStyleColor();
             ImGui::PopFont();
             ImGui::PopTextWrapPos();
-            const float bw = (pw - 56 * s - 2 * 12 * s) / 3.0f, bh = 52 * s, by = pb.y - bh - 22 * s;
-            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s, by));
-            if (Button(L("GUARDAR##asksave", "SAVE##asksave"), ImVec2(bw, bh), true))
+            const int n = int(buttons.size());
+            const float bw = (pw - 56 * s - float(n - 1) * 12 * s) / float(n), by = pb.y - bh - 22 * s;
+            int chosen = -1;
+            for (int i = 0; i < n; i++)
             {
-                SaveChanges();
-                Proceed(s_askThen);
+                ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s + float(i) * (bw + 12 * s), by));
+                if (Button(buttons[i].label, ImVec2(bw, bh), buttons[i].main, true, n > 2 ? 15.0f : 17.0f))
+                    chosen = buttons[i].what;
             }
-            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s + bw + 12 * s, by));
-            if (Button(L("DESCARTAR##askdiscard", "DISCARD##askdiscard"), ImVec2(bw, bh), false))
+            if (chosen < 0 && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight) || ImGui::IsKeyPressed(ImGuiKey_Escape)))
+                chosen = 0;
+            const Ask kind = s_askKind;
+            switch (chosen)
             {
+            case 0: AskCancel(); break;
+            case 1:
+                if (SaveChanges())
+                    s_askProceed = true;  // (the question about the restart first; Later goes on)
+                else
+                    Proceed(s_askThen);
+                break;
+            case 2:
                 DiscardChanges();
                 Proceed(s_askThen);
-            }
-            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s + 2 * (bw + 12 * s), by));
-            if (Button(L("SEGUIR EDITANDO##askback", "KEEP EDITING##askback"), ImVec2(bw, bh), false) ||
-                ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight) || ImGui::IsKeyPressed(ImGuiKey_Escape))
+                break;
+            case 3:
                 s_ask = false;
+                RestartNow();
+                break;
+            case 4:
+                SaveChanges();
+                s_ask = false;
+                RestartNow();
+                break;
+            case 5:
+                if (unsaved)
+                    DiscardChanges();
+                s_ask = false;
+                ExitNow();
+                break;
+            case 6:
+                SaveChanges();
+                s_ask = false;
+                ExitNow();
+                break;
+            default: break;
+            }
+            if (chosen >= 0)
+                fprintf(stderr, "[menu]   question %d: answer %d\n", int(kind), chosen);
             ImGui::End();
         }
         ImGui::PopStyleVar(2);

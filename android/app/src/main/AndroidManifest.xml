@@ -17,6 +17,12 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Settings > System > Save folder only (SaveFolderActivity, asked there and nowhere else): the saves kept in a
+         folder the player chooses (one a sync app shares), which the game opens by its path, as the MH ports. The
+         game's files, its code, the imports and exports need none of it (the app's own folder and Android's picker). -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
 
     <!-- allowNativeHeapPointerTagging=false: the runtime turns host pointers into 32-bit guest addresses and does not
          expect the tag Android puts in the top byte of malloc's pointers on arm64.
@@ -33,6 +39,7 @@
         android:appCategory="game"
         android:extractNativeLibs="true"
         android:allowNativeHeapPointerTagging="false"
+        android:requestLegacyExternalStorage="true"
         android:hasFragileUserData="true">
 
         <meta-data android:name="SDL_ENV.SDL_ANDROID_TRAP_BACK_BUTTON" android:value="1" />
@@ -45,6 +52,34 @@
             android:authorities="${applicationId}.logs"
             android:exported="false"
             android:grantUriPermissions="true" />
+
+        <!-- Settings > System: Import save, Export save, Save folder, Home screen shortcut (the game pauses under them),
+             and the restart (no screen, in its own process: it waits for the game's to end and opens the app again) -->
+        <activity android:name=".SaveActivity"
+            android:theme="@style/AppTheme"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
+            android:excludeFromRecents="true"
+            android:exported="false" />
+        <activity android:name=".SaveFolderActivity"
+            android:theme="@style/AppTheme"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
+            android:excludeFromRecents="true"
+            android:exported="false" />
+        <activity android:name=".ShortcutActivity"
+            android:theme="@style/AppTheme"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
+            android:excludeFromRecents="true"
+            android:exported="false" />
+        <activity android:name=".PhoenixActivity"
+            android:process=":phoenix"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|density"
+            android:excludeFromRecents="true"
+            android:exported="false" />
 
         <service android:name=".BuilderService"
             android:exported="false"

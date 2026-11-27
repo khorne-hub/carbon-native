@@ -176,6 +176,9 @@ public class NfscActivity extends SDLActivity {
         }
         if (ext != null)
             importGameLib(new File(ext, GAME_LIB));
+        // The save folder (Settings > System > Save folder): a change chosen last time applied, then the folder looked
+        // at; with a problem the game waits under its notice (SaveFolderActivity.gate).
+        gateBlocked = ext != null && !SaveFolderActivity.before(this);
         super.onCreate(savedInstanceState);
         // The game's library is loaded by the JVM too (SDL then dlopens the same one), so its JNI methods
         // (nativePicked, nativeCopyProgress) resolve.
@@ -196,6 +199,8 @@ public class NfscActivity extends SDLActivity {
             else
                 jlog("game's code: not built here and from another version of the app (" + BuilderService.foreignCurrent(this)
                     + "): the page, to build it");
+        } else if (lib.isFile() && gateBlocked) {
+            jlog("the save folder has a problem: the game waits for the player's answer");
         } else if (lib.isFile()) {
             try {
                 startMarker(ext);
@@ -207,8 +212,12 @@ public class NfscActivity extends SDLActivity {
             }
         }
         fullscreen();
-        if (!hasGame)
+        if (gateBlocked && lib.isFile() && gameFilesInstalled() && codeReady())
+            SaveFolderActivity.gate(this);
+        else if (!hasGame)
             showMissingPage();
+        if (hasGame && SaveStore.chosen(this) != null)
+            ticker.postDelayed(inUse, 5 * 60 * 1000);
         // A copy signed by someone else, a new version out (asked of GitHub at most once a day): said over the start.
         Notices.atStart(this);
         Notices.checkInBackground(this);
@@ -228,6 +237,62 @@ public class NfscActivity extends SDLActivity {
 
     boolean hasGame;
     boolean safeMode;
+    boolean gateBlocked;              // the save folder's check found a problem: the game waits (SaveFolderActivity.gate)
+    String gateFailed;
+    SaveStore.Problem gateProblem;
+
+    /** The save folder's in-use mark, renewed while the game runs (another phone sees it fresh: SaveStore.check). */
+    final Runnable inUse = new Runnable() {
+        @Override public void run() {
+            SaveStore.mark(NfscActivity.this);
+            ticker.postDelayed(this, 5 * 60 * 1000);
+        }
+    };
+
+    // ---- Settings > System, from the native menu (port_jni.cpp): our screens over the game (it pauses under them)
+    /** 0 Import save, 1 Export save, 2 Save folder. */
+    public void showSaves(int which) {
+        runOnUiThread(() -> {
+            try {
+                if (which == 2)
+                    startActivity(new Intent(this, SaveFolderActivity.class));
+                else
+                    startActivity(new Intent(this, SaveActivity.class).putExtra(SaveActivity.EXTRA_EXPORT, which == 1));
+            } catch (Exception e) {
+                jlog("saves screen: " + e);
+            }
+        });
+    }
+
+    /** The save folder for the menu's row: its name, or "" (the game's own). */
+    public String saveFolderShown() {
+        File f = SaveStore.chosen(this);
+        return f == null ? "" : f.getName().equals(SaveStore.SUB) && f.getParentFile() != null ? f.getParentFile().getName() : f.getName();
+    }
+
+    public void showShortcut() {
+        runOnUiThread(() -> startActivity(new Intent(this, ShortcutActivity.class)));
+    }
+
+    /** System > Restart: the app opens again (PhoenixActivity), not as a start that went wrong. */
+    public void restartGame() {
+        runOnUiThread(() -> PhoenixActivity.restart(this));
+    }
+
+    /** System > Exit game: the app closes; the save folder's mark goes (the save isn't open here any more). */
+    public void exitGame() {
+        runOnUiThread(() -> {
+            File ext = getExternalFilesDir(null);
+            if (ext != null)
+                new File(ext, "data/speedbreaker-carbon/launch_pending").delete();
+            File f = SaveStore.chosen(this);
+            if (f != null)
+                SaveStore.unmark(this, f);
+            jlog("exit (System > Exit game)");
+            finishAndRemoveTask();
+            ticker.postDelayed(() -> Runtime.getRuntime().exit(0), 400);
+        });
+    }
 
     /** Settings > System > Update the game's code (openImportPage) left this flag: the import page once, with PLAY. */
     boolean importAsked(File ext) {
@@ -440,6 +505,7 @@ public class NfscActivity extends SDLActivity {
     protected void onDestroy() {
         BuilderService.unlisten(builderRefresh);
         ticker.removeCallbacks(tick);
+        ticker.removeCallbacks(inUse);
         super.onDestroy();
     }
 
@@ -1291,7 +1357,7 @@ public class NfscActivity extends SDLActivity {
     protected String getMainSharedObject() {
         File lib = gameLib();
         // (Not while our import page shows: then the launcher waits behind it, the game doesn't start under it.)
-        if (lib.isFile() && lib.length() >= MIN_GAME_LIB && gameFilesInstalled() && missingPage == null) {
+        if (lib.isFile() && lib.length() >= MIN_GAME_LIB && gameFilesInstalled() && missingPage == null && !gateBlocked) {
             jlog("game: " + lib);
             return lib.getAbsolutePath();
         }

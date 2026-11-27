@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <string>
 
 namespace port
 {
@@ -48,4 +49,9 @@ namespace port
     // hid/input.cpp: the physical button the player mapped to `target`
     // (Settings > Controller > Mapping); the identity by default.
     int PadSource(int target);
+
+    // kernel/xam.cpp (any thread): an imported save went in (Settings > System > Import save, or one staged by adb):
+    // its profiles ("ALIAS_GG, ALIAS_AAA"), the copy of the saves there were before (save_backups/<backup>; empty:
+    // none), the files that failed. The player is told over the game.
+    void SavesImported(const std::string& profiles, const std::string& backup, unsigned failed);
 }

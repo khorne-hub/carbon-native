@@ -183,6 +183,38 @@ namespace port::jni
     {
         WithActivity("keepScreenOn", "(Z)V", [&](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m, jboolean(on)); });
     }
+
+    void ShowSaves(SaveScreen which)
+    {
+        WithActivity("showSaves", "(I)V", [&](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m, jint(which)); });
+    }
+
+    std::string SaveFolderShown()
+    {
+        std::string out;
+        WithActivity("saveFolderShown", "()Ljava/lang/String;", [&](JNIEnv* env, jobject a, jmethodID m) {
+            jstring s = static_cast<jstring>(env->CallObjectMethod(a, m));
+            out = Str(env, s);
+            if (s)
+                env->DeleteLocalRef(s);
+        });
+        return out;
+    }
+
+    void ShowShortcut()
+    {
+        WithActivity("showShortcut", "()V", [&](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m); });
+    }
+
+    void RestartApp()
+    {
+        WithActivity("restartGame", "()V", [&](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m); });
+    }
+
+    void ExitApp()
+    {
+        WithActivity("exitGame", "()V", [&](JNIEnv* env, jobject a, jmethodID m) { env->CallVoidMethod(a, m); });
+    }
 }
 
 // From NfscActivity (its UI thread or the copy's thread).

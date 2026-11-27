@@ -169,7 +169,13 @@ std::string MigrateUserFolders();
 // The saves: the USA release's in save/, the European (PAL, Spanish) one's
 // in save-pal-es/ (region/region.h): its saves carry another game ID, and
 // the two are kept apart rather than one release reading the other's.
+// Android: the save folder the player chose (Settings > System > Save folder: a folder a sync app may share), when
+// the app found it there and writable at the start (NfscActivity sets NFSC_SAVE_DIR); else the app's own.
 inline std::filesystem::path GetSavePath(bool)
 {
+#ifdef __ANDROID__
+    if (const char* dir = std::getenv("NFSC_SAVE_DIR"); dir && *dir)
+        return dir;
+#endif
     return GetUserPath() / (region::IsPalEs() ? "save-pal-es" : "save");
 }
