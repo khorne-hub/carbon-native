@@ -1182,14 +1182,14 @@ namespace port
             const bool wasToaster = was == kLowEndToaster || was == kLowEndBrick;
             if (toaster)
             {
-                // Toaster: the battery and the heat first. 30 FPS, the lowest 3D resolution, no effects, the least of
-                // the reflections and the world's small far things, no anti-aliasing.
+                // Toaster: the battery and the heat first. 30 FPS, the lowest 3D resolution, no effects, no reflections,
+                // the least of the world's small far things, no anti-aliasing.
                 d.fps = kToasterFps;
                 d.sceneScale = kToasterScale;
                 d.gameMotionBlur = 0;
                 d.gameShadows = d.gameBloom = d.gameParticles = false;
                 d.gameRoadReflection = false;
-                d.gameCarReflections = 0;
+                d.gameCarReflections = -1;  // (Off: nfsc-cubo's)
                 d.gameWorldDetail = std::min(d.gameWorldDetail, 1);
                 settings::Set(Id::AntiAliasing, 0.0);
                 // Brick: its textures follow the level (BrickTextures), with the picture's pixels sharp.
@@ -1211,7 +1211,7 @@ namespace port
                     d.sharpPixels = false;
                 if (!d.gameRoadReflection)
                     d.gameRoadReflection = !(low && SmallMali());
-                if (d.gameCarReflections == 0)
+                if (d.gameCarReflections < 0)
                     d.gameCarReflections = low ? (SmallMali() ? 0 : 2) : 3;
                 if (d.gameWorldDetail <= 1)
                     d.gameWorldDetail = low ? 1 : 3;
@@ -1241,13 +1241,13 @@ namespace port
                          "on a weak phone; Toaster trades them for battery and a cool phone.");
             case kLowEndToaster:
                 return L("Tostadora: la batería y el calor del teléfono antes que todo. 30 FPS parejos (la mitad del trabajo que a 60), "
-                         "la resolución 3D al mínimo (25 %), sin efectos (sombras, resplandor, partículas, desenfoque), los reflejos y "
-                         "el detalle lejano al mínimo y sin antialiasing. La imagen más simple, para carreras largas con una sola carga. "
+                         "la resolución 3D al mínimo (25 %), sin efectos (sombras, resplandor, partículas, desenfoque), sin reflejos (autos "
+                         "y piso), el detalle lejano al mínimo y sin antialiasing. La imagen más simple, para carreras largas con una sola carga. "
                          "Las opciones cambian al elegirla; lo de gama baja (resolución interna 1x) al reiniciar. Después podés cambiar "
                          "cada una.",
                          "Toaster: the battery and the phone's heat before everything. A steady 30 FPS (half the work of 60), the lowest "
-                         "3D resolution (25 %), no effects (shadows, bloom, particles, motion blur), the least of the reflections and far "
-                         "detail, and no anti-aliasing. The plainest picture, for long sessions on one charge. The options change when you "
+                         "3D resolution (25 %), no effects (shadows, bloom, particles, motion blur), no reflections (cars and road), the "
+                         "least far detail, and no anti-aliasing. The plainest picture, for long sessions on one charge. The options change when you "
                          "pick it; the low-end part (internal resolution 1x) at the next start. You can still change each of them "
                          "afterwards.");
             case kLowEndBrick:
