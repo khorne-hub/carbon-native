@@ -269,6 +269,40 @@ namespace video
         // vblank it was handed over in: with the real picture of its step
         // handed over in the same vblank, that would be after it.
         uint64_t s_submitSeq = 0, s_pendingSeq = 0, s_betweenSeq = 0;
+#ifdef __ANDROID__
+        // NFSC_FRONT_WAIT=1 (alt:<s> in turns): the command processor, having handed over a game picture, waits (up to a
+        // vblank) for the main thread's submit of what it makes of it, so that work goes to the GPU before the game's
+        // next frame instead of behind it (with presents no longer holding the queue's lock the game's frames filled the
+        // GPU's queue and the pictures shown fell behind). The picture's seq taken and submitted (under s_frontWaitMutex).
+        std::mutex s_frontWaitMutex;
+        std::condition_variable s_frontWaitCv;
+        uint64_t s_frontSubmittedSeq = 0;
+        std::atomic<uint64_t> s_frontWaitNs{ 0 }, s_frontWaits{ 0 }, s_frontWaitTimeouts{ 0 };
+        bool FrontWaitOn()
+        {
+            static double alt = 0.0;
+            static const bool on = [] {
+                const char* v = std::getenv("NFSC_FRONT_WAIT");
+                if (v && std::strncmp(v, "alt:", 4) == 0)
+                {
+                    alt = std::max(2.0, std::atof(v + 4));
+                    return true;
+                }
+                return v && v[0] == '1';
+            }();
+            if (alt <= 0.0)
+                return on;
+            static const auto start = std::chrono::steady_clock::now();
+            static int last = -1;
+            const bool now = int64_t(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() / alt) % 2 == 0;
+            if (int(now) != last)
+            {
+                last = int(now);
+                fprintf(stderr, "[ritmo] the game waits for its picture's submit: %s (NFSC_FRONT_WAIT alt)\n", now ? "on" : "off");
+            }
+            return now;
+        }
+#endif
 #if !defined(__APPLE__)
         int64_t s_lastRealAt = 0;
 #endif
@@ -1333,7 +1367,7 @@ namespace video
                                         "queue: main thread lock %.1f ms/s (max %.1f), submit %.1f ms/s (max %.1f), present %.1f ms/s (max %.1f), "
                                         "%llu presents on their own queue, %llu on their thread (its fence wait %.1f ms/s, present %.1f ms/s, max %.1f); "
                                         "buffer waited for before the lock %llu times, %.1f ms/s (max %.1f); "
-                                        "command processor %llu submits, lock %.1f ms/s (max %.1f), submit %.1f ms/s (max %.1f)\n",
+                                        "command processor %llu submits, lock %.1f ms/s (max %.1f), submit %.1f ms/s (max %.1f), %llu waits for its picture's submit (%.1f ms/s, %llu timed out)\n",
                             double(onScreen - r.first) / 1e9, r.shownMs.size(), mean, p50, p99, p999, kinds.c_str(),
                             r.frames ? r.fenceMs / double(r.frames) : 0.0, r.fenceMax, r.frames ? r.acquireMs / double(r.frames) : 0.0, r.acquireMax,
                             r.sooner ? std::format("; {} late game frames a refresh sooner", r.sooner).c_str() : "",
@@ -1342,7 +1376,8 @@ namespace video
                             double(s_pjPresentNs.exchange(0)) / 1e6 / secs, double(s_pjPresentMaxNs.exchange(0)) / 1e6,
                             (unsigned long long)r.qReleases, r.qReleaseMs / secs, r.qReleaseMax,
                             (unsigned long long)cp.submits, cp.lockMs / secs, cp.lockMaxMs, cp.submitMs / secs,
-                            cp.submitMaxMs);
+                            cp.submitMaxMs, (unsigned long long)s_frontWaits.exchange(0), double(s_frontWaitNs.exchange(0)) / 1e6 / secs,
+                            (unsigned long long)s_frontWaitTimeouts.exchange(0));
                         const int64_t keep = r.last;
                         r = {};
                         r.first = r.last = keep;
@@ -6394,6 +6429,7 @@ void main()
                             // 3 a fill picture (the pair's own made picture follows)
         int64_t frameFixedAt = 0;  // Android, frame generation: a queued made picture's present time
         VkImage fgQueuedKept = VK_NULL_HANDLE;  // ... and for the pair's own, the game's picture to follow it
+        uint64_t tookSeq = 0;  // a game picture taken from the renderer now (its s_pendingSeq): NFSC_FRONT_WAIT's
         {
             std::lock_guard lock(s_pendingMutex);
 #if defined(__APPLE__)
@@ -6474,6 +6510,7 @@ void main()
                 frameVblank = s_pendingVblank;
                 frameShift = s_pendingShift;
                 frameTarget = s_pendingTarget;
+                tookSeq = s_pendingSeq;
             }
         }
         const bool upload = !pixels.empty();
@@ -7327,6 +7364,16 @@ void main()
         std::unique_lock queueLock(s_queueMutex);
         const int64_t qLockTo = NowNs();
         vkQueueSubmit(s_queue, 1, &si, f.inFlight);
+#ifdef __ANDROID__
+        if (tookSeq)
+        {
+            {
+                std::lock_guard lock(s_frontWaitMutex);
+                s_frontSubmittedSeq = tookSeq;
+            }
+            s_frontWaitCv.notify_all();
+        }
+#endif
         bool ownQueue = false;  // presented on the present queue, the shared one's lock let go after the submit
 #ifdef __ANDROID__
         {
@@ -7872,10 +7919,12 @@ void main()
         }
         if (!s_window)
             return;
+        uint64_t mySeq;  // (NFSC_FRONT_WAIT)
+        {
         std::lock_guard lock(s_pendingMutex);
         if (s_pendingNew)
             s_dropped++;
-        s_pendingSeq = ++s_submitSeq;
+        s_pendingSeq = mySeq = ++s_submitSeq;
         s_pending.clear();
         s_pendingImage = image;
         s_pendingComponents = components;
@@ -7888,6 +7937,21 @@ void main()
         s_pendingVblank = s_guestVblank.load(std::memory_order_relaxed);
         s_pendingShift = shift;
         s_pendingTarget = target;
+        }
+        (void)mySeq;
+#ifdef __ANDROID__
+        if (FrontWaitOn() && !s_background.load(std::memory_order_relaxed))
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::unique_lock lock(s_frontWaitMutex);
+            const bool met = s_frontWaitCv.wait_for(lock, std::chrono::microseconds(16'667), [mySeq] { return s_frontSubmittedSeq >= mySeq; });
+            s_frontWaitNs.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                std::memory_order_relaxed);
+            s_frontWaits.fetch_add(1, std::memory_order_relaxed);
+            if (!met)
+                s_frontWaitTimeouts.fetch_add(1, std::memory_order_relaxed);
+        }
+#endif
     }
 
     void WaitGpuIdle()
