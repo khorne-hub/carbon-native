@@ -34,6 +34,7 @@
 #include <game/hfr.h>
 #include <game/hud_layout.h>
 #include <gpu/command_processor.h>
+#include "car_cube.h"
 #include "scenery_detail.h"
 
 #ifdef __ANDROID__
@@ -98,6 +99,12 @@ namespace
     // The rear-view mirror is off in this port, always (the owner's call, 2026-11-25: the look-back button covers it):
     // "set mirror 1" (measuring only) gives the game its own way again.
     bool s_mirrorGame = false;
+    // "set envoff N" (measuring only), the cars' reflections Off another way: 1 the faces never drawn again (the cars
+    // keep reading the cube as it last was: frozen with what it showed, the garage's in a race), 2 drawn whole as usual
+    // when the game turns the cube on or Off starts, then frozen (a snapshot of that place); 0 the option's own (the
+    // same faces, their draws left out: a cube of one plain colour, car_cube.h).
+    int s_envOffMode = 0;
+    bool s_cubeBlank = false;  // the option Off (mode 0): the renderer leaves out the draws into the cube's faces
 
     void ReadPokes()
     {
@@ -139,6 +146,7 @@ namespace
                 else if (!std::strcmp(key, "env")) pr.gameCarReflections = iv;
                 else if (!std::strcmp(key, "road")) pr.gameRoadReflection = iv != 0;
                 else if (!std::strcmp(key, "mirror")) s_mirrorGame = iv != 0;
+                else if (!std::strcmp(key, "envoff")) s_envOffMode = iv;
                 else if (!std::strcmp(key, "blur")) pr.gameMotionBlur = iv;
                 // (Measuring: the 3D resolution, live at the next swap; the frame rate forced, 0 lets go; the
                 // presenter's tone pass and UI, video::SetPresentDev.)
@@ -197,7 +205,8 @@ namespace
     //     sets 12 for PLAYER1): raised to kWorldDetailPixels. Written to stay (the culling may run after the list
     //     is built); the game's own value is kept, and taken again whenever the game changes it.
     //   - The cars' reflection cube: its six views (ENVMAP0F..D) are only built while Active (sub_824EF700 checks
-    //     +0x0C of each): we leave some out each frame, in turn; the cube keeps their last picture.
+    //     +0x0C of each): we leave some out each frame, in turn; the cube keeps their last picture. Off: all six,
+    //     the cube made one plain colour first (car_cube.h).
     //   - The road's reflection (PLAYER1_REFLECTION, sub_824EEC30) and the rear-view mirror (PLAYER1_RVM,
     //     sub_824EFA40): left out the same way.
     //   Active is put back right after the list is built (RestoreActive): the game's own logic only sees its values.
@@ -229,6 +238,15 @@ namespace
     // The real pictures' interval, smoothed (ms), and the split on (above ~30 a second, with hysteresis).
     float s_realInterval = 33.3f;
     bool s_envSplitOn = false;
+
+    // The cars' reflection cube Off (Prefs::gameCarReflections -1, for the smallest phones; nfsc-cubo): its six views
+    // are left out, and the cube the cars' paint reads is made one plain colour first, so it never shows somewhere
+    // else (left alone it keeps what it last showed: the garage's walls in a race). Each time Off starts or the game
+    // turns the cube on (a race, the city, the garage), its faces are built for 3 frames with their draws left out
+    // by the renderer (car_cube.h): cleared and resolved only. Then nothing: no list, no draw, no clear, no resolve.
+    // (The game's own switch, EnableEnvMap at 0x82C65368, read only by the car's draw at 0x825A4634 as in Most
+    // Wanted's CarRender.cpp, "EnableEnvMap == 0 || car_pixel_size < 5": its render flag changes nothing on the 360's
+    // car shaders, the same picture with it at 0 (Moto g06, garage and city): not used.)
 
     bool EnvFaceThisFrame(uint32_t face, int level)
     {
@@ -309,7 +327,14 @@ namespace
         if (envOn && !envWas)
             envWhole = 3;
         envWas = envOn;
-        const int env = std::clamp(p.gameCarReflections, 0, 3);
+        const int env = std::clamp(p.gameCarReflections, -1, 3);
+        // Off (-1): the cube made plain once, then no face (above). Turned on again: the whole cube first, as at a
+        // race's start.
+        static int envPrev = env;
+        if ((envPrev < 0) != (env < 0))
+            envWhole = 3;
+        envPrev = env;
+        s_cubeBlank = env < 0 && s_envOffMode == 0;
         // Smooth Motion's in-between pictures (game/carbon/hfr.cpp) draw the scene, its shadows and the HUD again
         // from the blended poses; what only feeds them keeps the real picture's, as the cube's faces left out
         // below do: the cars' reflection cube and the road's reflection (NFSC_HFR_LITE_VIEWS: a mask of view ids).
@@ -326,7 +351,12 @@ namespace
                 if (lite & (1u << v))
                     leaveOut(v);
         }
-        if (envWhole > 0)
+        if (env < 0 && (envWhole == 0 || s_envOffMode == 1))
+        {
+            for (uint32_t f = 0; f < 6; f++)
+                leaveOut(kEnvFirst + f);
+        }
+        else if (envWhole > 0)
         {
             if (!between)
                 envWhole--;
@@ -609,6 +639,18 @@ PPC_FUNC(sub_8231DEC8)
     }
 #endif
     __imp__sub_8231DEC8(ctx, base);
+}
+
+namespace game::car_cube
+{
+    bool Blank()
+    {
+#ifdef __ANDROID__
+        return s_cubeBlank;
+#else
+        return false;
+#endif
+    }
 }
 
 namespace game::hud

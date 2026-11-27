@@ -39,6 +39,7 @@
 #include <game/ultrawide.h>
 #if defined(__ANDROID__) && SB_GAME_CARBON
 #include <game/hud_layout.h>  // nfsc-android: the HUD's parts the player moved (not parked, not clipped)
+#include <game/carbon/car_cube.h>  // nfsc-cubo: the cars' reflections Off (the cube's draws left out)
 #endif
 #ifdef __ANDROID__
 #include <port/port_settings.h>  // the PS1 look's wobble, the 3D resolution
@@ -14474,6 +14475,10 @@ void main()
             return skip(4, "zero surface pitch");
         if (EnvFaceSkipped(pitch) || MirrorSkipped(pitch))
             return;  // (a car-reflection face or the mirror this frame leaves as it was: EnvFaceSkipped, MirrorSkipped)
+#if defined(__ANDROID__) && SB_GAME_CARBON
+        if (pitch == kEnvPitch && game::car_cube::Blank())
+            return;  // (the cars' reflections Off: the cube's faces only cleared and resolved, game/carbon/car_cube.h)
+#endif
         // NFSMW_SKIP_PITCH=<p>[,<p>...]: leave out draws into surfaces of those pitches (Android's diagnostics: 280,
         // the cars' reflection cube).
         static const std::vector<uint32_t> skipPitch = [] {

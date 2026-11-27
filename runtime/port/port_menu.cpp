@@ -650,10 +650,11 @@ namespace port
                 P().gameMotionBlur = std::clamp(P().gameMotionBlur, 0, 1);
                 static const char* world[] = { "Muy bajo", "Bajo", "Medio", "Original" };
                 static const char* worldEn[] = { "Very low", "Low", "Medium", "Original" };
-                static const char* carRefl[] = { "Mínimos", "Bajos", "Medios", "Originales" };
-                static const char* carReflEn[] = { "Minimal", "Low", "Medium", "Original" };
+                // (The cars' reflections: Off is -1, the list's first; Prefs::gameCarReflections.)
+                static const char* carRefl[] = { "Apagados", "Mínimos", "Bajos", "Medios", "Originales" };
+                static const char* carReflEn[] = { "Off", "Minimal", "Low", "Medium", "Original" };
                 P().gameWorldDetail = std::clamp(P().gameWorldDetail, 0, 3);
-                P().gameCarReflections = std::clamp(P().gameCarReflections, 0, 3);
+                P().gameCarReflections = std::clamp(P().gameCarReflections, -1, 3);
                 Choice(L("Detalle del mundo", "World detail"), &P().gameWorldDetail, es ? world : worldEn, 4,
                     L("Lo chico o lejano de la ciudad (postes, carteles, autos a lo lejos) deja de dibujarse antes: el juego dibuja "
                       "menos objetos por cuadro. Original: como en la consola. Bajo es casi igual a la vista y alivia mucho a "
@@ -661,13 +662,18 @@ namespace port
                       "Small or far things in the city (posts, signs, far cars) stop being drawn sooner: the game draws fewer "
                       "objects a frame. Original: as on the console. Low looks almost the same and helps weak phones a lot. "
                       "Applies at once."));
-                Choice(L("Reflejos de los autos", "Car reflections"), &P().gameCarReflections, es ? carRefl : carReflEn, 4,
-                    L("Cuántas caras del cubo de reflejos de los autos dibuja el juego por cuadro: Originales las 6 (o 3, "
-                      "como la consola: ver abajo), Medios 2, Bajos 1, Mínimos 1 cada 2 cuadros. Las demás guardan su última "
-                      "imagen: los reflejos se actualizan más despacio, casi no se nota. Se aplica al instante.",
-                      "How many faces of the cars' reflection cube the game draws a frame: Original all 6 (or 3, as on the "
-                      "console: see below), Medium 2, Low 1, Minimal 1 every 2 frames. The others keep their last picture: "
-                      "reflections update more slowly, hardly noticeable. Applies at once."));
+                int carReflIndex = P().gameCarReflections + 1;
+                if (Choice(L("Reflejos de los autos", "Car reflections"), &carReflIndex, es ? carRefl : carReflEn, 5,
+                        L("Cuántas caras del cubo de reflejos de los autos dibuja el juego por cuadro: Originales las 6 (o 3, "
+                          "como la consola: ver abajo), Medios 2, Bajos 1, Mínimos 1 cada 2 cuadros. Las demás guardan su última "
+                          "imagen: los reflejos se actualizan más despacio, casi no se nota. Apagados: el cubo deja de dibujarse y "
+                          "queda de un color fijo, para teléfonos muy chicos; la pintura pierde el reflejo que se mueve. Se "
+                          "aplica al instante.",
+                          "How many faces of the cars' reflection cube the game draws a frame: Original all 6 (or 3, as on the "
+                          "console: see below), Medium 2, Low 1, Minimal 1 every 2 frames. The others keep their last picture: "
+                          "reflections update more slowly, hardly noticeable. Off: the cube is no longer drawn and stays one "
+                          "plain colour, for very small phones; the paint loses its moving reflection. Applies at once.")))
+                    P().gameCarReflections = carReflIndex - 1;
                 {
                     int console = P().gameCarReflectionsConsole ? 1 : 0;
                     ImGui::BeginDisabled(P().gameCarReflections != 3);
