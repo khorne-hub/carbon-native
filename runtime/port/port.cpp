@@ -3,8 +3,10 @@
 #ifdef __ANDROID__
 #include "port.h"
 #include "port_fps.h"
+#include "port_haptics.h"
 #include "port_jni.h"
 #include "port_menu.h"
+#include "port_padmap.h"
 #include "port_settings.h"
 #include "port_touch.h"
 
@@ -59,6 +61,7 @@ namespace port
         if (SafeMode())
             fprintf(stderr, "[port] safe mode: the last start ended early; 60 FPS at most, the low-end mode, no Smooth Motion\n");
         touch::Init();
+        padmap::Init();
         fps::Apply();
         fprintf(stderr, "[port] ready: language %s, touch %s, frame rate %d\n", P().lang == Lang::Es ? "es" : "en",
             P().touch ? "on" : "off", P().fps);
@@ -71,6 +74,9 @@ namespace port
             Pause();
         else if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND)
             Resume();
+        // A key for Controller > Keys (the menu waits for one): ours, before anything sees it.
+        if (menu::TakeKey(e))
+            return true;
         // Android's Back: the editor closes, our menu closes, else it opens.
         if (e.type == SDL_EVENT_KEY_DOWN && (e.key.key == SDLK_AC_BACK || e.key.scancode == SDL_SCANCODE_AC_BACK) && !e.key.repeat)
         {
@@ -155,6 +161,7 @@ namespace port
     void Update()
     {
         menu::Watch();
+        padmap::Poll();
         FreezeUnderOurScreens();
         const auto now = std::chrono::steady_clock::now();
         const double dt = std::min(std::chrono::duration<double>(now - s_last).count(), 0.1);
@@ -184,6 +191,7 @@ namespace port
     void Pause()
     {
         touch::ReleaseAll();
+        haptics::Stop();
         if (!ui::SettingsOpen() && !s_menuInModal)
             SavePrefs();  // (the settings' changes wait for SAVE)
         // Leaving the app isn't a start that went wrong: the next one is not in safe mode.
@@ -193,9 +201,20 @@ namespace port
 
     void Resume() { fps::Apply(); }
 
-    int PadSource(int target)
+    int PadSource(SDL_Gamepad* pad, int target)
     {
-        return target >= 0 && target < kPadButtons ? P().padMap[target] : target;
+        const int src = target >= 0 && target < kPadButtons ? P().padMap[target] : target;
+        // Face buttons by label: the button marked with the letter of the 360 pad's button at that place (a
+        // Nintendo-style pad's A is on the right). A pad marked otherwise (a PlayStation one's symbols) by position.
+        if (P().faceButtons == 1 && pad && src >= SDL_GAMEPAD_BUTTON_SOUTH && src <= SDL_GAMEPAD_BUTTON_NORTH)
+        {
+            static const SDL_GamepadButtonLabel kLetter[4] = { SDL_GAMEPAD_BUTTON_LABEL_A, SDL_GAMEPAD_BUTTON_LABEL_B,
+                SDL_GAMEPAD_BUTTON_LABEL_X, SDL_GAMEPAD_BUTTON_LABEL_Y };
+            for (int b = SDL_GAMEPAD_BUTTON_SOUTH; b <= SDL_GAMEPAD_BUTTON_NORTH; b++)
+                if (SDL_GetGamepadButtonLabel(pad, SDL_GamepadButton(b)) == kLetter[src])
+                    return b;
+        }
+        return src;
     }
 }
 #endif

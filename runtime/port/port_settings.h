@@ -48,6 +48,13 @@ namespace port
         float steerSpeed = 3.0f;    // Buttons mode: full lock in 1/n s
         float opacity = 0.75f;
         bool haptics = true;
+        // The game's rumble on the phone's vibrator too, with or without a controller (port_haptics.h): its strength,
+        // %; 0 off.
+        int phoneRumble = 75;
+        // A long press on an empty part of the screen hides every touch control; another shows them again (as our
+        // MH ports' LongPressHide); and the first time ever a line says how (hideHintSeen).
+        bool longPressHide = true;
+        bool hideHintSeen = false;
         bool hideWithPad = true;    // hide the touch controls while a controller is used
         // The gas as a lever (Touch > Gas as a lever): it stays where the finger left it. Off (the default): the gas
         // and the brake are buttons, pressed full, let go nothing. The brake is a button either way.
@@ -62,6 +69,9 @@ namespace port
         // Controller mapping: for each target button (SDL_GamepadButton), the
         // physical one that presses it.
         std::array<int8_t, kPadButtons> padMap{};
+        // The face buttons (Controller > Face buttons): 0 by position (the bottom one is the game's A, as on a 360's pad),
+        // 1 by label (a controller with A on the right, a Nintendo-style one: the button marked A is the game's A).
+        int faceButtons = 0;
         // Graphics: the picture's look in the presenter's last pass (port_look.h).
         int lookPreset = 0;         // 0 original, 1 vivid, 2 cinema, 3 neon night, 4 warm, 5 black and white, 6 custom
         float contrast = 1.0f;      // 0.5..1.5

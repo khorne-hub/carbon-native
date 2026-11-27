@@ -8,15 +8,20 @@
 #ifdef __ANDROID__
 #include "port.h"
 #include "port_fps.h"
+#include "port_haptics.h"
 #include "port_jni.h"
 #include "port_look.h"
 #include "port_menu.h"
+#include "port_padmap.h"
+#include "port_pics.h"
 #include "port_settings.h"
 #include "port_theme.h"
 #include "port_touch.h"
 
+#include <hid/key_map.h>
 #include <report/report.h>
 #include <ui/ui.h>
+#include <user/key_names.h>
 #include <user/settings.h>
 
 #include <SDL3/SDL.h>
@@ -48,6 +53,13 @@ namespace port
         int s_tab = kGraphics;
         bool s_licenses = false;
         std::string s_licenseText;
+        // A page of the Controller tab in place of its rows (Back or VOLVER goes back to them): the controllers to map,
+        // one being mapped step by step, the keyboard's keys.
+        enum class Sub { None, PadList, PadMap, Keys };
+        Sub s_sub = Sub::None;
+        std::string s_padNote;   // what the last mapping did (a note over the list)
+        int s_capture = -1;      // the Keys page waits for a key for this control (hid::keymap::Control), -1 none
+        int s_captureSlot = 0;   // its first key (0) or its second (1)
         float s_scrollY = 0;
         bool s_resetScroll = false;
         float s_pendingScroll = -1.0f;  // menu::OpenAt's
@@ -830,10 +842,273 @@ namespace port
             ImGui::EndDisabled();
             if (!tilt)
                 Note(L("Este aparato no tiene acelerómetro.", "This device has no accelerometer."));
+            Section(L("VIBRACIÓN DEL JUEGO", "THE GAME'S RUMBLE"));
+            {
+                // (as our MH ports' Game rumble on the phone, with its strength)
+                static const int values[] = { 0, 25, 50, 75, 100 };
+                static const char* es[] = { "No", "25 %", "50 %", "75 %", "100 %" };
+                static const char* en[] = { "Off", "25 %", "50 %", "75 %", "100 %" };
+                int cur = 0;
+                for (int i = 0; i < 5; i++)
+                    if (values[i] <= P().phoneRumble)
+                        cur = i;
+                if (Choice(L("Vibración del juego en el teléfono", "Game rumble on the phone"), &cur, P().lang == Lang::Es ? es : en, 5,
+                        L("Lo que el juego hace vibrar al mando (los choques, el nitro, los pianitos, el speedbreaker) vibra también en el "
+                          "teléfono, con mando o sin él, con esta fuerza. Al cambiarla vibra un momento para que la sientas. El ahorro "
+                          "de batería de Android la apaga.",
+                          "What the game rumbles on a controller (crashes, nitro, rumble strips, the speedbreaker) rumbles on the phone "
+                          "too, with a controller or without, this strongly. Changing it buzzes a moment so you feel it. Android's "
+                          "battery saver turns it off.")))
+                {
+                    P().phoneRumble = values[cur];
+                    haptics::Sample();
+                }
+            }
+            Section(L("OCULTAR Y PERSONALIZAR", "HIDE AND CUSTOMIZE"));
+            Toggle(L("Pulsación larga oculta los controles", "Long press hides the controls"), &P().longPressHide,
+                L("Mantené apretado un lugar vacío de la pantalla y se esconden todos los controles (para mirar la carrera o sacar "
+                  "una captura); otra pulsación larga los vuelve a mostrar. Ocultos, arrastrar sigue moviendo la cámara.",
+                  "Hold an empty spot of the screen and every control hides (to watch the race or take a screenshot); another "
+                  "long press shows them again. Hidden, a drag still turns the camera."));
+            ImGui::BeginDisabled(MenuInModal());  // (the missing-game screen's own pick of the game's image would take it)
+            {
+                char count[48];
+                snprintf(count, sizeof(count), "%s (%zu)", L("Agregar", "Add"), pics::List().size());
+                if (ActionRow(L("Imágenes de los botones", "Button images"), pics::Adding() ? L("Eligiendo...", "Picking...") : count,
+                        L("Copiá imágenes tuyas (PNG, JPG o WebP) para ponerlas en los botones táctiles; después elegí una en el editor "
+                          "de controles con Imagen. Lo que agregues es tu responsabilidad.",
+                          "Copy pictures of your own (PNG, JPG or WebP) to put on the touch buttons, then pick one in the controls' "
+                          "editor with Picture. What you add is your own responsibility.")))
+                    pics::RequestAdd();
+            }
+            ImGui::EndDisabled();
+        }
+
+        // ---- Controller > Map a controller, Keys (pages in place of the tab's rows) ----------------------------------
+        const char* KeyTitle(int control)
+        {
+            static const char* const es[hid::keymap::kControls] = { "Acelerador (RT)", "Freno y marcha atrás (LT)", "Doblar a la izquierda",
+                "Doblar a la derecha", "Stick izquierdo arriba (menús)", "Stick izquierdo abajo (menús)", "A: freno de mano, aceptar",
+                "B: nitro, volver", "X: speedbreaker", "Y: equipo", "LB: mirar atrás", "RB: cambiar la cámara", "Cruceta arriba: entrar al evento",
+                "Cruceta abajo", "Cruceta izquierda: mapa", "Cruceta derecha", "START: pausa", "BACK: reiniciar el auto",
+                "Cambio + (stick derecho arriba)", "Cambio - (stick derecho abajo)", "Cámara a la izquierda (stick derecho)",
+                "Cámara a la derecha (stick derecho)", "Clic del stick izquierdo", "Clic del stick derecho" };
+            static const char* const en[hid::keymap::kControls] = { "Gas (RT)", "Brake and reverse (LT)", "Steer left", "Steer right",
+                "Left stick up (menus)", "Left stick down (menus)", "A: handbrake, accept", "B: nitro, back", "X: speedbreaker", "Y: crew",
+                "LB: look back", "RB: change view", "D-pad up: engage the event", "D-pad down", "D-pad left: map", "D-pad right",
+                "START: pause", "BACK: reset the car", "Shift up (right stick up)", "Shift down (right stick down)",
+                "Camera left (right stick)", "Camera right (right stick)", "Left stick click", "Right stick click" };
+            return control >= 0 && control < int(hid::keymap::kControls) ? L(es[control], en[control]) : "";
+        }
+
+        std::string KeyName(int code)
+        {
+            if (code <= 0)
+                return L("ninguna", "none");
+            const char* n = SDL_GetScancodeName(SDL_Scancode(code));
+            return n && *n ? n : settings::keynames::Token(uint16_t(code)) ? settings::keynames::Token(uint16_t(code)) : "?";
+        }
+
+        // Another control a key is on (its title), or nullptr.
+        const char* KeyUsedBy(int code, int skip)
+        {
+            for (int i = 0; i < int(hid::keymap::kControls); i++)
+                if (i != skip && code > 0 &&
+                    (settings::GetInt(hid::keymap::kEntries[i].id) == code || settings::GetInt(hid::keymap::kEntries[i].id2) == code))
+                    return KeyTitle(i);
+            return nullptr;
+        }
+
+        void PadListPage()
+        {
+            padmap::Watch();
+            Section(L("MAPEAR UN MANDO", "MAP A CONTROLLER"));
+            if (!s_padNote.empty())
+                Note(s_padNote.c_str(), pal::NEON);
+            const std::vector<padmap::Pad> pads = padmap::List();
+            if (pads.empty())
+                Note(L("No hay ningún mando conectado.", "No controller connected."));
+            for (int i = 0; i < int(pads.size()); i++)
+            {
+                ImGui::PushID(i);
+                const std::string action = pads[i].custom ? L("Mapeado · Mapear", "Mapped · Map") : L("Mapear", "Map");
+                if (ActionRow(pads[i].name.c_str(), action.c_str(),
+                        L("Apretá en él, uno por uno, cada botón del mando de la 360. Desde ahí se lee así (también los de su mismo modelo).",
+                          "Press on it, one by one, each of the 360 pad's buttons. From then on it's read that way (others of its model too).")))
+                {
+                    s_padNote.clear();
+                    padmap::Begin(i);
+                    if (padmap::Active())
+                    {
+                        s_sub = Sub::PadMap;
+                        s_resetScroll = true;
+                    }
+                }
+                if (pads[i].custom)
+                {
+                    char label[160];
+                    snprintf(label, sizeof(label), "%s %s", L("Olvidar el mapeo de", "Forget the map of"), pads[i].name.c_str());
+                    if (ActionRow(label, L("Olvidar", "Forget"),
+                            L("Vuelve a leerse como lo lee el sistema: enseguida si lo conocía, si no desde el próximo inicio.",
+                              "It's read as the system reads it again: at once if it knew it, else from the next start.")))
+                    {
+                        const bool now = padmap::Forget(i);
+                        s_padNote = pads[i].name + (now ? L(": se lee como antes otra vez.", ": read as before again.")
+                                                        : L(": se lee como antes desde el próximo inicio.", ": read as before from the next start."));
+                    }
+                }
+                ImGui::PopID();
+            }
+            Note(L("Para un mando que el juego no lee bien (botones cambiados, el stick que no responde). Los botones de un mando "
+                   "que ya anda se cambian más arriba, en Mapeo.",
+                   "For a controller the game doesn't read well (buttons swapped, a stick that doesn't answer). The buttons of a "
+                   "controller that works are changed above, in Mapping."));
+            if (ActionRow(L("Volver", "Back"), L("Volver", "Back")))
+                s_sub = Sub::None;
+        }
+
+        void PadMapPage()
+        {
+            padmap::Watch();
+            if (!padmap::Active())
+            {
+                s_sub = Sub::PadList;  // (saved, cancelled or unplugged)
+                return;
+            }
+            const int step = padmap::Step(), steps = padmap::Steps();
+            if (step == padmap::kRest)
+            {
+                Section(L("ANTES DE LOS BOTONES", "BEFORE THE BUTTONS"));
+                Note(L("Mové los dos sticks y apretá los dos gatillos una vez; después soltá todo.",
+                       "Move both sticks and press both triggers once; then let everything go."), pal::NEON);
+                if (ActionRow(L("Listo", "Done"), L("Seguir", "Continue"),
+                        L("En la pantalla o con otro mando: el que se mapea no maneja este menú mientras tanto.",
+                          "On the screen or with another controller: the one being mapped doesn't drive this menu meanwhile.")))
+                    padmap::Continue();
+            }
+            else if (step < steps)
+            {
+                Section(padmap::StepTitle(step));
+                char how[160];
+                snprintf(how, sizeof(how), L("%d de %d: apretalo en el mando, o Saltear si no lo tiene.", "%d of %d: press it on the controller, or Skip if it has none."),
+                    step + 1, steps);
+                Note(how, pal::NEON);
+                if (ActionRow(L("Saltear", "Skip"), L("Saltear", "Skip"), L("Deja este afuera: los botones que tu mando no tiene.", "Leaves this one out: the buttons your controller hasn't got.")))
+                    padmap::Skip();
+                if (step > 0 && ActionRow(L("Anterior", "Previous"), L("Anterior", "Previous")))
+                    padmap::Back();
+            }
+            else
+            {
+                Section(L("ESOS SON TODOS", "THAT'S ALL OF THEM"));
+                if (ActionRow(L("Guardar el mapeo", "Save the map"), L("Guardar", "Save"),
+                        L("Se guarda enseguida: el mando se lee así desde ahora.", "Saved at once: the controller is read so from now on.")))
+                {
+                    padmap::Save();
+                    s_padNote = L("Guardado: el mando se lee con su mapeo nuevo.", "Saved: the controller is read with its new map.");
+                    s_sub = Sub::PadList;
+                }
+                if (ActionRow(L("Anterior", "Previous"), L("Anterior", "Previous")))
+                    padmap::Back();
+            }
+            if (ActionRow(L("Cancelar", "Cancel"), L("Cancelar", "Cancel"), L("Nada se guarda.", "Nothing is saved.")))
+            {
+                padmap::Cancel();
+                s_sub = Sub::PadList;
+            }
+        }
+
+        void KeysPage()
+        {
+            Section(L("TECLAS DEL TECLADO", "THE KEYBOARD'S KEYS"));
+            if (!jni::KeyboardConnected())
+                Note(L("No hay ningún teclado conectado: las teclas se pueden cambiar igual.", "No keyboard connected: the keys can be changed anyway."), pal::WARM);
+            for (int i = 0; i < int(hid::keymap::kControls); i++)
+            {
+                const hid::keymap::Entry& e = hid::keymap::kEntries[i];
+                const int k1 = settings::GetInt(e.id), k2 = settings::GetInt(e.id2);
+                std::string keys = KeyName(k1);
+                if (k2 > 0)
+                    keys += " / " + KeyName(k2);
+                std::string help = L("Tocá para elegir su tecla (o una segunda).", "Tap to choose its key (or a second one).");
+                for (int code : { k1, k2 })
+                    if (const char* other = KeyUsedBy(code, i))
+                        help += std::string(" ") + L("Ojo: ", "Note: ") + KeyName(code) + L(" también es de ", " is also on ") + other + ".";
+                ImGui::PushID(i);
+                if (ActionRow(KeyTitle(i), keys.c_str(), help.c_str()))
+                {
+                    s_capture = i;
+                    s_captureSlot = 0;
+                }
+                ImGui::PopID();
+            }
+            if (ActionRow(L("Restablecer las teclas", "Reset the keys"), L("Restablecer", "Reset"), L("Las de fábrica (W, S, A, D, las flechas...).", "The default ones (W, S, A, D, the arrows...)."), true))
+                for (const hid::keymap::Entry& e : hid::keymap::kEntries)
+                {
+                    settings::Reset(e.id);
+                    settings::Reset(e.id2);
+                }
+            Note(L("Las teclas cambian con GUARDAR, como todo el menú. Esc o Atrás cancela la espera de una tecla.",
+                   "The keys change with SAVE, as the whole menu. Esc or Back cancels the wait for a key."));
+            if (ActionRow(L("Volver", "Back"), L("Volver", "Back")))
+                s_sub = Sub::None;
+        }
+
+        // The wait for a key, over the menu: the pressed key goes to the slot chosen (menu::TakeKey).
+        void DrawKeyCapture()
+        {
+            const ImGuiIO& io = ImGui::GetIO();
+            const float s = S();
+            const hid::keymap::Entry& e = hid::keymap::kEntries[s_capture];
+            ImGui::SetNextWindowPos(ImVec2(0, 0));
+            ImGui::SetNextWindowSize(io.DisplaySize);
+            ImGui::SetNextWindowFocus();
+            ImGui::Begin("##port_key_capture", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+            ImDrawList* d = ImGui::GetWindowDrawList();
+            d->AddRectFilled(ImVec2(0, 0), io.DisplaySize, Alpha(pal::VOID_, 0.72f));
+            const float pw = std::min(680 * s, io.DisplaySize.x - 40 * s), ph = 270 * s;
+            const ImVec2 pa((io.DisplaySize.x - pw) * 0.5f, (io.DisplaySize.y - ph) * 0.5f), pb(pa.x + pw, pa.y + ph);
+            Plate(d, pa, pb, 18 * s, true, 0.97f);
+            Hud(d, ImVec2(pa.x + 28 * s, pa.y + 22 * s), 22, kText, L("APRETÁ UNA TECLA", "PRESS A KEY"), 0.6f, 0.1f);
+            NeonLine(d, ImVec2(pa.x + 28 * s, pa.y + 62 * s), ImVec2(pa.x + 200 * s, pa.y + 62 * s), pal::NEON, 1.6f * s);
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s, pa.y + 76 * s));
+            ImGui::PushTextWrapPos(pb.x - 28 * s);
+            ImGui::PushFont(nullptr, TextSize(16));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kText));
+            const std::string text = std::string(KeyTitle(s_capture)) + "\n" + L("Primera: ", "First: ") + KeyName(settings::GetInt(e.id)) + "    " +
+                L("Segunda: ", "Second: ") + KeyName(settings::GetInt(e.id2)) + "\n" +
+                L("La tecla que aprietes va a la elegida abajo. Esc o Atrás: cancelar.", "The key you press goes to the one chosen below. Esc or Back: cancel.");
+            ImGui::TextUnformatted(text.c_str());
+            ImGui::PopStyleColor();
+            ImGui::PopFont();
+            ImGui::PopTextWrapPos();
+            const float bw = (pw - 56 * s - 3 * 12 * s) / 4.0f, bh = 50 * s, by = pb.y - bh - 22 * s;
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s, by));
+            if (Button(L("PRIMERA##kc1", "FIRST##kc1"), ImVec2(bw, bh), s_captureSlot == 0))
+                s_captureSlot = 0;
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s + (bw + 12 * s), by));
+            if (Button(L("SEGUNDA##kc2", "SECOND##kc2"), ImVec2(bw, bh), s_captureSlot == 1))
+                s_captureSlot = 1;
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s + 2 * (bw + 12 * s), by));
+            if (Button(L("NINGUNA##kcn", "NONE##kcn"), ImVec2(bw, bh), false))
+            {
+                settings::Set(s_captureSlot ? e.id2 : e.id, 0.0);
+                s_capture = -1;
+            }
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s + 3 * (bw + 12 * s), by));
+            if (Button(L("CANCELAR##kcc", "CANCEL##kcc"), ImVec2(bw, bh), false))
+                s_capture = -1;
+            ImGui::End();
         }
 
         void TabController()
         {
+            if (s_sub == Sub::PadList)
+                return PadListPage();
+            if (s_sub == Sub::PadMap)
+                return PadMapPage();
+            if (s_sub == Sub::Keys)
+                return KeysPage();
             Section(L("STICKS Y GATILLOS", "STICKS AND TRIGGERS"));
             SbRow(Id::StickDeadzone);
             SbRow(Id::TriggerDeadzone);
@@ -853,6 +1128,46 @@ namespace port
             if (ActionRow(L("Restablecer mapeo", "Reset mapping"), L("Restablecer", "Reset")))
                 for (int i = 0; i < kPadButtons; i++)
                     P().padMap[i] = int8_t(i);
+            Section(L("BOTONES FRONTALES", "FACE BUTTONS"));
+            {
+                static const char* es[] = { "Por posición", "Por etiqueta" };
+                static const char* en[] = { "Position", "Label" };
+                P().faceButtons = std::clamp(P().faceButtons, 0, 1);
+                Choice(L("Botones frontales", "Face buttons"), &P().faceButtons, P().lang == Lang::Es ? es : en, 2,
+                    L("Por posición: el botón de abajo es la A del juego, como en el mando de la 360. Por etiqueta: el botón que dice A "
+                      "es la A (un mando estilo Nintendo tiene la A a la derecha), y lo mismo B, X e Y. Un mando con símbolos "
+                      "(PlayStation) va siempre por posición.",
+                      "Position: the bottom button is the game's A, as on the 360's pad. Label: the button marked A is the A (a "
+                      "Nintendo-style controller has its A on the right), and so B, X and Y. A controller with symbols "
+                      "(PlayStation) always goes by position."));
+            }
+            Section(L("MANDO DESCONOCIDO", "AN UNKNOWN CONTROLLER"));
+            if (ActionRow(L("Mapear un mando", "Map a controller"), L("Abrir", "Open"),
+                    L("Para un mando que el juego no lee bien: apretá cada botón una vez y desde ahí anda.",
+                      "For a controller the game doesn't read well: press each button once and it works from then on.")))
+            {
+                s_padNote.clear();
+                s_sub = Sub::PadList;
+                s_resetScroll = true;
+            }
+            Section(L("TECLADO Y RATÓN", "KEYBOARD AND MOUSE"));
+            if (jni::KeyboardConnected())
+            {
+                if (ActionRow(L("Teclas", "Keybinds"), L("Cambiar", "Change"),
+                        L("Las teclas del teclado para cada botón del mando de la 360: acelerar, frenar, doblar, nitro, speedbreaker, la "
+                          "cámara... Dos teclas por botón. Con el ratón se usan estos menús.",
+                          "The keyboard's keys for each of the 360 pad's buttons: gas, brake, steering, nitro, speedbreaker, the "
+                          "camera... Two keys a button. The mouse works these menus.")))
+                {
+                    s_sub = Sub::Keys;
+                    s_resetScroll = true;
+                }
+            }
+            else
+                Note(L("Con un teclado conectado aparecen acá sus teclas (W/S acelerar y frenar, A/D doblar, las flechas...), para "
+                       "cambiarlas.",
+                       "With a keyboard connected its keys show here (W/S gas and brake, A/D steering, the arrows...), to change "
+                       "them."));
         }
 
         void TabSound()
@@ -1042,6 +1357,8 @@ namespace port
         s_licenses = false;
         s_lookPreview = false;
         s_ask = false;
+        s_sub = Sub::None;
+        s_capture = -1;
         theme::StopGlide();
         touch::ReleaseAll();
         ResetFocusHelp();
@@ -1061,6 +1378,15 @@ namespace port
             }
             else if (s_licenses)
                 s_licenses = false;
+            else if (s_capture >= 0)
+                s_capture = -1;
+            else if (s_sub == Sub::PadMap)
+            {
+                padmap::Cancel();
+                s_sub = Sub::PadList;
+            }
+            else if (s_sub != Sub::None)
+                s_sub = Sub::None;
             else
                 Leave(After::Close);
         }
@@ -1077,7 +1403,41 @@ namespace port
                 }
                 s_saved.valid = false;
                 s_ask = false;
+                s_capture = -1;
             }
+        }
+
+        bool TakeKey(const SDL_Event& e)
+        {
+            static SDL_Scancode taken = SDL_SCANCODE_UNKNOWN;  // the key a wait took, until its release
+            if (e.type == SDL_EVENT_KEY_UP && taken != SDL_SCANCODE_UNKNOWN && e.key.scancode == taken)
+            {
+                taken = SDL_SCANCODE_UNKNOWN;
+                return true;
+            }
+            if (s_capture < 0 || e.type != SDL_EVENT_KEY_DOWN || !(ui::SettingsOpen() || MenuInModal()))
+                return false;
+            if (e.key.repeat)
+                return true;
+            taken = e.key.scancode;
+            if (e.key.key == SDLK_AC_BACK || e.key.scancode == SDL_SCANCODE_AC_BACK || e.key.scancode == SDL_SCANCODE_ESCAPE)
+            {
+                s_capture = -1;  // (cancelled: Back doesn't close the menu too)
+                return true;
+            }
+            const int code = int(e.key.scancode);
+            if (code <= 0 || code > 0xFFFF || !settings::keynames::Known(uint16_t(code)))
+            {
+                ui::Toast(L("Esa tecla no se puede usar", "That key can't be used"), 3.0);
+                return true;
+            }
+            const hid::keymap::Entry& entry = hid::keymap::kEntries[s_capture];
+            settings::Set(s_captureSlot ? entry.id2 : entry.id, double(code));
+            fprintf(stderr, "[port] keys: %s, key %d: %s\n", settings::Info(entry.id).label, s_captureSlot + 1, KeyName(code).c_str());
+            if (const char* other = KeyUsedBy(code, s_capture))
+                ui::Toast(KeyName(code) + L(" también es de ", " is also on ") + other, 4.0);
+            s_capture = -1;
+            return true;
         }
     }
 
@@ -1118,7 +1478,7 @@ namespace port
         if (!pending)
             for (bool& t : s_tabDirty)
                 t = false;
-        ImGui::BeginDisabled(s_ask);
+        ImGui::BeginDisabled(s_ask || s_capture >= 0);
         ImGui::SetCursorScreenPos(ImVec2(wb.x - 156 * s - 150 * s, wa.y + 10 * s));
         if (Button(pending ? L("GUARDAR##save", "SAVE##save") : L("GUARDADO##save", "SAVED##save"), ImVec2(142 * s, 50 * s), pending, pending))
             SaveChanges();
@@ -1133,11 +1493,13 @@ namespace port
         for (int t = 0; t < kTabs; t++)
         {
             ImGui::SetCursorScreenPos(ImVec2(wa.x, top + float(t) * (tabH + 8 * s)));
-            ImGui::BeginDisabled(s_ask);
+            ImGui::BeginDisabled(s_ask || s_capture >= 0);
             if (theme::Tab(TabName(t), s_tab == t, ImVec2(tabW, tabH), IconOfTab(t)) && s_tab != t)
             {
                 s_tab = t;
                 s_licenses = false;
+                s_sub = Sub::None;
+                s_capture = -1;
                 s_resetScroll = true;
                 theme::StopGlide();
             }
@@ -1162,8 +1524,8 @@ namespace port
             ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
         // A finger moves the list as an Android list (theme::DragScroll: past the slop, up or down; a flick glides; a
         // touch on a gliding list only stops it); the rows take only a clean tap (theme: Tapped).
-        ImGui::BeginDisabled(s_ask);
-        theme::DragScroll(!s_ask);
+        ImGui::BeginDisabled(s_ask || s_capture >= 0);
+        theme::DragScroll(!s_ask && s_capture < 0);
         if (s_resetScroll)
         {
             ImGui::SetScrollY(0.0f);
@@ -1257,6 +1619,10 @@ namespace port
             ImGui::PopTextWrapPos();
         }
         ImGui::End();
+        // A picture picked for the touch buttons (Touch > Button images): copied in, a toast says.
+        pics::PollAdded();
+        if (s_capture >= 0 && !s_ask)
+            DrawKeyCapture();
         if (s_ask)
         {
             // Save the changes? Over the menu, dimmed: SAVE / DISCARD / KEEP EDITING.

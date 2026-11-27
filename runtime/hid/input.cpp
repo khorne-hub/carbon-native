@@ -19,6 +19,7 @@
 #include <sstream>
 #ifdef __ANDROID__
 #include <port/port.h>
+#include <port/port_haptics.h>
 #include <port/port_touch.h>
 #endif
 
@@ -1287,6 +1288,9 @@ namespace hid
             SDL_RumbleGamepad(s_gamepad, 0, 0, 0);
         for (OtherPad& o : s_others)
             SDL_RumbleGamepad(o.gamepad, 0, 0, 0);
+#ifdef __ANDROID__
+        port::haptics::Stop();
+#endif
         wheel::Suspend();
     }
 
@@ -1358,7 +1362,7 @@ namespace hid
             for (auto& [button, bit] : kButtonMap)
 #ifdef __ANDROID__
                 // (The player's mapping: Settings > Controller, port/port.h.)
-                if (bit != XAMINPUT_GAMEPAD_BACK && SDL_GetGamepadButton(s_gamepad, SDL_GamepadButton(port::PadSource(int(button)))))
+                if (bit != XAMINPUT_GAMEPAD_BACK && SDL_GetGamepadButton(s_gamepad, SDL_GamepadButton(port::PadSource(s_gamepad, int(button)))))
 #else
                 if (bit != XAMINPUT_GAMEPAD_BACK && SDL_GetGamepadButton(s_gamepad, button))
 #endif
@@ -1520,6 +1524,11 @@ namespace hid
             }
         }
         MaybeRumbleNote(vibration);
+#ifdef __ANDROID__
+        // The phone's own vibrator too, with or without a controller (Touch > Game rumble on the phone): quiet under
+        // our screens and while the game is frozen.
+        port::haptics::Rumble(low, high, !blocked && !guesttime::Suspended());
+#endif
         if (!vibration)
             low = high = 0;
         if (rumble && s_gamepad && !SDL_RumbleGamepad(s_gamepad, low, high, low || high ? 5000 : 0))
