@@ -354,7 +354,7 @@ namespace video
         struct FrameGenCounts
         {
             uint64_t pictures = 0, made = 0, followed = 0, replaced = 0, warm = 0, chosen = 0, menu = 0, settings = 0, format = 0, gap = 0;
-            uint64_t inTime = 0;  // at 60: the game's picture on the refresh after the last one's (none needed)
+            uint64_t inTime = 0, noRoom = 0;  // at 60: the game's picture on the refresh after the last one's (none needed); no room on the GPU
             uint64_t more = 0, moreAsked = 0, moreDeadline = 0;  // fill pictures made, asked for, left out for the display's deadline
             double tSum = 0.0;
         } s_fgCounts;
@@ -6156,6 +6156,59 @@ void main()
             return refresh > 15'000'000.0 && refresh < 18'500'000.0 && port::FrameGen60Wanted();
         }
 
+        // The GPU's room at 60 (nfsc-fg60): on the Anbernic, GPU-bound at 45 a second, a made picture took 6 ms of its
+        // Mali-G57 and with them the game fell from 45 to 37 a second (43 shown instead of 45: a loss). So pictures are
+        // made only while the GPU has room: its busy share over each 2 s (the renderer's submissions, with the presenter's
+        // work between them) under 80 % to start, up to 90 % while making them; over that while making them, none for 10 s
+        // (20, 40, 80 s if it trips again within a minute). NFSC_FRAMEGEN60_ROOM=0: no such check (measurements).
+        struct Fg60Room
+        {
+            int64_t at = 0, until = 0, lastTrip = 0;
+            uint64_t busy = 0;
+            double frac = 1.0;
+            int backoff = 0, state = -1;
+            bool measured = false;
+        } s_fg60Room;
+
+        bool Fg60GpuRoom()
+        {
+            static const bool check = [] { const char* v = std::getenv("NFSC_FRAMEGEN60_ROOM"); return !(v && v[0] == '0'); }();
+            if (!check)
+                return true;
+            Fg60Room& r = s_fg60Room;
+            const int64_t now = NowNs();
+            const bool making = s_fg60MadeNs && now - s_fg60MadeNs < 2'000'000'000;
+            if (!r.at || now - r.at > 10'000'000'000)
+            {
+                r.at = now, r.busy = gpu::renderer::GpuBusyUs(), r.measured = false;  // (a start, or back after a while)
+                return false;
+            }
+            if (now - r.at >= 2'000'000'000)
+            {
+                const uint64_t b = gpu::renderer::GpuBusyUs();
+                r.frac = double(b - r.busy) * 1000.0 / double(now - r.at);
+                r.at = now, r.busy = b, r.measured = true;
+                if (making && r.frac > 0.90 && now >= r.until)
+                {
+                    r.backoff = r.lastTrip && now - r.lastTrip < 60'000'000'000 ? std::min(r.backoff + 1, 3) : 0;
+                    r.until = now + (int64_t(10'000'000'000) << r.backoff);
+                    r.lastTrip = now;
+                    fprintf(stderr, "[framegen] at 60: the GPU %.0f %% busy with made pictures: none for %d s\n", r.frac * 100.0,
+                        10 << r.backoff);
+                }
+            }
+            const bool room = r.measured && now >= r.until && (r.frac < 0.80 || (making && r.frac <= 0.90));
+            if (int(room) != r.state)
+            {
+                static int lines = 0;
+                if (lines++ < 40)
+                    fprintf(stderr, "[framegen] at 60: %s (the GPU %.0f %% busy)\n", room ? "room for made pictures" : "no room for made pictures",
+                        r.frac * 100.0);
+                r.state = int(room);
+            }
+            return room;
+        }
+
         int FrameGenFill()
         {
             if (FrameGen60Now())
@@ -6359,12 +6412,14 @@ void main()
                 gr60 = earliest60 > 0 && s_fgRealAt ? std::llround(double(earliest60 - s_fgRealAt) / refresh) : 0;
                 if (gr60 >= (held60 ? 1 : 2))
                     s_fg60HoleNs = NowNs();
-                // The game at 60 (no refresh left for 2 s): nothing kept, no GPU work at all, until it leaves one.
-                if (!s_fg60HoleNs || NowNs() - s_fg60HoleNs > 2'000'000'000)
+                // The game at 60 (no refresh left for 2 s), or no room on the GPU (Fg60GpuRoom): nothing kept, no GPU
+                // work at all, until it leaves one.
+                const bool room = Fg60GpuRoom();
+                if (!s_fg60HoleNs || NowNs() - s_fg60HoleNs > 2'000'000'000 || !room)
                 {
                     keep = false;
                     framegen::Restart();
-                    s_fgCounts.inTime++;
+                    (room ? s_fgCounts.inTime : s_fgCounts.noRoom)++;
                     return;
                 }
             }
@@ -6476,12 +6531,13 @@ void main()
                 fprintf(stderr, "[framegen] last %.0f s: %llu pictures made between %llu of the game's (%.1f a second; made %.1f a second, %llu "
                                 "game pictures after them, %llu with a newer one already waiting), t %.2f on average; not made: %llu warming up, "
                                 "%llu the HUD not up, %llu a menu of ours, %llu not chosen or not 120 Hz, %llu too far apart, %llu HDR, %llu in time "
-                                "(at 60); GPU "
+                                "and %llu no room on the GPU (at 60); GPU "
                                 "%.2f ms a made picture (max %.2f, %u measured)%s\n",
                     sec, (unsigned long long)c.made, (unsigned long long)c.pictures, double(c.pictures) / sec, double(c.made) / sec,
                     (unsigned long long)c.followed, (unsigned long long)c.replaced, c.made ? c.tSum / double(c.made) : 0.0,
                     (unsigned long long)c.warm, (unsigned long long)c.menu, (unsigned long long)c.settings, (unsigned long long)c.chosen,
-                    (unsigned long long)c.gap, (unsigned long long)c.format, (unsigned long long)c.inTime, st.gpuN ? st.gpuMs / st.gpuN : 0.0,
+                    (unsigned long long)c.gap, (unsigned long long)c.format, (unsigned long long)c.inTime, (unsigned long long)c.noRoom,
+                    st.gpuN ? st.gpuMs / st.gpuN : 0.0,
                     st.gpuMaxMs, st.gpuN,
                     c.moreAsked ? std::format("; fill: {} more made pictures ({} asked for, {} left out for the deadline), GPU {:.2f} ms each "
                                               "({} measured)", c.more, c.moreAsked, c.moreDeadline, st.moreN ? st.moreMs / st.moreN : 0.0, st.moreN).c_str()
