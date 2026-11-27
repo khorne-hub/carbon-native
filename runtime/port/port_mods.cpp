@@ -17,6 +17,7 @@
 #include <imgui.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -97,12 +98,45 @@ namespace port::mods
             bool index = false;             // it brings its own NFS/ZDIR.BIN
         };
 
+        // Where a mod's disc folders are: its folder, or the one folder it has (a .zip or a copy that brought the mod in a
+        // folder of its own: "MyMod/GLOBAL/..."), up to four folders down, while it has none of the disc's own folders.
+        fs::path ModRoot(const std::string& name)
+        {
+            static const char* const kDisc[] = { "GLOBAL", "CARS", "FRONTEND", "LANGUAGES", "TRACKS", "SOUND", "NFS", "MOVIES", "SUBTITLES",
+                "CREDITS", "WORLD" };
+            fs::path root = ModsDir() / name;
+            std::error_code ec;
+            for (int depth = 0; depth < 4; depth++)
+            {
+                int dirs = 0, files = 0;
+                fs::path only;
+                bool disc = false;
+                for (auto& e : fs::directory_iterator(root, ec))
+                {
+                    if (e.is_directory(ec))
+                    {
+                        dirs++;
+                        only = e.path();
+                        const std::string up = Upper(e.path().filename().string());
+                        for (const char* d : kDisc)
+                            disc |= up == d;
+                    }
+                    else
+                        files++;
+                }
+                if (disc || files || dirs != 1)
+                    break;
+                root = only;
+            }
+            return root;
+        }
+
         // Its files, walked (a folder of the game's own folders: GLOBAL, CARS, LANGUAGES, NFS...).
         ModInfo ScanMod(const std::string& name)
         {
             ModInfo m;
             std::error_code ec;
-            const fs::path root = ModsDir() / name;
+            const fs::path root = ModRoot(name);
             for (auto it = fs::recursive_directory_iterator(root, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
             {
                 if (!it->is_regular_file(ec))
@@ -272,14 +306,10 @@ namespace port::mods
         }
 
         // ---------------------------------------------------------------- the game's cheats
-        // The game's cheat table (the 360's codes at the title screen, entered there or switched on here): the manager
-        // at 0x82B887E4 (its vtable 0x820703B4; built by sub_82224A80) keeps 17 entries of 52 bytes at 0x82B96210, in
-        // .data: eight buttons of the code, +36 the cheat's id, +40 its group, +44 its message's text key, +48 on,
-        // +50 offered on this console. IsCheatOn(id) (sub_82225170) reads +48: infinite crew charge (9, sub_8214C040,
-        // sub_824C2068...), infinite nitrous (10), infinite speedbreaker (11: DoGameBreaker sub_8252CB90 and
-        // sub_8252C800 leave the meter alone). The unlocks (0-2, 4, 12-14, 16) the game also keeps in the profile
-        // (bits at +560, sub_82224B20 sets +48 from them): here only +48, while the switch is on, nothing in the save.
-        constexpr uint32_t kCheatManager = 0x82B887E4, kCheatTable = 0x82B96210, kCheats = 17, kCheatSize = 52;
+        // The game's own cheat table (the 360's codes at the title screen), switched from here on the game's thread
+        // (game/carbon/cheats.cpp: what each one does and where). The switches: +48 kept on while saved on (and the
+        // vinyls' unlocks); Castrol cash: a button, $10,000 a press. The table's other entries (chrome cars, the quick
+        // race's police and trucks) have no code left in this version: not offered.
         struct GameCheat
         {
             int id;
@@ -287,39 +317,30 @@ namespace port::mods
             const char *es, *en, *helpEs, *helpEn;
         };
         const GameCheat kGameCheats[] = {
-            { 10, true, "Nitro infinito", "Infinite nitrous", "El nitro no se gasta (el código de la 360).", "The nitrous never runs out (the 360's code)." },
-            { 11, true, "Speedbreaker infinito", "Infinite speedbreaker", "El medidor del speedbreaker no baja mientras está prendido (el código de la 360).",
-              "The speedbreaker's meter doesn't go down while it's on (the 360's code)." },
-            { 9, true, "Carga del equipo infinita", "Infinite crew charge", "La habilidad de tu compañero de equipo se carga siempre (el código de la 360).",
-              "Your crew member's ability is always charged (the 360's code)." },
-            { 2, true, "Dinero de Castrol", "Castrol cash", "El código de la 360 que da dinero de Castrol en la carrera profesional.",
-              "The 360's code that gives Castrol cash in the career." },
-            { 12, true, "Concesionaria Mazda", "Mazda dealership", "Desbloquea la concesionaria de Mazda (el código de la 360).", "Unlocks the Mazda dealership (the 360's code)." },
-            { 13, true, "Vinilos con el logo de NFS Carbon", "NFS Carbon logo vinyls", "Desbloquea los vinilos con el logo (el código de la 360).",
-              "Unlocks the logo vinyls (the 360's code)." },
-            { 14, true, "Vinilos especiales de NFS Carbon", "NFS Carbon special logo vinyls", "Desbloquea los vinilos especiales con el logo (el código de la 360).",
-              "Unlocks the special logo vinyls (the 360's code)." },
-            { 16, true, "Vinilo de Pharrell", "Pharrell vinyl", "Desbloquea el vinilo de Pharrell (el código de la 360).", "Unlocks the Pharrell vinyl (the 360's code)." },
+            { 10, true, "Nitro infinito", "Infinite nitrous", "El nitro no se gasta (el código de la 360: ← ↑ ← ↓ ← ↓ → X).",
+              "The nitrous never runs out (the 360's code: ← ↑ ← ↓ ← ↓ → X)." },
+            { 11, true, "Speedbreaker infinito", "Infinite speedbreaker",
+              "El medidor del speedbreaker no baja mientras está prendido (el código de la 360: ↓ → → ← → ↑ ↓ X).",
+              "The speedbreaker's meter doesn't go down while it's on (the 360's code: ↓ → → ← → ↑ ↓ X)." },
+            { 9, true, "Carga del equipo infinita", "Infinite crew charge",
+              "La habilidad de tu compañero de equipo siempre cargada (el código de la 360: ↓ ↑ ↑ → ← ← → X).",
+              "Your crew member's ability always charged (the 360's code: ↓ ↑ ↑ → ← ← → X)." },
+            { 12, true, "Concesionaria Mazda", "Mazda dealership", "La concesionaria de Mazda abierta (el código de la 360).",
+              "The Mazda dealership open (the 360's code)." },
+            { 13, true, "Vinilos con el logo de NFS Carbon", "NFS Carbon logo vinyls", "Los vinilos con el logo, en la personalización (el código de la 360).",
+              "The logo vinyls, in the customisation (the 360's code)." },
+            { 14, true, "Vinilos especiales de NFS Carbon", "NFS Carbon special logo vinyls",
+              "Los vinilos especiales con el logo, en la personalización (el código de la 360).",
+              "The special logo vinyls, in the customisation (the 360's code)." },
+            { 16, true, "Vinilo de Pharrell", "Pharrell vinyl", "El vinilo de Pharrell, en la personalización (el código de la 360).",
+              "The Pharrell vinyl, in the customisation (the 360's code)." },
             { 0, false, "Vinilo de Autozone", "Autozone vinyl", nullptr, nullptr },
             { 1, false, "Vinilo de Castrol Syntec", "Castrol Syntec vinyl", nullptr, nullptr },
-            { 3, false, "Autos cromados", "Chrome cars", nullptr, nullptr },
             { 4, false, "Logo de Cooper Tire", "Cooper Tire logo", nullptr, nullptr },
-            { 5, false, "Corvette Z06 patrullero (carrera rápida)", "Corvette Z06 Interceptor (quick race)", nullptr, nullptr },
-            { 6, false, "Corvette Z06 Cross (carrera rápida)", "Cross Corvette Z06 (quick race)", nullptr, nullptr },
-            { 7, false, "Camión volcador (carrera rápida)", "Dump truck (quick race)", nullptr, nullptr },
-            { 8, false, "Autobomba (carrera rápida)", "Fire truck (quick race)", nullptr, nullptr },
-            { 15, false, "Rhino (carrera rápida)", "Rhino (quick race)", nullptr, nullptr },
         };
-
-        bool CheatTableHere()
-        {
-            if (!g_memory.base || region::IsPalEs())
-                return false;
-            uint32_t table, count;
-            memcpy(&table, g_memory.base + kCheatManager + 28, 4);
-            memcpy(&count, g_memory.base + kCheatManager + 32, 4);
-            return __builtin_bswap32(table) == kCheatTable && __builtin_bswap32(count) == kCheats;
-        }
+        std::atomic<uint32_t> s_cheatsWanted{ 0 };
+        std::atomic<int> s_cashAsked{ 0 };
+        std::atomic<int> s_tableSeen{ -1 };  // the game's frame saw its table (1), didn't (0), not yet asked (-1)
 
         // ---------------------------------------------------------------- Xenia's patch files
         struct Write
@@ -519,7 +540,6 @@ namespace port::mods
         std::vector<std::string> s_foundOff;
         std::map<std::string, ModInfo> s_info;  // as last walked
         bool s_started = false;                 // ImageLoaded: the game is running (cheats and patches act)
-        std::set<int> s_cheatsWritten;          // the game's cheats we turned on (to turn them off again)
         std::string s_note;                     // the last import's or removal's outcome
         bool s_noteBad = false;
         int s_pick = 0;                         // the mod "Order and remove" acts on
@@ -682,7 +702,9 @@ namespace port::mods
                 else
                 {
                     textures::Rescan();
-                    s_note = std::string(L("Agregado el pack ", "Added the pack ")) + what + L(": se usa al guardar.", ": used once saved.");
+                    s_note = std::string(L("Agregado el pack ", "Added the pack ")) + what +
+                        L(": se usa en las texturas que el juego cargue desde ahora (con Usar los packs prendido).",
+                          ": used for the textures the game loads from now on (with Use the texture packs on).");
                 }
             }
         }
@@ -831,14 +853,13 @@ namespace port::mods
         {
             Section(L("TRUCOS DEL JUEGO", "THE GAME'S CHEATS"));
             Note(L("Los trucos del propio juego (los códigos de la 360 en la pantalla de inicio), prendidos desde acá. Actúan al guardar y "
-                   "siguen al reiniciar mientras estén prendidos; no se graban en tu partida. Solo para un jugador.",
+                   "siguen al reiniciar mientras estén prendidos; los interruptores no se graban en tu partida. Solo para un jugador.",
                    "The game's own cheats (the 360's codes at the title screen), switched on from here. They act once saved and stay on "
-                   "after a restart while switched on; they aren't written into your save. Single player only."));
-            const bool here = !s_started || CheatTableHere();
+                   "after a restart while switched on; the switches aren't written into your save. Single player only."));
             if (region::IsPalEs())
                 Note(L("No disponibles con el disco europeo (PAL) por ahora.", "Not available with the European (PAL) disc yet."), kHot);
-            else if (!here)
-                Note(L("El juego todavía no armó su lista de trucos: aparecen en un momento.", "The game hasn't set up its cheat list yet: they show in a moment."));
+            else if (s_started && s_tableSeen.load() == 0)
+                Note(L("El juego todavía no armó su lista de trucos: actúan en un momento.", "The game hasn't set up its cheat list yet: they act in a moment."));
             ImGui::BeginDisabled(region::IsPalEs());
             bool hiddenShown = false;
             for (const GameCheat& c : kGameCheats)
@@ -846,15 +867,13 @@ namespace port::mods
                 if (!c.offered && !hiddenShown)
                 {
                     hiddenShown = true;
-                    Section(L("TRUCOS QUE NO ESTABAN EN LA 360", "CHEATS THE 360 DIDN'T OFFER"));
-                    Note(L("El juego los trae en su lista pero la 360 no los ofrecía (eran de otras consolas o promociones): algunos pueden no "
-                           "hacer nada en esta versión.",
-                           "The game has them in its list but the 360 didn't offer them (they were other consoles' or promotions'): some may "
-                           "do nothing in this version."));
+                    Note(L("Estos tres el juego los trae en su lista pero la 360 no los ofrecía (de otras consolas o promociones):",
+                           "The game has these three in its list but the 360 didn't offer them (other consoles' or promotions'):"));
                 }
                 bool on = s_draft.cheats.count(c.id) != 0;
                 ImGui::PushID(100 + c.id);
-                if (Toggle(L(c.es, c.en), &on, c.helpEs ? L(c.helpEs, c.helpEn) : L("Truco del juego (sin código en la 360).", "A cheat of the game's (no code on the 360).")))
+                if (Toggle(L(c.es, c.en), &on, c.helpEs ? L(c.helpEs, c.helpEn) : L("Un vinilo de los que el juego trae en su lista de trucos.",
+                                                                                     "A vinyl the game has in its cheat list.")))
                 {
                     if (on)
                         s_draft.cheats.insert(c.id);
@@ -862,6 +881,18 @@ namespace port::mods
                         s_draft.cheats.erase(c.id);
                 }
                 ImGui::PopID();
+            }
+            // Castrol cash: what its code gives, at each press (not a switch; at once, not at SAVE).
+            if (ActionRow(L("Dinero de Castrol: +10.000", "Castrol cash: +10,000"), L("Sumar", "Add"),
+                    L("Suma 10.000 al dinero de la carrera profesional, como el código de la 360 (↓ ↑ ← ↓ → ↑ X B), cada vez que lo tocás. Queda en "
+                      "tu partida cuando el juego la guarda.",
+                      "Adds 10,000 to the career's cash, as the 360's code does (↓ ↑ ← ↓ → ↑ X B), each time you tap it. It stays in your save "
+                      "when the game saves it.")))
+            {
+                s_cashAsked++;
+                s_noteBad = false;
+                s_note = L("Dinero de Castrol: +10.000 al volver al juego.", "Castrol cash: +10,000 when back in the game.");
+                fprintf(stderr, "[mods] Castrol cash asked\n");
             }
             ImGui::EndDisabled();
         }
@@ -1022,7 +1053,7 @@ namespace port::mods
         {
             if (!r.on)
                 continue;
-            const fs::path root = ModsDir() / r.name;
+            const fs::path root = ModRoot(r.name);
             int n = 0;
             for (auto it = fs::recursive_directory_iterator(root, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
             {
@@ -1056,27 +1087,17 @@ namespace port::mods
     void Update()
     {
         TakeImports();
-        if (!s_started || !CheatTableHere())
-            return;
-        // The saved switches into the game's table each frame (the game sets +48 again from the profile when one loads).
+        // The saved switches, for the game's frame (game/carbon/cheats.cpp, on the game's thread).
+        uint32_t want = 0;
         for (const GameCheat& c : kGameCheats)
-        {
-            uint8_t* on = g_memory.base + kCheatTable + uint32_t(c.id) * kCheatSize + 48;
-            const bool want = s_saved.cheats.count(c.id) != 0;
-            if (want && *on == 0)
-            {
-                *on = 1;
-                if (s_cheatsWritten.insert(c.id).second)
-                    fprintf(stderr, "[mods] the game's cheat %d (%s) on\n", c.id, c.en);
-            }
-            else if (!want && s_cheatsWritten.count(c.id))
-            {
-                *on = 0;
-                s_cheatsWritten.erase(c.id);
-                fprintf(stderr, "[mods] the game's cheat %d (%s) off\n", c.id, c.en);
-            }
-        }
+            if (s_saved.cheats.count(c.id))
+                want |= 1u << c.id;
+        s_cheatsWanted.store(want, std::memory_order_relaxed);
     }
+
+    uint32_t CheatsWanted() { return s_started ? s_cheatsWanted.load(std::memory_order_relaxed) : 0; }
+    int TakeCashAwards() { return s_cashAsked.exchange(0); }
+    void NoteCheatTable(bool ready) { s_tableSeen.store(ready ? 1 : 0, std::memory_order_relaxed); }
 
     void MenuOpened()
     {

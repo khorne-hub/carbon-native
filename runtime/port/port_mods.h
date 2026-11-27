@@ -37,4 +37,10 @@ namespace port::mods
     void Save();
     void Discard();
     void MenuOpened();
+
+    // The game's frame (game/carbon/cheats.cpp, the game's own thread): the game's cheats saved on (a bit per id of
+    // its table), the Castrol cash awards asked since it last looked, and whether the table is there (the menu says).
+    uint32_t CheatsWanted();
+    int TakeCashAwards();
+    void NoteCheatTable(bool ready);
 }

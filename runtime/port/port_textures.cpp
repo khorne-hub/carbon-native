@@ -633,7 +633,7 @@ namespace port::textures
             std::error_code ec;
             fs::create_directories(DumpDir(), ec);
             const fs::path out = DumpDir() / (Name16(j.name) + ".dds");
-            if (FILE* f = fopen(out.c_str(), "wb"))
+            if (FILE* f = fopen(out.string().c_str(), "wb"))
             {
                 fwrite(h.data(), 1, h.size(), f);
                 fwrite(j.blocks.data(), 1, j.blocks.size(), f);
@@ -774,7 +774,7 @@ namespace port::textures
             ;
         if (!why.empty())
         {
-            fprintf(stderr, "[textures] %s: not used (%s)\n", path.c_str(), why.c_str());
+            fprintf(stderr, "[textures] %s: not used (%s)\n", path.string().c_str(), why.c_str());
             std::lock_guard lock(s_mutex);
             s_index.erase(name);  // (once: the log says it)
             return nullptr;
@@ -793,7 +793,7 @@ namespace port::textures
             Halve(rgba);
             pic->levels.push_back(rgba.px);
         }
-        fprintf(stderr, "[textures] %s: %ux%u for the game's %ux%u (%zu levels)\n", path.filename().c_str(), pic->width, pic->height,
+        fprintf(stderr, "[textures] %s: %ux%u for the game's %ux%u (%zu levels)\n", path.filename().string().c_str(), pic->width, pic->height,
             width, height, pic->levels.size());
         return pic;
     }
