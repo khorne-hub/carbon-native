@@ -15249,6 +15249,40 @@ void main()
                     r = { newBase, newEnd - newBase };
                 }
             };
+            // nfsc-cpu7 (measurement): NFSC_SNAP_NARROW=1|alt (alt: odd 120-frame windows): a small range (a snapshot,
+            // copied into the ring at every draw) cut to this draw's vertices, as the large dynamic ones are, when those
+            // are half of it or less; NFSC_SNAP_STATS=1: a [snapstats] line every 600 frames with the small ranges'
+            // bytes and the part the draws read. On the Moto (an uncached ring) memmove was ~23 % of the command
+            // processor, mostly these copies (4-5 KB a draw).
+            static const int snapNarrow = [] { const char* v = std::getenv("NFSC_SNAP_NARROW"); return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0; }();
+            static const bool snapStats = [] { const char* v = std::getenv("NFSC_SNAP_STATS"); return v && v[0] == '1'; }();
+            const bool snapNarrowNow = snapNarrow == 1 || (snapNarrow == 2 && s_frame / 120 % 2 == 1);
+            auto usedSpan = [&](const Range& r, uint32_t constant, Range& out) {
+                const auto& info = s_vs->info;
+                const uint32_t stride = info.vertexStride[constant] * 4u, extent = info.vertexExtent[constant] * 4u;
+                if (((info.vertexIndexOther[constant / 32] >> (constant % 32)) & 1) || stride == 0 || extent == 0 || !drawVertices())
+                    return false;
+                const uint64_t lo = uint64_t(vertexMin) * stride, hi = uint64_t(vertexMax) * stride + std::max(stride, extent);
+                if (lo >= r.size)
+                    return false;
+                const uint32_t newBase = r.base + uint32_t(lo), newEnd = r.base + uint32_t(std::min<uint64_t>(hi, r.size));
+                if (newEnd <= newBase)
+                    return false;
+                out = { newBase, newEnd - newBase };
+                return true;
+            };
+            struct SnapStats { uint64_t ranges = 0, bytes = 0, used = 0, unknown = 0, narrowed = 0, saved = 0, frame = 0; };
+            static SnapStats snap;
+            if (snapStats && s_frame != snap.frame && s_frame % 600 == 0)
+            {
+                snap.frame = s_frame;
+                if (snap.ranges)
+                    fprintf(stderr, "[snapstats] frame %llu: %llu small vertex ranges, %.1f KB each, the draws read %.1f%% of them (%llu not known); "
+                        "%llu cut to the draw's vertices, %.0f KB a frame less\n", (unsigned long long)s_frame, (unsigned long long)snap.ranges,
+                        double(snap.bytes) / 1024.0 / double(snap.ranges), 100.0 * double(snap.used) / double(snap.bytes),
+                        (unsigned long long)snap.unknown, (unsigned long long)snap.narrowed, double(snap.saved) / 1024.0 / 600.0);
+                snap = { 0, 0, 0, 0, 0, 0, s_frame };
+            }
             for (const Shader* shader : { s_vs, s_ps })
                 for (uint32_t word = 0; word < 3; word++)
                     for (uint32_t bits = shader->info.vertexFetchConstants[word]; bits; bits &= bits - 1)
@@ -15261,6 +15295,24 @@ void main()
                         const bool dynamicRange = r.size > kSnapshotMax && kSnapshotDynamicMax && DynamicVertexRange(r.base, r.size);
                         if (r.size > kSnapshotMax && shader == s_vs && NarrowVerticesOn())
                             narrow(r, constant);
+                        else if (r.size <= kSnapshotMax && r.size != 0 && shader == s_vs && (snapStats || snapNarrowNow))
+                        {
+                            Range u = r;
+                            const bool known = usedSpan(r, constant, u);
+                            if (snapStats)
+                            {
+                                snap.ranges++;
+                                snap.bytes += r.size;
+                                snap.used += known ? u.size : r.size;
+                                snap.unknown += !known;
+                            }
+                            if (snapNarrowNow && known && u.size * 2 <= r.size)
+                            {
+                                snap.narrowed++;
+                                snap.saved += r.size - u.size;
+                                r = u;
+                            }
+                        }
                         if (r.size == 0 || std::any_of(copies, copies + copyCount, [&](const Range& c) { return c.base == r.base && c.size == r.size; }))
                             continue;
                         const bool snapStatic = s_shadowMode &&
