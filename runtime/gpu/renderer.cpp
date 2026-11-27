@@ -1130,6 +1130,21 @@ namespace gpu::renderer
         DrawStats6 s_ds6{};
         const void* s_lastConstLayoutVs = nullptr;  // the layout of that upload (see Draw)
         const void* s_lastConstLayoutPs = nullptr;
+        // nfsc-cpu7, NFSC_CONST_PACK=1|alt (alt: odd 120-frame windows; 0 off): uploads whose two shaders both read
+        // packed constants overlap in the ring. Such an upload writes only the vertex shader's slots at +0, the pixel
+        // shader's at +4096 (its base stays 256: NFSMW_CONST_STATIC compiles it in as a number) and the fetch, bool and
+        // loop constants at +8192 (992 bytes); the rest of its 9184-byte block is never read. So a block of 12 KB takes
+        // 4 uploads at 1 KB steps (with up to 64 slots a shader; more take more steps): their vertex parts all lie in
+        // the block's first 4 KB, their pixel parts in the next 4 KB and their tails after, 1 KB apart: nothing one
+        // upload reads is written by another. ~3 KB of ring a draw instead of 9 KB: on the Anbernic a 16 MB ring slot
+        // filled 26-41 times a second in a race (~1,300 draws a frame), and each of those submits cuts the open pass.
+        constexpr VkDeviceSize kPackBlock = 12288, kPackStep = 1024;
+        constexpr uint32_t kPackSteps = 4;
+        VkDeviceSize s_packBase = 0;
+        uint32_t s_packSteps = kPackSteps;           // steps used in the block at s_packBase (kPackSteps: full)
+        uint64_t s_packSubmission = 0;               // the submission whose slot holds it
+        uint64_t s_packUploads = 0, s_packBlocks = 0, s_packFull = 0;
+        const int s_constPack = [] { const char* v = std::getenv("NFSC_CONST_PACK"); return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0; }();
         VkCommandBuffer s_cmd = VK_NULL_HANDLE;
         bool s_recording = false;
         std::chrono::steady_clock::time_point s_recordStart;
@@ -15430,6 +15445,21 @@ void main()
             memset(c + 570 * 16, 0, 4 * 16);
         };
         VkDeviceSize altConstantsOffset = ~VkDeviceSize(0);  // dupset: an identical copy
+        // NFSC_CONST_PACK: this upload's steps (both shaders packed; 0: the whole block as before).
+        uint32_t packSteps = 0;
+        if (constLayoutVs && constLayoutPs && !packedPath && (s_constPack == 1 || (s_constPack == 2 && s_frame / 120 % 2 == 1)))
+        {
+            uint32_t nVs = 0, nPs = 0;
+            for (uint32_t q = 0; q < 4; q++)
+            {
+                nVs += uint32_t(__builtin_popcountll(constLayoutVs->info.constUsed[q]));
+                nPs += uint32_t(__builtin_popcountll(constLayoutPs->info.constUsed[q]));
+            }
+            const uint32_t slotsPerStep = uint32_t(kPackStep / 16);
+            packSteps = std::max<uint32_t>((std::max(nVs, nPs) + slotsPerStep - 1) / slotsPerStep, 1);
+            if (packSteps > kPackSteps)
+                packSteps = 0;  // (as before)
+        }
         while (true)
         {
             bool uploadConstants = g_constantsDirty.load(std::memory_order_relaxed) ||
@@ -15454,14 +15484,27 @@ void main()
                     }
                 }
             }
-            VkDeviceSize need = (uploadConstants ? kConstantsSize : 0) + (useIndices ? 256 + indexBytes : 0) +
+            // Packed into a block: the open one if this submission's and it has room (nothing of this allocation), or a
+            // new one first in it.
+            const bool packInto = uploadConstants && packSteps && s_recording && s_packSubmission == s_submissionCounter &&
+                s_packSteps + packSteps <= kPackSteps;
+            const bool packNew = uploadConstants && packSteps && !packInto;
+            const VkDeviceSize constHere = !uploadConstants || packInto ? 0 : packNew ? kPackBlock : kConstantsSize;
+            VkDeviceSize need = constHere + (useIndices ? 256 + indexBytes : 0) +
                 (copyCount ? 256 + copyBytes : 0) + (dupSet ? 256 + kConstantsSize : 0);
-            if (need == 0)
+            if (need == 0 && !packInto)
                 break;
             uint64_t before = s_submissionCounter;
-            VkDeviceSize at = RingAllocate(need);
-            if (!uploadConstants && s_submissionCounter != before)
-                continue;  // submitted meanwhile: the cached constants are gone
+            VkDeviceSize at = need ? RingAllocate(need) : 0;
+            if ((!uploadConstants || packInto) && s_submissionCounter != before)
+                continue;  // submitted meanwhile: the cached constants (or the open block) are gone
+            if (packNew)
+            {
+                s_packBase = at;
+                s_packSteps = 0;
+                s_packSubmission = s_submissionCounter;
+                s_packBlocks++;
+            }
             if (uploadConstants && packedPath)
             {
                 g_constantsDirty.store(false, std::memory_order_relaxed);
@@ -15481,8 +15524,8 @@ void main()
             else if (uploadConstants)
             {
                 g_constantsDirty.store(false, std::memory_order_relaxed);
-                constantsOffset = at;
-                uint8_t* c = s_ringHost + at;
+                constantsOffset = packSteps ? s_packBase + VkDeviceSize(s_packSteps) * kPackStep : at;
+                uint8_t* c = s_ringHost + constantsOffset;
                 auto copyStage = [&](const Shader* packed, uint32_t base) {
                     const uint32_t* src = &s_regs[XE_GPU_REG_SHADER_CONSTANT_000_X + base * 4];
                     if (!packed)
@@ -15503,13 +15546,19 @@ void main()
                 memcpy(c + 560 * 16, &s_regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031], 2 * 16);
                 memcpy(c + 562 * 16, &s_regs[XE_GPU_REG_SHADER_CONSTANT_LOOP_00], 8 * 16);
                 memset(c + 570 * 16, 0, 4 * 16);
-                s_lastConstantsOffset = at;
+                s_lastConstantsOffset = constantsOffset;
                 s_lastConstantsSubmission = s_submissionCounter;
                 s_stats.constantUploads++;
+                if (packSteps)
+                {
+                    s_packSteps += packSteps;
+                    s_packUploads++;
+                    s_packFull += s_packSteps >= kPackSteps;
+                }
             }
             if (useIndices)
             {
-                indexOffset = (at + (uploadConstants ? kConstantsSize : 0) + 255) & ~VkDeviceSize(255);
+                indexOffset = (at + constHere + 255) & ~VkDeviceSize(255);
                 if (directIndices)
                 {
                     ConvertIndices(s_ringHost + indexOffset, src, count, indices16, restart, resetIndex);
@@ -15543,7 +15592,7 @@ void main()
             }
             if (copyCount)
             {
-                VkDeviceSize snapshot = (at + (uploadConstants ? kConstantsSize : 0) + (useIndices ? 256 + indexBytes : 0) + 255) & ~VkDeviceSize(255);
+                VkDeviceSize snapshot = (at + constHere + (useIndices ? 256 + indexBytes : 0) + 255) & ~VkDeviceSize(255);
                 s_stats.snapshotBytes += copyBytes;
                 for (uint32_t i = 0; i < copyCount; i++)
                 {
@@ -15557,7 +15606,7 @@ void main()
             if (dupSet && packedPath)
             {
                 // (Last in the allocation: the constants as this draw reads them, at another offset.)
-                altConstantsOffset = (at + (uploadConstants ? kConstantsSize : 0) + (useIndices ? 256 + indexBytes : 0) +
+                altConstantsOffset = (at + constHere + (useIndices ? 256 + indexBytes : 0) +
                     (copyCount ? 256 + copyBytes : 0) + 255) & ~VkDeviceSize(255);
                 expandConstants(s_ringHost + altConstantsOffset, s_constPackedCur);
             }
@@ -16648,6 +16697,17 @@ void main()
         }
         pc.vsConstBase = 0;
         pc.psConstBase = 256;
+        if (s_constPack && s_frame % 600 == 0)
+        {
+            static uint64_t lastFrame = 0;
+            if (lastFrame != s_frame && s_packUploads)
+                fprintf(stderr, "[constpack] frame %llu: %llu uploads in %llu blocks of 12 KB (%.1f a block, %llu filled one)\n",
+                    (unsigned long long)s_frame, (unsigned long long)s_packUploads, (unsigned long long)s_packBlocks,
+                    double(s_packUploads) / double(std::max<uint64_t>(s_packBlocks, 1)), (unsigned long long)s_packFull);
+            if (lastFrame != s_frame)
+                s_packUploads = s_packBlocks = s_packFull = 0;
+            lastFrame = s_frame;
+        }
         pc.indexOffset = s_regs[XE_GPU_REG_VGT_INDX_OFFSET];
         auto colorControl = Reg<reg::RB_COLORCONTROL>();
         pc.alphaTest = colorControl.alpha_test_enable ? uint32_t(colorControl.alpha_func) : 7u;
