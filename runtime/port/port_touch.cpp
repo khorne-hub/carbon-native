@@ -484,7 +484,8 @@ namespace port::touch
         bool Shown() { return s_active && P().touch && !(P().hideWithPad && s_lastPad > s_lastTouch); }
         // The controls hidden (a controller in use, or Touch controls off): the gear alone stays, a little fainter, and
         // answers, as our Monster Hunter ports' settings button does (the way to our menu without Back).
-        bool GearAlone() { return s_active && !s_editing && !Shown(); }
+        // (Not while a long press hid everything: the gear too, as our MH ports' settings button.)
+        bool GearAlone() { return s_active && !s_editing && !Shown() && !s_userHidden; }
         // The free part of the screen has gestures here (menus in racing style; racing, the camera's drag).
         bool GesturesHere() { return (ActiveLayer() == kMenu && !PadStyle()) || (ActiveLayer() == kRace && P().dragCamera); }
 
