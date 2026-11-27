@@ -12,6 +12,7 @@
 #include <imgui.h>
 #include <imgui_internal.h>  // IM_PI
 #include <ui/ui.h>
+#include <user/settings.h>
 #include <kernel/memory.h>
 #if SB_GAME_CARBON
 #include <game/hud_layout.h>
@@ -45,7 +46,9 @@ namespace port::touch
             // Carbon shifts gear (Merge turns them into the stick).
             kRsUp = 0x0400, kRsDown = 0x0800,
         };
-        enum class Kind : uint8_t { Steer, Gas, Brake, Button };
+        // Counter: the FPS counter's plate (Settings > Performance > the counter, drawn by theme::DrawPerfHud), which
+        // the editor moves and sizes as a control; it presses nothing and our controls don't draw it.
+        enum class Kind : uint8_t { Steer, Gas, Brake, Button, Counter };
         // Which screen a control belongs to: the race's, the menus' (the game's front end, or its pause menu
         // during a race), or both.
         enum Layer : uint8_t { kRace = 0, kMenu = 1, kBoth = 2, kGameHud = 3 /* the editor's layer of the game's own HUD */ };
@@ -78,6 +81,13 @@ namespace port::touch
             bool tapOnly = false;    // a menu's button: it acts as the finger lets go, if it hasn't slid (TapOnly)
             float x0 = 0, y0 = 0;    // where that finger landed
         };
+
+        // The gear: our menu (AJUSTES), as Android's Back opens it (the owner's call, 2026-11-27: as in our Monster
+        // Hunter ports). Until the player moves it, its place depends on the screen's shape (GearSpot); these are the
+        // values that say "not moved" in a layout (a saved one without it gets them: ImportText starts from Defaults).
+        // (0.06 of the height, a little above the row's 0.08: under it the game's menus have their titles - ACTIVE
+        // CREW MEMBER, the car select's TOP SPEED - on the Moto.)
+        constexpr float kGearX = 0.5575f, kGearY = 0.06f;
 
         // Defaults. The game's own controls are to be checked with it (phase 2):
         // gas RT, brake/reverse LT, steering the left stick; the buttons below
@@ -138,6 +148,13 @@ namespace port::touch
                 // Back to the race's controls (when the pause menu was closed with its own Resume and the game
                 // didn't say so).
                 { "torace", Kind::Button, "A LA CARRERA", "TO THE RACE", 0.62f, 0.08f, 0.7f, 0, false, true, 1.0f, kMenu, kPadStyle },
+                // Our menu, in the race and in the game's menus, either style; a little smaller than the top row's
+                // buttons (as the MH ports' settings button beside theirs). Last: drawn over the others, picked first
+                // in the editor.
+                { "gear", Kind::Button, "AJUSTES", "SETTINGS", kGearX, kGearY, 0.6f, 0, false, true, 1.0f, kBoth },
+                // The FPS counter (the owner's call, 2026-11-27, as in our MH ports): at 0, 0 (not moved) its own place,
+                // the top left corner, as before.
+                { "fps", Kind::Counter, "CONTADOR FPS", "FPS COUNTER", 0.0f, 0.0f, 1.0f, 0, false, true, 1.0f, kBoth },
             };
         }
 
@@ -190,6 +207,11 @@ namespace port::touch
         std::string s_editProfile;
         bool s_editAsk = false;  // "save the changes?" over the editor
         bool s_moreOpen = false;      // the menus' MORE buttons shown
+        // The gear: a clean tap on it just now (our menu opens once the fingers' lock is let go: ProcessEvent), and
+        // whether it is in the layout (not hidden in the editor): read by Visible, any thread.
+        bool s_gearTap = false;
+        std::atomic<bool> s_gearShown{ true };
+        constexpr uint64_t kGearHoldMs = 700;  // held this long: the editor instead (as the MH ports' settings button)
 
         // The game's own HUD, part by part where the player put it (game/hud_layout.h): kept in the profile with the
         // controls, one layout a screen shape (4:3, 20:9 and 19.5:9 put the HUD and the controls in other places).
@@ -355,6 +377,10 @@ namespace port::touch
                 return false;
             if (c.extra && !s_moreOpen && !s_editing)
                 return false;
+            // The FPS counter: a control only in the editor, while it is on (as the MH ports' editor frames it while it
+            // shows).
+            if (c.kind == Kind::Counter)
+                return s_editing && settings::GetBool(settings::Id::PerformanceOverlay);
             if (!std::strcmp(c.id, "torace"))
                 return s_editing || Racing();
             // Pause in the front end: only controller style (racing style has START under MORE).
@@ -366,6 +392,37 @@ namespace port::touch
         float W() { return ImGui::GetIO().DisplaySize.x; }
         float H() { return ImGui::GetIO().DisplaySize.y; }
         float Unit() { return std::min(H(), W() * 0.6f); }  // the controls' size unit
+
+        bool IsGear(const Control& c) { return !std::strcmp(c.id, "gear"); }
+        // Where the gear is until the player moves it, in the top row with the game's PAUSE: on a wide screen (the
+        // Moto's 20:9, the Galaxy's 19.5:9, 16:9) between PAUSE and RESET's place (RESET hidden by default; TO THE
+        // RACE there in the controller-style menus), left of the race's time and position (from 0.70 of the width,
+        // HUD boxes of the Galaxy's log); narrower (the Anbernic's 4:3: the buttons there are sized by the width, so it
+        // doesn't fit between them) the row's next place, 0.73, over the race's time and position (lower on 4:3,
+        // 0.18-0.25 of the height) and left of the controller-style menus' RB.
+        ImVec2 GearSpot() { return ImVec2((W() < 1.6f * H() ? 0.73f : kGearX) * W(), kGearY * H()); }
+        // The FPS counter's plate at its size (theme::DrawPerfHud's), in pixels.
+        ImVec2 CounterSize(const Control& c) { return ImVec2(kPerfHudW * S() * c.size, kPerfHudH * S() * c.size); }
+        // A control's centre, in pixels.
+        ImVec2 Centre(const Control& c)
+        {
+            if (IsGear(c) && std::fabs(c.x - kGearX) < 1e-4f && std::fabs(c.y - kGearY) < 1e-4f)
+                return GearSpot();
+            if (c.kind == Kind::Counter)
+            {
+                // Not moved (0, 0): its own place, the top left corner within the safe area, as before; else where the
+                // player put it, whole on the screen.
+                const ImVec2 sz = CounterSize(c);
+                if (c.x == 0.0f && c.y == 0.0f)
+                {
+                    const ImVec2 wp = ImGui::GetMainViewport()->WorkPos;
+                    return ImVec2(wp.x + 14.0f * S() + sz.x * 0.5f, wp.y + 10.0f * S() + sz.y * 0.5f);
+                }
+                return ImVec2(std::clamp(c.x * W(), sz.x * 0.5f, std::max(sz.x * 0.5f, W() - sz.x * 0.5f)),
+                    std::clamp(c.y * H(), sz.y * 0.5f, std::max(sz.y * 0.5f, H() - sz.y * 0.5f)));
+            }
+            return ImVec2(c.x * W(), c.y * H());
+        }
 
         float Radius(const Control& c)
         {
@@ -380,7 +437,8 @@ namespace port::touch
         // Each control's touch area, in pixels.
         void Rect(const Control& c, ImVec2& a, ImVec2& b)
         {
-            const float cx = c.x * W(), cy = c.y * H(), r = Radius(c);
+            const ImVec2 o = Centre(c);
+            const float cx = o.x, cy = o.y, r = Radius(c);
             if (c.kind == Kind::Gas || c.kind == Kind::Brake)
             {
                 a = ImVec2(cx - r * 0.42f, cy - r);
@@ -395,6 +453,12 @@ namespace port::touch
             {
                 a = ImVec2(cx - r * 1.35f, cy - r * 0.55f);
                 b = ImVec2(cx + r * 1.35f, cy + r * 0.55f);
+            }
+            else if (c.kind == Kind::Counter)
+            {
+                const ImVec2 sz = CounterSize(c);
+                a = ImVec2(cx - sz.x * 0.5f, cy - sz.y * 0.5f);
+                b = ImVec2(cx + sz.x * 0.5f, cy + sz.y * 0.5f);
             }
             else
             {
@@ -418,6 +482,11 @@ namespace port::touch
 
         bool s_active = true;
         bool Shown() { return s_active && P().touch && !(P().hideWithPad && s_lastPad > s_lastTouch); }
+        // The controls hidden (a controller in use, or Touch controls off): the gear alone stays, a little fainter, and
+        // answers, as our Monster Hunter ports' settings button does (the way to our menu without Back).
+        bool GearAlone() { return s_active && !s_editing && !Shown(); }
+        // The free part of the screen has gestures here (menus in racing style; racing, the camera's drag).
+        bool GesturesHere() { return (ActiveLayer() == kMenu && !PadStyle()) || (ActiveLayer() == kRace && P().dragCamera); }
 
         // The gas as a lever (Touch > Gas as a lever); else the pedals are buttons: pressed is full, let go is nothing.
         bool Lever() { return P().analogPedals; }
@@ -596,7 +665,9 @@ namespace port::touch
         // A clean tap on one of the menus' buttons (VOLVER, MÁS and its buttons, PAUSA in the game's pause): what it does.
         void MenuTapAction(Control& c)  // s_mutex held
         {
-            if (!std::strcmp(c.id, "more"))
+            if (IsGear(c))
+                s_gearTap = true;  // (our menu: ProcessEvent, once the lock is let go)
+            else if (!std::strcmp(c.id, "more"))
             {
                 s_moreOpen = !s_moreOpen;
                 if (P().haptics)
@@ -679,8 +750,11 @@ namespace port::touch
         // tap, as the finger lets go: a slide that sets off on one (BACK sits where a thumb starts a stroke) moves the
         // menu instead (the gestures), and pressed nothing. Before (2026-11-25) they pressed as the finger landed. The
         // race's controls, and the controller-style D-pad and buttons, still press as the finger lands.
+        // The gear too, everywhere: only a clean tap on it opens our menu, a finger sliding over it or off it never does.
         bool TapOnly(const Control& c)
         {
+            if (c.kind == Kind::Button && !s_editing && IsGear(c))
+                return true;
             return c.kind == Kind::Button && !s_editing && ActiveLayer() == kMenu && (c.style == kRacingStyle || !std::strcmp(c.id, "pause"));
         }
 
@@ -755,11 +829,16 @@ namespace port::touch
             {
                 if (std::hypot(px - c.x0, py - c.y0) <= theme::TouchSlop())
                     return;
-                fprintf(stderr, "[touch] menu: %s not pressed (the finger slid: it moves the menu)\n", c.id);
+                if (IsGear(c))
+                    fprintf(stderr, "[touch] gear: not pressed (the finger slid %.1f dp)\n", std::hypot(px - c.x0, py - c.y0) / theme::Dp());
+                else
+                    fprintf(stderr, "[touch] menu: %s not pressed (the finger slid: it moves the menu)\n", c.id);
                 c.tapOnly = false;
                 c.held = false;
                 c.finger = 0;
-                if (!s_g.finger)
+                // (From the gear, the gestures of where it is: the menus' steps, the race's camera; none with the
+                // touch controls off, the gear alone.)
+                if (!s_g.finger && (!IsGear(c) || (P().touch && GesturesHere())))
                 {
                     GestureDown(f, c.x0, c.y0);
                     GestureMove(f, px, py);
@@ -800,7 +879,10 @@ namespace port::touch
                 c.tapOnly = false;
                 c.held = false;
                 c.finger = 0;
-                fprintf(stderr, "[touch] menu: %s (a clean tap, %llu ms)\n", c.id, (unsigned long long)(now - c.downAt));
+                if (IsGear(c))
+                    fprintf(stderr, "[touch] gear: a clean tap (%llu ms, %s)\n", (unsigned long long)(now - c.downAt), ActiveLayer() == kRace ? "racing" : "the menus");
+                else
+                    fprintf(stderr, "[touch] menu: %s (a clean tap, %llu ms)\n", c.id, (unsigned long long)(now - c.downAt));
                 MenuTapAction(c);
                 return;
             }
@@ -841,11 +923,12 @@ namespace port::touch
         // finger landed on stays pressed while it stays down; another it slides onto is pressed as the finger comes
         // onto it and let go as the finger leaves it (onto a third, or off it), so one thumb holds the gas and
         // brakes, or gives nitro, and goes from one to the next. Racing only, from a button or a pedal (the steering
-        // has its own slides); not onto PAUSE, EVENT, MAP or RESET (a slide that brushes them mustn't stop the race).
+        // has its own slides); not onto PAUSE, EVENT, MAP, RESET or the gear (a slide that brushes them mustn't stop the
+        // race).
         bool SlideTarget(const Control& c)
         {
             return c.kind != Kind::Steer && std::strcmp(c.id, "pause") && std::strcmp(c.id, "engage") && std::strcmp(c.id, "map") &&
-                std::strcmp(c.id, "reset");
+                std::strcmp(c.id, "reset") && !IsGear(c);
         }
         void SlideOn(Control& first, Control* slid, SDL_FingerID f, float px, float py)  // s_mutex held
         {
@@ -1327,8 +1410,8 @@ namespace port::touch
                     {
                         s_selected = i;
                         s_dragFinger = e.tfinger.fingerID;
-                        s_dragDX = s_controls[i].x * W() - px;
-                        s_dragDY = s_controls[i].y * H() - py;
+                        s_dragDX = Centre(s_controls[i]).x - px;
+                        s_dragDY = Centre(s_controls[i]).y - py;
                         s_dragArmed = true;
                         s_dragX0 = px;
                         s_dragY0 = py;
@@ -1345,11 +1428,17 @@ namespace port::touch
                     if (std::hypot(px - s_dragX0, py - s_dragY0) <= theme::TouchSlop())
                         return true;
                     s_dragArmed = false;  // from here, without a jump
-                    s_dragDX = c.x * W() - px;
-                    s_dragDY = c.y * H() - py;
+                    s_dragDX = Centre(c).x - px;
+                    s_dragDY = Centre(c).y - py;
                 }
                 c.x = std::clamp((px + s_dragDX) / W(), 0.02f, 0.98f);
                 c.y = std::clamp((py + s_dragDY) / H(), 0.03f, 0.97f);
+                if (c.kind == Kind::Counter)
+                {
+                    const ImVec2 o = Centre(c);  // (the plate whole on the screen)
+                    c.x = o.x / W();
+                    c.y = o.y / H();
+                }
                 return true;
             }
             if ((e.type == SDL_EVENT_FINGER_UP || e.type == SDL_EVENT_FINGER_CANCELED) && s_dragFinger == e.tfinger.fingerID)
@@ -1605,6 +1694,32 @@ namespace port::touch
                     for (int k = -1; k <= 1; k++)
                         pen.Circle(float(k) * 0.52f, 0.0f, 0.13f);
             }
+            else if (id == "gear")
+            {
+                // A gear: eight teeth with sloped flanks round a body lit through faintly (a part, not only its
+                // outline), a machined groove and the bore, dark, so it reads as a hole. Held, it turns.
+                constexpr int kTeeth = 8;
+                const float glow = FxOf(c).glow, step = 2.0f * IM_PI / float(kTeeth);
+                const float turn = step * 0.5f + glow * Time() * 1.8f;
+                const float tip = 1.08f, root = 0.80f;
+                ImVec2 p[kTeeth * 5];
+                int n = 0;
+                for (int k = 0; k < kTeeth; k++)
+                {
+                    const float a = turn + float(k) * step;
+                    const auto at = [&](float rad, float ang) { return pen.At(std::cos(ang) * rad, std::sin(ang) * rad); };
+                    p[n++] = at(root, a - 0.22f);
+                    p[n++] = at(tip, a - 0.13f);
+                    p[n++] = at(tip, a + 0.13f);
+                    p[n++] = at(root, a + 0.22f);
+                    p[n++] = at(root, a + step * 0.5f);  // (the root between two teeth, round)
+                }
+                d->AddConcavePolyFilled(p, n, pal::Alpha(pal::NEON, (0.16f + 0.24f * glow) * alpha));
+                NeonPolyline(d, p, n, true, col, pen.thick, alpha, true);
+                d->AddCircle(o, 0.55f * pen.u, pal::Alpha(col, 0.55f * alpha), 40, std::max(1.0f, pen.thick * 0.55f));
+                d->AddCircleFilled(o, 0.31f * pen.u, pal::Alpha(pal::HALO, 0.55f * alpha), 28);
+                pen.Circle(0.0f, 0.0f, 0.31f);
+            }
             else
             {
                 // A pad button's letters (A, B, X, Y, LB, RB, LT, RT): big, as on the pad; any other name small.
@@ -1836,7 +1951,7 @@ namespace port::touch
 
         void DrawButton(ImDrawList* d, const Control& c, float alpha)
         {
-            const ImVec2 o(c.x * W(), c.y * H());
+            const ImVec2 o = Centre(c);
             const float r = Radius(c), s = S();
             const Fx& f = FxOf(c);
             const float g = f.glow;
@@ -1864,6 +1979,14 @@ namespace port::touch
             }
             Icon(d, c, o, r, g > 0.5f ? pal::NEON_CORE : pal::NEON, alpha);
             Ripple(d, o, r, f, pal::NEON, alpha);
+            // The gear held on: an arc fills round it from the top up to the editor (kGearHoldMs), so a long press
+            // shows where it goes; let go before, it is a tap (our menu).
+            if (IsGear(c) && c.held && c.tapOnly)
+            {
+                const float t = std::clamp((float(SDL_GetTicks() - c.downAt) - 200.0f) / float(kGearHoldMs - 200), 0.0f, 1.0f);
+                if (t > 0.0f)
+                    NeonArc(d, o, r + 11.0f * s, -IM_PI * 0.5f, -IM_PI * 0.5f + t * 2.0f * IM_PI, pal::NEON, 3.0f * s, alpha, true);
+            }
         }
 
         void DrawControl(ImDrawList* d, const Control& c, float alpha)
@@ -1898,6 +2021,7 @@ namespace port::touch
                 break;
             case Kind::Gas:
             case Kind::Brake: DrawPedal(d, c, alpha); break;
+            case Kind::Counter: break;  // (the counter draws itself: theme::DrawPerfHud; the editor frames it)
             default: DrawButton(d, c, alpha); break;
             }
         }
@@ -2223,7 +2347,10 @@ namespace port::touch
                     Brackets(d, a, b, len, pal::Alpha(pal::HALO, 0.6f), 5.0f * s);
                     Brackets(d, a, b, len, pal::NEON, 2.2f * s);
                     d->AddRectFilled(a, b, pal::Alpha(pal::NEON, 0.06f));
-                    snprintf(tag, sizeof(tag), "%s  %.0f%%  %s %.0f%%", Label(c), c.size * 100.0f, L("OPAC.", "OPAC."), c.alpha * 100.0f);
+                    if (c.kind == Kind::Counter)
+                        snprintf(tag, sizeof(tag), "%s  %.0f%%", Label(c), c.size * 100.0f);
+                    else
+                        snprintf(tag, sizeof(tag), "%s  %.0f%%  %s %.0f%%", Label(c), c.size * 100.0f, L("OPAC.", "OPAC."), c.alpha * 100.0f);
                 }
                 else if (!c.visible)
                 {
@@ -2399,6 +2526,8 @@ namespace port::touch
                 if (Button(L("Tamaño +", "Size +"), bs) && sel)
                     sel->size = std::min(2.5f, sel->size + 0.1f);
                 ImGui::SameLine();
+                // (The FPS counter: moved and sized only; it shows or hides with its own option.)
+                ImGui::BeginDisabled(sel && sel->kind == Kind::Counter);
                 if (Button(L("Opac. -", "Opac. -"), bs) && sel)
                     sel->alpha = std::max(0.1f, sel->alpha - 0.1f);
                 ImGui::SameLine();
@@ -2407,6 +2536,7 @@ namespace port::touch
                 ImGui::SameLine();
                 if (Button(sel && !sel->visible ? L("Mostrar", "Show") : L("Ocultar", "Hide"), bs) && sel)
                     sel->visible = !sel->visible;
+                ImGui::EndDisabled();
                 ImGui::EndDisabled();
                 ImGui::SameLine();
                 if (Button(s_barBottom ? L("Barra arriba", "Bar up") : L("Barra abajo", "Bar down"), bs))
@@ -2503,7 +2633,7 @@ namespace port::touch
         fprintf(stderr, "[port] tilt calibrated: centre %.1f degrees\n", s_tilt);
     }
 
-    bool Visible() { return s_editing || Shown(); }
+    bool Visible() { return s_editing || Shown() || (GearAlone() && s_gearShown.load(std::memory_order_relaxed)); }
 
     void SetActive(bool on)
     {
@@ -2534,6 +2664,28 @@ namespace port::touch
         // Racing (or driving in the city) the editor opens on the game's HUD when it was used last.
         if (s_editLayer == kGameHud && !Racing())
             s_editLayer = kRace;
+    }
+
+    void BeginEditHud()
+    {
+        BeginEdit();
+        s_editLayer = kGameHud;  // (out of a race and the city it says where the HUD can be moved)
+    }
+
+    void CounterPlace(ImVec2& corner, float& scale)
+    {
+        std::lock_guard lock(s_mutex);
+        for (const Control& c : s_controls)
+            if (c.kind == Kind::Counter)
+            {
+                const ImVec2 o = Centre(c), sz = CounterSize(c);
+                corner = ImVec2(o.x - sz.x * 0.5f, o.y - sz.y * 0.5f);
+                scale = c.size;
+                return;
+            }
+        const ImVec2 wp = ImGui::GetMainViewport()->WorkPos;
+        corner = ImVec2(wp.x + 14.0f * S(), wp.y + 10.0f * S());
+        scale = 1.0f;
     }
 
     void EndEdit()
@@ -2614,6 +2766,86 @@ namespace port::touch
         Recompute();
     }
 
+    namespace
+    {
+        // The fingers on the controls and the free part of the screen (ProcessEvent, outside the editor).
+        bool FingerEvent(const SDL_Event& e)
+        {
+            // Touch controls off: the gear alone takes a finger (GearAlone).
+            const bool gearOnly = !P().touch;
+            const float px = e.tfinger.x * W(), py = e.tfinger.y * H();
+            const SDL_FingerID f = e.tfinger.fingerID;
+            std::lock_guard lock(s_mutex);
+            if (e.type == SDL_EVENT_FINGER_DOWN)
+            {
+                s_lastTouch = SDL_GetTicks() + 2;
+                DropStale(f);
+                // Buttons first (they sit on top), then pedals, then steering. A menu button still waiting for another
+                // finger's lift goes to this one (left to the gestures, a tap on it was A).
+                for (int pass = 0; pass < 3; pass++)
+                    for (Control& c : s_controls)
+                    {
+                        const bool wanted = pass == 0 ? c.kind == Kind::Button : pass == 1 ? (c.kind == Kind::Gas || c.kind == Kind::Brake) : c.kind == Kind::Steer;
+                        if (!wanted || !c.visible || !OnLayer(c) || (c.held && !c.tapOnly) || !Hit(c, px, py, 0.15f) || (gearOnly && !IsGear(c)))
+                            continue;
+                        if (c.kind == Kind::Steer && P().steer == Steer::Tilt)
+                            continue;
+                        Press(c, f, px, py);
+                        if (c.kind == Kind::Steer)
+                            SteerFrom(c, px, f);
+                        Recompute();
+                        return true;
+                    }
+                // The free part of the screen: gestures (menus in racing style: tap, slide, two fingers; racing:
+                // the camera).
+                if (!gearOnly && GesturesHere())
+                {
+                    GestureDown(f, px, py);
+                    Recompute();
+                    return true;
+                }
+                return false;
+            }
+            if (f == s_g.finger || f == s_g.second)
+            {
+                if (e.type == SDL_EVENT_FINGER_MOTION)
+                    GestureMove(f, px, py);
+                else
+                    GestureUp(f, px, py);
+                Recompute();
+                return true;
+            }
+            // The controls a finger holds: the one it landed on and the one it slid onto (SlideOn).
+            Control* first = nullptr;
+            Control* slid = nullptr;
+            for (Control& c : s_controls)
+                if (c.held && c.finger == f)
+                    (c.slid ? slid : first) = &c;
+            if (!first && !slid)
+                return false;
+            if (e.type == SDL_EVENT_FINGER_MOTION)
+            {
+                if (first)
+                    MoveOn(*first, f, px, py);
+                if (slid)
+                    MoveOn(*slid, f, px, py);
+                if (first)
+                    SlideOn(*first, slid, f, px, py);
+            }
+            else
+            {
+                if (e.type == SDL_EVENT_FINGER_CANCELED && first)
+                    first->tapOnly = false;  // (the system took the touch)
+                if (slid)
+                    LetGo(*slid, f);
+                if (first)
+                    LetGo(*first, f);
+            }
+            Recompute();
+            return true;
+        }
+    }
+
     bool ProcessEvent(const SDL_Event& e)
     {
         switch (e.type)
@@ -2655,78 +2887,24 @@ namespace port::touch
             LongPressEvent(e);
         if (s_editing)
             return EditorEvent(e);
-        if (!P().touch || !s_active)
+        if (!s_active)
             return false;
-        const float px = e.tfinger.x * W(), py = e.tfinger.y * H();
-        const SDL_FingerID f = e.tfinger.fingerID;
-        std::lock_guard lock(s_mutex);
-        if (e.type == SDL_EVENT_FINGER_DOWN)
+        const bool taken = FingerEvent(e);
+        // A clean tap on the gear: our menu, as Back opens it (port.cpp), the fingers' lock let go (opening it lets
+        // every control go: MenuOpened, ReleaseAll).
+        if (std::exchange(s_gearTap, false))
         {
-            s_lastTouch = SDL_GetTicks() + 2;
-            DropStale(f);
-            // Buttons first (they sit on top), then pedals, then steering. A menu button still waiting for another
-            // finger's lift goes to this one (left to the gestures, a tap on it was A).
-            for (int pass = 0; pass < 3; pass++)
-                for (Control& c : s_controls)
-                {
-                    const bool wanted = pass == 0 ? c.kind == Kind::Button : pass == 1 ? (c.kind == Kind::Gas || c.kind == Kind::Brake) : c.kind == Kind::Steer;
-                    if (!wanted || !c.visible || !OnLayer(c) || (c.held && !c.tapOnly) || !Hit(c, px, py, 0.15f))
-                        continue;
-                    if (c.kind == Kind::Steer && P().steer == Steer::Tilt)
-                        continue;
-                    Press(c, f, px, py);
-                    if (c.kind == Kind::Steer)
-                        SteerFrom(c, px, f);
-                    Recompute();
-                    return true;
-                }
-            // The free part of the screen: gestures (menus in racing style: tap, slide, two fingers; racing:
-            // the camera).
-            if ((ActiveLayer() == kMenu && !PadStyle()) || (ActiveLayer() == kRace && P().dragCamera))
-            {
-                GestureDown(f, px, py);
-                Recompute();
-                return true;
-            }
-            return false;
-        }
-        if (f == s_g.finger || f == s_g.second)
-        {
-            if (e.type == SDL_EVENT_FINGER_MOTION)
-                GestureMove(f, px, py);
+            if (ui::HasModal() || ui::SettingsOpen())
+                fprintf(stderr, "[touch] gear: our menu can't open now (%s)\n", ui::HasModal() ? "a window of the runtime's is up" : "it is open");
             else
-                GestureUp(f, px, py);
-            Recompute();
-            return true;
+            {
+                fprintf(stderr, "[touch] gear: opens our menu\n");
+                if (P().haptics)
+                    jni::Vibrate(12);
+                ui::OpenSettings();
+            }
         }
-        // The controls a finger holds: the one it landed on and the one it slid onto (SlideOn).
-        Control* first = nullptr;
-        Control* slid = nullptr;
-        for (Control& c : s_controls)
-            if (c.held && c.finger == f)
-                (c.slid ? slid : first) = &c;
-        if (!first && !slid)
-            return false;
-        if (e.type == SDL_EVENT_FINGER_MOTION)
-        {
-            if (first)
-                MoveOn(*first, f, px, py);
-            if (slid)
-                MoveOn(*slid, f, px, py);
-            if (first)
-                SlideOn(*first, slid, f, px, py);
-        }
-        else
-        {
-            if (e.type == SDL_EVENT_FINGER_CANCELED && first)
-                first->tapOnly = false;  // (the system took the touch)
-            if (slid)
-                LetGo(*slid, f);
-            if (first)
-                LetGo(*first, f);
-        }
-        Recompute();
-        return true;
+        return taken;
     }
 
     void Update(double dt)
@@ -2785,7 +2963,7 @@ namespace port::touch
             a = std::fabs(a) <= dz ? 0.0f : a - (a > 0 ? dz : -dz);
             s_steerTarget = std::clamp(a / std::max(P().tiltRange - dz, 1.0f), -1.0f, 1.0f);
         }
-        std::lock_guard lock(s_mutex);
+        std::unique_lock lock(s_mutex);
         if (P().steer == Steer::Buttons)
         {
             const float dir = (s_rightFinger ? 1.0f : 0.0f) - (s_leftFinger ? 1.0f : 0.0f);
@@ -2827,6 +3005,34 @@ namespace port::touch
             s_speedWas = on;
             fprintf(stderr, "[touch] speedbreaker: the game's %s\n", on ? "on" : "off");
         }
+        // The gear: in the layout or hidden in it (Visible: the frames it needs alone); held on, the controls' editor
+        // (as our Monster Hunter ports' settings button), on the layer where it was held (the menus', or the race's or
+        // the game's HUD as it was last).
+        bool edit = false;
+        for (Control& c : s_controls)
+            if (IsGear(c))
+            {
+                s_gearShown.store(c.visible, std::memory_order_relaxed);
+                if (c.held && c.tapOnly && NowMs() - c.downAt >= kGearHoldMs)
+                {
+                    c.held = c.tapOnly = false;
+                    c.finger = 0;
+                    edit = !ui::HasModal() && !ui::SettingsOpen();
+                    fprintf(stderr, "[touch] gear: held %llu ms (%s): %s\n", (unsigned long long)(NowMs() - c.downAt),
+                        ActiveLayer() == kRace ? "racing" : "the menus", edit ? "the controls' editor" : "nothing now");
+                }
+            }
+        lock.unlock();
+        if (edit)
+        {
+            if (P().haptics)
+                jni::Vibrate(20);
+            if (ActiveLayer() == kMenu)
+                s_editLayer = kMenu;
+            else if (s_editLayer == kMenu)
+                s_editLayer = kRace;
+            BeginEdit();
+        }
     }
 
     void Draw()
@@ -2839,9 +3045,21 @@ namespace port::touch
             SetNeonBoost(0.0f);
             return;
         }
-        if (!Shown())
-            return;
         ImDrawList* d = ImGui::GetBackgroundDrawList();
+        if (!Shown())
+        {
+            // Hidden (a controller in use, Touch controls off): the gear alone, a little fainter (GearAlone).
+            if (!GearAlone())
+                return;
+            std::lock_guard lock(s_mutex);
+            StepFx();
+            SetNeonBoost(1.0f);
+            for (const Control& c : s_controls)
+                if (IsGear(c) && c.visible)
+                    DrawControl(d, c, P().opacity * c.alpha * 0.75f);
+            SetNeonBoost(0.0f);
+            return;
+        }
         std::lock_guard lock(s_mutex);
         // A race started or ended: its controls, and the pause menu's mode off.
         if (const bool racing = Racing(); racing != s_wasRacing)
