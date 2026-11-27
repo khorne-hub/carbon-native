@@ -5790,7 +5790,11 @@ void main()
                 return;
             const double rate = double(w.pictures) * 1e9 / double(now - w.since);
             w.since = now, w.pictures = 0;
-            w.low = rate < 28.0 ? w.low + 1 : 0;
+            // Steady frame rate at 120 (a guest vblank of 4 refreshes: the game at 30, three made pictures a pair) pauses
+            // only when the game falls well under its 30: on the Galaxy's battery profile (GPU 222 MHz) the game runs at
+            // 26-28 with the made pictures and 107-113 are shown a second, where the pause showed 30 for 20-80 s (FPS.md).
+            const double floor = GuestVblank().HoldMultiple() == 4 ? 22.0 : 28.0;
+            w.low = rate < floor ? w.low + 1 : 0;
             if (w.low < 3 || never)
                 return;
             w.low = 0;
@@ -5802,8 +5806,8 @@ void main()
             w.pausedUntil = now + pause;
             w.resumedAt = w.pausedUntil;
             framegen::Restart();
-            fprintf(stderr, "[framegen] at 30: the game at %.1f a second with made pictures (under 28 for 6 s): none made for %lld s\n", rate,
-                (long long)(pause / 1'000'000'000));
+            fprintf(stderr, "[framegen] at 30: the game at %.1f a second with made pictures (under %.0f for 6 s): none made for %lld s\n", rate,
+                floor, (long long)(pause / 1'000'000'000));
         }
 
         void FrameGenDecide(uint32_t w, uint32_t h, bool hdr, int64_t vblank, float shift, bool& keep, bool& make, float& t,
