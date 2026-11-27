@@ -28,9 +28,13 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
 - **Target FPS:** Auto (60, or 30 when the phone gets hot), 30, 60, and 90 or 120 on screens that have them, with a
   picture between each two of the game's 60 steps; 90 and 120 hold even when the phone warms up.
 - **In-between pictures** at 120: **Generated** (the default) builds each one from the two around it, following the
-  motion, for about 1-1.5 ms of GPU instead of almost a whole picture: on a Galaxy S25 Ultra with Game Booster's
-  battery-saving profile, about 100 a second in a race (85 redrawn) and 105-115 in the city (93-99), with fewer
-  stutters. **Redrawn** is sharper.
+  motion, for about 1-1.5 ms of GPU instead of almost a whole picture; the game's own picture is smoothed once, before
+  the in-between ones are made from it, and refreshes a late picture leaves get made pictures too. On a Galaxy S25
+  Ultra with Game Booster's battery-saving profile, about 105-115 a second in a race and 100-110 in the city.
+  **Redrawn** is sharper.
+- On phones with a Snapdragon chip (the system's own GPU driver), the pictures go to the screen from a queue and a
+  thread of their own, so the game no longer waits for them: far fewer stutters at 120 with Generated (the game's
+  lowest 1 % from 20 to 24-26 a second; frames that stay three refreshes or more from 6-7 % to under 1 %).
 - **3D resolution racing** from 25 % to 100 %, with the HUD and the text sharp; bicubic, linear, sharp-pixel or FSR 1
   scaling.
 - **Low-end mode** (Auto, On, Off), and the game's own detail (world detail, car reflections, road reflection, motion
@@ -48,18 +52,18 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
 - **Shadows**, **Bloom** and **Particles** on or off at once (Graphics, The game's detail), and **Car reflections: Off** for
   the smallest phones. Low-end mode adds **Toaster** and **Brick** (the lowest of everything; Brick also takes the
   textures down to a quarter of their size).
-- At 30 on a 60 Hz screen every frame now lasts exactly two refreshes. **Steady frame rate** (an even 60 or an even 30)
-  and **Frame generation** at 30 (a picture made between each two: 60 shown), both off by default (Graphics,
-  Presentation).
+- At 30 on a 60 Hz screen every frame now lasts exactly two refreshes. **Steady frame rate** (an even 60 or an even 30;
+  at 120 with Generated, an even 30 with three made pictures between each two) and **Frame generation** at 30 (a
+  picture made between each two: 60 shown), both off by default (Graphics, Presentation).
 - **GPU driver** (Graphics, GPU driver): a driver of your own, imported as the emulators' packages are (Turnip and the
   like). If it doesn't start, the app goes back to the system's by itself.
 - Every tab has **Reset this page**, and each section **Reset this section**.
 
 ### Controls
 
-- Touch controls made for racing: a wheel, arrows, a slider or tilt to steer; gas and brake as buttons (or the gas as a
-  lever); nitro, handbrake, your crew and the speedbreaker as a switch (one tap on, the next off; lit only while the game
-  has it on). Slide your thumb between buttons; drag on the screen to look around.
+- Touch controls made for racing: a wheel, arrows, a slider or tilt to steer; gas and brake as wide buttons (or the gas
+  as a lever); nitro, handbrake, your crew and the speedbreaker as a switch (one tap on, the next off; lit only while
+  the game has it on). Slide your thumb between buttons; drag on the screen to look around.
 - They change by themselves between the menus and a race; in the menus **Back** always goes back. Controller-style
   controls as an option.
 - **Edit controls:** move, resize, fade or hide every control and the game's own HUD (minimap, tachometer, bars, pursuit
@@ -146,9 +150,13 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
 - **FPS objetivo:** Auto (60, o 30 si el teléfono se calienta), 30, 60, y 90 o 120 en las pantallas que los tienen, con
   una imagen entre cada dos de los 60 pasos del juego; 90 y 120 se sostienen aunque el teléfono se caliente.
 - **Cuadros intermedios** a 120: **Generados** (de fábrica) arma cada uno con los dos que lo rodean, siguiendo el
-  movimiento, por 1-1,5 ms de GPU en vez de casi una imagen entera: en un Galaxy S25 Ultra con el perfil de ahorro de
-  batería de Game Booster, unos 100 por segundo en carrera (85 recalculados) y 105-115 en la ciudad (93-99), con menos
-  tirones. **Recalculados** es más nítido.
+  movimiento, por 1-1,5 ms de GPU en vez de casi una imagen entera; la imagen del juego se suaviza una sola vez, antes
+  de armar las intermedias con ella, y los refrescos que deja una imagen atrasada también llevan intermedias. En un
+  Galaxy S25 Ultra con el perfil de ahorro de batería de Game Booster, unas 105-115 por segundo en carrera y 100-110 en
+  la ciudad. **Recalculados** es más nítido.
+- En los teléfonos con chip Snapdragon (con el driver de la GPU del sistema), las imágenes van a la pantalla desde una
+  cola y un hilo propios, así el juego ya no las espera: muchos menos tirones a 120 con Generados (el 1 % más bajo del
+  juego pasa de 20 a 24-26 por segundo; los cuadros que quedan tres refrescos o más, de 6-7 % a menos de 1 %).
 - **Resolución 3D en carrera** del 25 % al 100 %, con el HUD y los textos nítidos; escalado bicúbico, lineal, de píxeles
   nítidos o FSR 1.
 - **Modo gama baja** (Auto, Sí, No), y el detalle propio del juego (detalle del mundo, reflejos de los autos, reflejo
@@ -166,9 +174,9 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
 - **Sombras**, **Resplandor (bloom)** y **Partículas** se prenden o apagan al instante (Gráficos, Detalle del juego), y
   **Reflejos de los autos: Apagados** para los teléfonos más chicos. El modo gama baja suma **Tostadora** y **Ladrillo**
   (lo más bajo de todo; Ladrillo además baja las texturas a un cuarto de su tamaño).
-- A 30 en una pantalla de 60 Hz cada cuadro dura ahora exactamente dos refrescos. **Ritmo parejo** (60 o 30 parejos) y
-  **Generación de cuadros** a 30 (una imagen armada entre cada dos: se ven 60), las dos apagadas de fábrica (Gráficos,
-  Presentación).
+- A 30 en una pantalla de 60 Hz cada cuadro dura ahora exactamente dos refrescos. **Ritmo parejo** (60 o 30 parejos;
+  a 120 con Generados, 30 parejos con tres imágenes armadas entre cada dos) y **Generación de cuadros** a 30 (una imagen
+  armada entre cada dos: se ven 60), las dos apagadas de fábrica (Gráficos, Presentación).
 - **Driver de la GPU** (Gráficos, Driver de la GPU): un driver propio, importado como los paquetes de los emuladores
   (Turnip y parecidos). Si no arranca, la app vuelve sola al del sistema.
 - Cada pestaña tiene **Restablecer esta página**, y cada sección **Restablecer esta sección**.
@@ -176,8 +184,8 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
 ### Controles
 
 - Controles táctiles pensados para correr: volante, flechas, deslizador o inclinación para doblar; acelerador y freno
-  como botones (o el acelerador como palanca); nitro, freno de mano, tu equipo y el speedbreaker como interruptor (un
-  toque lo enciende, el siguiente lo apaga; se ilumina solo mientras el juego lo tiene encendido). Desliza el pulgar
+  como botones anchos (o el acelerador como palanca); nitro, freno de mano, tu equipo y el speedbreaker como interruptor
+  (un toque lo enciende, el siguiente lo apaga; se ilumina solo mientras el juego lo tiene encendido). Desliza el pulgar
   entre botones; arrastra en la pantalla para mirar alrededor.
 - Cambian solos entre los menús y la carrera; en los menús **Volver** siempre vuelve atrás. Controles estilo mando como
   opción.
