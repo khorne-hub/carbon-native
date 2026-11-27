@@ -544,7 +544,8 @@ namespace port
                               "defecto breve, y suma 8 ms de retraso. El HUD, los controles táctiles y los menús no se deforman; "
                               "solo se generan con el HUD del juego a la vista (en menús, películas, pausa y la cámara de espera se "
                               "recalculan). Solo a 120 Hz (a 90 se recalculan). Recalculados: el juego vuelve a dibujar la escena "
-                              "entera a mitad de camino: más nítido, pero cuesta casi un cuadro más cada uno.",
+                              "entera a mitad de camino: más nítido, pero cuesta casi un cuadro más cada uno; empiezan con el juego "
+                              "(si el juego arrancó a 60, desde el próximo arranque; hasta entonces, generados).",
                                 "How the picture between each two of the game's is made at 90/120. Generated: the game draws only its "
                                 "own pictures and each in-between one is built from the two around it, following the motion, without "
                                 "drawing the scene again: cheap, so a limited phone shows many more pictures a second. Thin things passing "
@@ -552,7 +553,8 @@ namespace port
                                 "HUD, the touch controls and the menus are never warped; they are made only with the game's HUD up "
                                 "(in menus, movies, the pause and the idle camera they are redrawn). 120 Hz only (at 90 they are "
                                 "redrawn). Redrawn: the game draws the whole scene again halfway: sharper, but each costs nearly one "
-                                "more frame.")))
+                                "more frame; they start with the game (if it started at 60, from the next start; generated ones until "
+                                "then).")))
                         P().frameGen = k == 0 ? 1 : 2;
                 }
                 // Steady frame rate (the MH ports'). Live (at 90/120 redrawn: from the next start).

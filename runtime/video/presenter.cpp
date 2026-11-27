@@ -7621,8 +7621,23 @@ void main()
         }
         // Generated in-between pictures chosen (port::FrameGenWanted) and shown where Smooth Motion's would be at
         // 120 Hz: the guest vblank locked to every 2nd refresh, presents timed by the driver (not a 90 Hz grid).
-        if (!port::FrameGenWanted() || GuestVblankDivider() != 1)
+        // Redrawn ones chosen at 90/120 while Smooth Motion isn't running (it starts with the game: hfr::Init sizes
+        // D3D's command buffers then, so 90/120 chosen in a run started at 60 had none and stayed at 60 until the
+        // next start; the owner, 2026-11-27): generated ones until then.
+        if (GuestVblankDivider() != 1)
             return false;
+        if (!port::FrameGenWanted())
+        {
+            if (hfr::Enabled() || port::PeekTargetFps() <= 60)
+                return false;
+            static bool said = false;
+            if (!said)
+            {
+                said = true;
+                fprintf(stderr, "[framegen] redrawn in-between pictures chosen, but Smooth Motion starts with the game: generated ones "
+                                "until the next start\n");
+            }
+        }
         double period = 0;
         int64_t grid = 0;
         return GuestVblank().HoldMultiple() == 2 && HfrOffered() && !HfrGrid(period, grid);
