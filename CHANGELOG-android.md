@@ -1,0 +1,242 @@
+# Changelog: NFS Carbon for Android
+
+(The changelog of SpeedBreaker: Carbon itself, the runtime this app builds on, is CHANGELOG.md.)
+
+[Español más abajo](#español)
+
+## 1.0.0
+
+The first version of NFS Carbon for Android: your own copy of Need for Speed: Carbon (the Collector's Edition for the
+Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carbon.
+
+### Setup
+
+- **Your disc, on your phone, with no PC:** choose your disc image (`.iso`) in the app. It checks that there is room,
+  checks every file against the Collector's Edition's own list and installs the game (a minute or two), then builds the
+  game's code from it on the phone: it translates your disc's code with XenonRecomp (in the app) and compiles it with
+  Zig, which it downloads once (about 78 MB, checked by its SHA-256). 12 minutes on a Galaxy S25 Ultra, 13 on an Anbernic
+  RG406V, 30 to 40 on a moto g06 power (4 GB). The code a phone builds is the same, byte for byte, as ours.
+- It goes on in the background with the screen off, with a notification and **Cancel**; it slows down when the phone is
+  warm and waits when it is too hot or the battery too low; on a 4 GB phone it starts only as many compilers as the
+  memory holds. A build or an import that is cut goes on from where it stopped (**Go on building**, **Go on importing**).
+- An update of the app updates the game's code by itself when it opens: as a rule a link of a few seconds.
+- The app carries nothing of the game and never downloads or sends anything of it.
+
+### Display and performance
+
+- The game fills your whole screen (20:9, 19.5:9, 16:9, 4:3), with its HUD placed for each shape.
+- **Target FPS:** Auto (60, or 30 when the phone gets hot), 30, 60, and 90 or 120 on screens that have them, with a
+  picture between each two of the game's 60 steps; 90 and 120 hold even when the phone warms up.
+- **In-between pictures** at 120: **Generated** (the default) builds each one from the two around it, following the
+  motion, for about 1-1.5 ms of GPU instead of almost a whole picture: on a Galaxy S25 Ultra with Game Booster's
+  battery-saving profile, about 100 a second in a race (85 redrawn) and 105-115 in the city (93-99), with fewer
+  stutters. **Redrawn** is sharper.
+- **3D resolution racing** from 25 % to 100 %, with the HUD and the text sharp; bicubic, linear, sharp-pixel or FSR 1
+  scaling.
+- **Low-end mode** (Auto, On, Off), and the game's own detail (world detail, car reflections, road reflection, motion
+  blur) one by one; **Reflections as on the console** renews the cars' reflection 30 times a second, as on the console,
+  for less.
+- Made to run on Mali GPUs as well as Adreno, with phones of 4 GB of RAM in mind: the game's shaders rewritten for a
+  phone's GPU with the same picture, less video memory (about 260 MB less) and memory, the game's code compiled with a
+  profile of how it is played, the Xbox 360's tiled drawing read once, simpler models sooner for far scenery and police
+  cars at low 3D resolutions, the rear-view mirror no longer drawn (look back with its button). A moto g06 power runs
+  about 40 a second in a race and 49 in the city.
+- Colour styles, contrast, saturation, gamma, temperature, hue and tint, three colour presets of your own, and a **PS1
+  mode**.
+- **Field of view** (Graphics, Picture): the driving cameras' field of view from 75 % to 130 % (100 % is the game's);
+  cut-scenes, the garage, the menus and the HUD don't change.
+- **Shadows**, **Bloom** and **Particles** on or off at once (Graphics, The game's detail), and **Car reflections: Off** for
+  the smallest phones. Low-end mode adds **Toaster** and **Brick** (the lowest of everything; Brick also takes the
+  textures down to a quarter of their size).
+- At 30 on a 60 Hz screen every frame now lasts exactly two refreshes. **Steady frame rate** (an even 60 or an even 30)
+  and **Frame generation** at 30 (a picture made between each two: 60 shown), both off by default (Graphics,
+  Presentation).
+- **GPU driver** (Graphics, GPU driver): a driver of your own, imported as the emulators' packages are (Turnip and the
+  like). If it doesn't start, the app goes back to the system's by itself.
+- Every tab has **Reset this page**, and each section **Reset this section**.
+
+### Controls
+
+- Touch controls made for racing: a wheel, arrows, a slider or tilt to steer; gas and brake as buttons (or the gas as a
+  lever); nitro, handbrake, your crew and the speedbreaker as a switch (one tap on, the next off; lit only while the game
+  has it on). Slide your thumb between buttons; drag on the screen to look around.
+- They change by themselves between the menus and a race; in the menus **Back** always goes back. Controller-style
+  controls as an option.
+- **Edit controls:** move, resize, fade or hide every control and the game's own HUD (minimap, tachometer, bars, pursuit
+  icons...), per screen shape, in profiles you can export and import.
+- Controllers: mapping, dead zones and vibration; the touch controls hide while one is used. **Face buttons** by position
+  or by label, **Map a controller** step by step for one the phone doesn't know, and the keyboard's keys with a keyboard
+  connected.
+- A **gear** next to PAUSE opens the settings (hold it to edit the controls); with a controller it stays, alone.
+  **Customize the game's HUD** goes straight to the HUD editor (Touch and Graphics). The FPS counter moves in the editor
+  and shows the phone's temperature and thermal state.
+- The game's rumble on the phone too (Touch, **Game rumble on the phone**, with its strength); a long press on an empty
+  spot hides every touch control and another shows them; your own pictures on the touch buttons (Touch, **Button
+  images**).
+- Sliding a finger over our menus no longer lights anything up: only a tap acts.
+
+### Mods and cheats
+
+- A tab of its own (Settings, **Mods & cheats**), as in our Monster Hunter ports: file mods over the disc, in load order
+  (**Add a mod (.zip)** or a folder); the game's own cheats (infinite nitrous, speedbreaker and crew charge, the 360's
+  unlocks, Castrol cash); Xenia's `.patch.toml` patch files; texture packs and dumping the game's textures. Nothing of
+  it is written into your save.
+
+### Your save and the app
+
+- **Your save** (System): **Import save** from a `.zip` or a folder (exported here, another phone's, or Xenia's
+  `content` folder) and **Export save** to a `.zip` or a folder in Xenia's format; a copy of what you had is kept before
+  anything is replaced. **Save folder**: your save in a folder you choose (to sync it), with a warning when another phone
+  has it open. Only this asks for access to all files.
+- **The app** (System): a **Home screen shortcut** with your own picture and name, **Restart**, **Exit game** and **Back to
+  the game**. Options that apply when the game restarts are marked, and SAVE asks whether to restart now.
+- Sound, **Sound in screen recordings**: the game's sound in a screen recording on phones whose fast audio path skips it.
+
+### And more
+
+- The settings and the editor pause the game; nothing is saved until **Save**.
+- If the game closes because of an error, a screen says so and shares the log; the next start is in a safe mode.
+- **Share the log** (Settings, System), **Verify the game's files**, **Clear the shader cache**.
+- **Check for updates:** at most once a day the app asks GitHub for the latest release and tells you at the next start.
+  It sends nothing else and never downloads anything by itself; Settings, System turns it off.
+- Every official APK is signed with the same key (its fingerprint is in the README's **Official downloads**); a copy
+  signed by someone else says so once when it starts.
+- On Samsung phones, installed with `adb install -r -i com.nfsc.native`, Game Booster shows its panel and profiles.
+- English and Spanish.
+
+### Known issues
+
+- Generated in-between pictures: a thin thing passing very fast across a background that moves another way (a palm's
+  trunk across the sky) can show a brief smear, and the city's animated green glows a block's edge, for one in-between
+  picture (8 ms); they add one refresh of delay (about 8 ms). If it bothers you: In-between pictures, **Redrawn**.
+- On a moto g06 power some wide views over the city (thousands of objects at once) still drop to about 25 a second.
+- Building the code takes 30 to 40 minutes on a 4 GB phone, and needs about 1 GB free besides the game.
+- A GPU driver of your own may close the game, draw wrongly or not start (then the app goes back to the system's).
+- On a phone with little memory, Android may close the game while the file picker is open (importing or exporting a
+  save, a mod or a driver): open it again and repeat it.
+- A save exported to a folder doesn't keep the files' dates (a `.zip` does).
+
+---
+
+## Español
+
+## 1.0.0
+
+La primera versión de NFS Carbon para Android: tu propia copia de Need for Speed: Carbon (la Collector's Edition de Xbox
+360, de EE. UU.), nativa en Android, sobre el runtime de SpeedBreaker: Carbon.
+
+### Instalación
+
+- **Tu disco, en tu teléfono, sin PC:** elige tu imagen de disco (`.iso`) en la app. Revisa que haya lugar, revisa cada
+  archivo contra la lista propia de la Collector's Edition e instala el juego (uno o dos minutos), y después crea el
+  código del juego a partir de él en el teléfono: traduce el código de tu disco con XenonRecomp (va en la app) y lo
+  compila con Zig, que descarga una vez (unos 78 MB, revisado por su SHA-256). 12 minutos en un Galaxy S25 Ultra, 13 en
+  una Anbernic RG406V, de 30 a 40 en un moto g06 power (4 GB). El código que crea un teléfono es igual, byte a byte, al
+  nuestro.
+- Sigue en segundo plano con la pantalla apagada, con una notificación y **Cancelar**; va más despacio con el teléfono
+  caliente y espera si se calienta demasiado o la batería está muy baja; en un teléfono de 4 GB larga solo los
+  compiladores que entran en la memoria. Un armado o una importación que se corta sigue desde donde quedó (**Seguir
+  armando**, **Seguir importando**).
+- Una actualización de la app actualiza el código del juego sola al abrirse: por lo general un enlace de unos segundos.
+- La app no trae nada del juego y nunca descarga ni envía nada de él.
+
+### Imagen y rendimiento
+
+- El juego llena toda tu pantalla (20:9, 19,5:9, 16:9, 4:3), con su HUD ubicado para cada forma.
+- **FPS objetivo:** Auto (60, o 30 si el teléfono se calienta), 30, 60, y 90 o 120 en las pantallas que los tienen, con
+  una imagen entre cada dos de los 60 pasos del juego; 90 y 120 se sostienen aunque el teléfono se caliente.
+- **Cuadros intermedios** a 120: **Generados** (de fábrica) arma cada uno con los dos que lo rodean, siguiendo el
+  movimiento, por 1-1,5 ms de GPU en vez de casi una imagen entera: en un Galaxy S25 Ultra con el perfil de ahorro de
+  batería de Game Booster, unos 100 por segundo en carrera (85 recalculados) y 105-115 en la ciudad (93-99), con menos
+  tirones. **Recalculados** es más nítido.
+- **Resolución 3D en carrera** del 25 % al 100 %, con el HUD y los textos nítidos; escalado bicúbico, lineal, de píxeles
+  nítidos o FSR 1.
+- **Modo gama baja** (Auto, Sí, No), y el detalle propio del juego (detalle del mundo, reflejos de los autos, reflejo
+  del piso, desenfoque de movimiento) uno por uno; **Reflejos como la consola** renueva el reflejo de los autos 30 veces
+  por segundo, como en la consola, por menos.
+- Hecho para andar en GPU Mali además de Adreno, pensando en teléfonos de 4 GB de RAM: los shaders del juego reescritos
+  para la GPU de un teléfono con la misma imagen, menos memoria de video (unos 260 MB menos) y de la otra, el código del
+  juego compilado con un perfil de cómo se juega, el dibujo en franjas de la Xbox 360 leído una sola vez, modelos más
+  simples antes para el escenario lejano y los patrulleros a resoluciones 3D bajas, el retrovisor que ya no se dibuja
+  (para mirar atrás está su botón). Un moto g06 power anda a unos 40 por segundo en carrera y 49 en la ciudad.
+- Estilos de color, contraste, saturación, gamma, temperatura, tono y tinte, tres preajustes de color propios, y un
+  **modo PS1**.
+- **Campo de visión** (Gráficos, Imagen): el campo de visión de las cámaras de manejo del 75 % al 130 % (100 % es el del
+  juego); las películas, el garaje, los menús y el HUD no cambian.
+- **Sombras**, **Resplandor (bloom)** y **Partículas** se prenden o apagan al instante (Gráficos, Detalle del juego), y
+  **Reflejos de los autos: Apagados** para los teléfonos más chicos. El modo gama baja suma **Tostadora** y **Ladrillo**
+  (lo más bajo de todo; Ladrillo además baja las texturas a un cuarto de su tamaño).
+- A 30 en una pantalla de 60 Hz cada cuadro dura ahora exactamente dos refrescos. **Ritmo parejo** (60 o 30 parejos) y
+  **Generación de cuadros** a 30 (una imagen armada entre cada dos: se ven 60), las dos apagadas de fábrica (Gráficos,
+  Presentación).
+- **Driver de la GPU** (Gráficos, Driver de la GPU): un driver propio, importado como los paquetes de los emuladores
+  (Turnip y parecidos). Si no arranca, la app vuelve sola al del sistema.
+- Cada pestaña tiene **Restablecer esta página**, y cada sección **Restablecer esta sección**.
+
+### Controles
+
+- Controles táctiles pensados para correr: volante, flechas, deslizador o inclinación para doblar; acelerador y freno
+  como botones (o el acelerador como palanca); nitro, freno de mano, tu equipo y el speedbreaker como interruptor (un
+  toque lo enciende, el siguiente lo apaga; se ilumina solo mientras el juego lo tiene encendido). Desliza el pulgar
+  entre botones; arrastra en la pantalla para mirar alrededor.
+- Cambian solos entre los menús y la carrera; en los menús **Volver** siempre vuelve atrás. Controles estilo mando como
+  opción.
+- **Editar controles:** mueve, agranda, aclara u oculta cada control y el HUD del propio juego (minimapa, tacómetro,
+  barras, íconos de persecución...), para cada forma de pantalla, en perfiles que puedes exportar e importar.
+- Mandos: mapeo, zonas muertas y vibración; los controles táctiles se esconden mientras usas uno. **Botones frontales**
+  por posición o por etiqueta, **Mapear un mando** paso a paso para uno que el teléfono no conoce, y las teclas del
+  teclado con un teclado conectado.
+- Una **tuerca** al lado de PAUSA abre los ajustes (mantenerla abre el editor de controles); con un mando queda ella
+  sola. **Personalizar el HUD del juego** va directo al editor del HUD (Táctil y Gráficos). El contador de FPS se mueve
+  en el editor y muestra la temperatura y el estado térmico del teléfono.
+- La vibración del juego también en el teléfono (Táctil, **Vibración del juego en el teléfono**, con su fuerza); una
+  pulsación larga en un lugar vacío oculta todos los controles táctiles y otra los muestra; imágenes propias en los
+  botones táctiles (Táctil, **Imágenes de los botones**).
+- Deslizar el dedo por nuestros menús ya no ilumina nada: solo un toque actúa.
+
+### Mods y trucos
+
+- Una pestaña propia (Ajustes, **Mods y trucos**), como en nuestros ports de Monster Hunter: mods de archivos sobre el
+  disco, en orden de carga (**Agregar un mod (.zip)** o una carpeta); los trucos del propio juego (nitro, speedbreaker y
+  carga del equipo infinitos, los desbloqueos de la 360, dinero de Castrol); archivos de parches `.patch.toml` de Xenia;
+  packs de texturas y el volcado de las texturas del juego. Nada de eso se graba en tu partida.
+
+### Tu partida y la app
+
+- **Tu partida** (Sistema): **Importar partida** desde un `.zip` o una carpeta (exportada acá, la de otro teléfono o la
+  carpeta `content` de Xenia) y **Exportar partida** a un `.zip` o una carpeta con el formato de Xenia; antes de
+  reemplazar nada queda una copia de la que tenías. **Carpeta de partidas**: tu partida en una carpeta que elijas (para
+  sincronizarla), con un aviso si otro teléfono la tiene abierta. Solo esto pide acceso a todos los archivos.
+- **La app** (Sistema): **Acceso directo en el inicio** con tu propia imagen y nombre, **Reiniciar**, **Salir del juego** y
+  **Volver al juego**. Las opciones que se aplican al reiniciar el juego tienen su marca, y GUARDAR pregunta si reiniciar
+  ahora.
+- Sonido, **Sonido en grabaciones de pantalla**: el sonido del juego en una grabación de pantalla en los teléfonos donde
+  el camino rápido del audio la saltea.
+
+### Y más
+
+- Los ajustes y el editor pausan el juego; nada se guarda hasta **Guardar**.
+- Si el juego se cierra por un error, una pantalla lo dice y comparte el registro; el siguiente arranque es en un modo
+  seguro.
+- **Compartir registro** (Ajustes, Sistema), **Verificar archivos del juego**, **Borrar caché de shaders**.
+- **Buscar actualizaciones:** una vez por día como mucho la app le pregunta a GitHub por la última release y te avisa en
+  el próximo arranque. No envía nada más y nunca descarga nada sola; se apaga en Ajustes, Sistema.
+- Cada APK oficial está firmada con la misma clave (su huella está en **Descargas oficiales** del README); una copia
+  firmada por otra persona lo dice una vez al arrancar.
+- En los Samsung, instalada con `adb install -r -i com.nfsc.native`, Game Booster muestra su panel y sus perfiles.
+- En inglés y en español.
+
+### Problemas conocidos
+
+- Cuadros intermedios generados: algo fino que pasa muy rápido sobre un fondo que se mueve para otro lado (el tronco de
+  una palmera contra el cielo) puede dejar una mancha breve, y los brillos verdes animados de la ciudad el borde de un
+  bloque, durante un intermedio (8 ms); suman un refresco de retraso (unos 8 ms). Si te molesta: Cuadros intermedios,
+  **Recalculados**.
+- En un moto g06 power algunas vistas abiertas sobre la ciudad (miles de objetos a la vez) todavía bajan a unos 25 por
+  segundo.
+- Crear el código tarda de 30 a 40 minutos en un teléfono de 4 GB, y pide cerca de 1 GB libre además del juego.
+- Un driver de la GPU propio puede cerrar el juego, dibujar mal o no arrancar (entonces la app vuelve sola al del
+  sistema).
+- En un teléfono con poca memoria, Android puede cerrar el juego mientras está abierto el selector de archivos (al
+  importar o exportar una partida, un mod o un driver): ábrelo de nuevo y repítelo.
+- Una partida exportada a una carpeta no conserva las fechas de los archivos (un `.zip` sí).
