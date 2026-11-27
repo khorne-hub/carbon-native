@@ -47,6 +47,7 @@
 #ifdef __ANDROID__
 #include <SDL3/SDL_main.h>  // SDLActivity loads the library and calls SDL_main (main, renamed)
 #include <port/port.h>      // the Android port's layer (our menu, touch controls, import screen)
+#include <port/port_mods.h> // its mods and cheats
 #endif
 
 #include <cerrno>
@@ -649,6 +650,9 @@ int main(int argc, char** argv)
     }
     memcpy(g_memory.Translate(image.base), image.data.get(), image.size);
     fprintf(stderr, "[loader] image %08zX-%08zX, entry %08zX\n", image.base, image.base + image.size, image.entry_point);
+#ifdef __ANDROID__
+    port::mods::ImageLoaded();  // (the cheat files' writes into the game's data, as Xenia applies them at load)
+#endif
 
     // Which game files this is, then the whole system summary for the log.
     {

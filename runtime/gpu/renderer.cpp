@@ -43,6 +43,7 @@
 #endif
 #ifdef __ANDROID__
 #include <port/port_settings.h>  // the PS1 look's wobble, the 3D resolution
+#include <port/port_textures.h>  // texture packs and dumping (nfsc-mods)
 #include <port/port_touch.h>     // racing (the 3D resolution)
 #endif
 
@@ -5745,6 +5746,16 @@ void main()
             // frame it was last checked in.
             std::vector<uint64_t> verifyHashes;
             uint64_t verifyFrame = 0;
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+            // nfsc-mods: a texture pack's picture (port/port_textures.h), sampled in its place while packOn; its name
+            // (the guest base level's hash) and how many times it was loaded (a picture written again and again,
+            // a movie's, is left alone).
+            Image packImage;
+            std::unordered_map<uint32_t, VkImageView> packViews;  // by swizzle
+            uint64_t packName = 0;
+            bool packOn = false;
+            uint32_t packLoads = 0;
+#endif
         };
         void LoadScaledTexture(Texture& t, uint32_t base, uint32_t pitchBlocks, uint32_t endian);
         // Deferred shadow resolves (see ShadowLend): before `t`'s own image is
@@ -6113,10 +6124,133 @@ void main()
             return slot;
         }
 
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+        // nfsc-mods: texture packs and dumping (port/port_textures.h). A texture's name is its base level's blocks
+        // untiled here on the CPU, as the guest keeps them (its byte order), hashed with its format and size; a pack's
+        // picture of that name is uploaded once into an RGBA8 image of its own, its levels made by the pack's side,
+        // and sampled in the texture's place (its channels already where the fetch's swizzle reads them). Only plain
+        // 2D textures the CPU wrote (not a resolve's), DXT1/3/5 and 8:8:8:8; nothing runs while no pack has a texture
+        // and dumping is off.
+        VkImageView PackView(Texture& t, uint32_t swizzle)
+        {
+            auto& view = t.packViews[swizzle];
+            if (view)
+                return view;
+            auto comp = [](uint32_t s) {
+                switch (s & 7)
+                {
+                case 0: return VK_COMPONENT_SWIZZLE_R;
+                case 1: return VK_COMPONENT_SWIZZLE_G;
+                case 2: return VK_COMPONENT_SWIZZLE_B;
+                case 3: return VK_COMPONENT_SWIZZLE_A;
+                case 4: return VK_COMPONENT_SWIZZLE_ZERO;
+                case 5: return VK_COMPONENT_SWIZZLE_ONE;
+                default: return VK_COMPONENT_SWIZZLE_IDENTITY;
+                }
+            };
+            VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+            vci.image = t.packImage.image;
+            vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vci.format = VK_FORMAT_R8G8B8A8_UNORM;
+            vci.components = { comp(swizzle), comp(swizzle >> 3), comp(swizzle >> 6), comp(swizzle >> 9) };
+            vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1 };
+            Check(vkCreateImageView(s_dev, &vci, nullptr, &view), "vkCreateImageView(pack)");
+            return view;
+        }
+
+        // The base level's blocks in rows, as the guest keeps them; false where the CPU can't read them (a resolve's).
+        bool PackBlocks(bool tiled, uint32_t base, uint32_t size, uint32_t bw, uint32_t bh, uint32_t offX, uint32_t offY, uint32_t pitch,
+            uint32_t bpbLog2, std::vector<uint8_t>& out)
+        {
+            if (!size || !writewatch::CpuReadable(base, size) || ResolvePagesTouched(base, size))
+                return false;
+            const uint32_t bpb = 1u << bpbLog2;
+            out.resize(size_t(bw) * bh * bpb);
+            for (uint32_t y = 0; y < bh; y++)
+                for (uint32_t x = 0; x < bw; x++)
+                {
+                    const uint32_t off = tiled ? Tiled2D(x + offX, y + offY, pitch, bpbLog2) : (y + offY) * pitch + ((x + offX) << bpbLog2);
+                    if (uint64_t(off) + bpb > size)
+                        return false;
+                    memcpy(out.data() + (size_t(y) * bw + x) * bpb, s_sharedHost + base + off, bpb);
+                }
+            return true;
+        }
+
+        // At a texture's load: true when a pack's picture is drawn in its place (its own image isn't loaded); else
+        // it's dumped when dumping is on.
+        bool PackLoad(Texture& t, const xenos::xe_gpu_texture_fetch_t& f, uint32_t format, const TextureFormatInfo& fi, uint32_t base,
+            uint32_t size, uint32_t width, uint32_t height, uint32_t bw, uint32_t bh, uint32_t offX, uint32_t offY, uint32_t pitchAligned,
+            uint32_t rowBytes)
+        {
+            if (++t.packLoads > 3 && !t.packOn)
+                return false;
+            std::vector<uint8_t> blocks;
+            if (!PackBlocks(f.tiled != 0, base, size, bw, bh, offX, offY, f.tiled ? pitchAligned : rowBytes, fi.bpbLog2, blocks))
+                return false;
+            const uint64_t name = port::textures::Name(blocks.data(), blocks.size(), format, width, height);
+            if (t.packImage.image)
+            {
+                // (Its picture made already: the same texture loaded again. Another picture there isn't made: the old
+                // image may still be drawn by a submission in flight.)
+                t.packOn = name == t.packName && port::textures::Opt().packs;
+                return t.packOn;
+            }
+            std::shared_ptr<const port::textures::Picture> pic = port::textures::Find(name, width, height, uint32_t(f.swizzle), t.dropped != 0);
+            if (!pic)
+            {
+                if (port::textures::Dumping() && t.packLoads <= 2)
+                    port::textures::Dump(name, std::move(blocks), format, uint32_t(f.endianness), width, height, uint32_t(f.swizzle));
+                return false;
+            }
+            // The levels that fit a staging slot (a larger picture's top levels left out).
+            size_t first = 0;
+            while (first + 1 < pic->levels.size() && VkDeviceSize(pic->levels[first].size()) * 4 > s_slotSize / 2)
+                first++;
+            const uint32_t pw = std::max(pic->width >> first, 1u), ph = std::max(pic->height >> first, 1u);
+            const uint32_t levels = uint32_t(pic->levels.size() - first);
+            t.packImage = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, { pw, ph, 1 }, 1,
+                VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, levels,
+                nullptr, nullptr, true);
+            if (!t.packImage.image)
+            {
+                LogOnce(0x6D0D5001, "a texture pack's picture %ux%u could not be made", pw, ph);
+                return false;
+            }
+            EndPass();
+            Begin();
+            ToGeneral(t.packImage.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+            if (!t.uploaded)
+                ToGeneral(t.image.image, VK_IMAGE_ASPECT_COLOR_BIT, t.layers);  // (its own image, in case the game's picture comes back)
+            for (uint32_t level = 0; level < levels; level++)
+            {
+                const std::vector<uint32_t>& px = pic->levels[first + level];
+                const VkDeviceSize at = RingAllocate(VkDeviceSize(px.size()) * 4);
+                if (at == ~VkDeviceSize(0))
+                    break;
+                memcpy(s_ringHost + at, px.data(), px.size() * 4);
+                VkBufferImageCopy region{};
+                region.bufferOffset = at;
+                region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1 };
+                region.imageExtent = { std::max(pw >> level, 1u), std::max(ph >> level, 1u), 1 };
+                vkCmdCopyBufferToImage(s_cmd, s_ring, t.packImage.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+            }
+            FullBarrier();
+            t.packName = name;
+            t.packOn = true;
+            port::textures::Replaced(name);
+            return true;
+        }
+#endif
+
         VkImageView LendView(PooledDepth& d, uint32_t swizzle);
         VkImageView LowView(Texture& t, uint32_t swizzle);
         VkImageView TextureView(Texture& t, uint32_t swizzle)
         {
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+            if (t.packOn)
+                return PackView(t, swizzle);
+#endif
             if (t.lend)
                 return LendView(*t.lend, swizzle);
             if (t.low && t.low->active)
@@ -6514,6 +6648,21 @@ void main()
                     EnsureShadow(base, size, kShadowTexture);
                     if (mipSize)
                         EnsureShadow(mipBase, mipSize, kShadowTexture);
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+                    // nfsc-mods: a texture pack's picture in its place (PackLoad), or this one dumped.
+                    if (!cube && !volume && layers == 1 && !f.stacked && port::textures::Active() && port::textures::Supported(format) &&
+                        PackLoad(t, f, format, fi, base, size, width, height, bw, bh, offX, offY, pitchAligned, rowBytes))
+                    {
+                        t.uploaded = true;
+                        writewatch::Watch(base, size);
+                        if (mipSize)
+                            writewatch::Watch(mipBase, mipSize);
+                        if (out)
+                            out->texture = &t;
+                        return TextureView(t, f.swizzle);
+                    }
+                    t.packOn = false;
+#endif
                     uint32_t outBpbLog2 = fi.convert == 0 ? fi.bpbLog2 : 2;
                     // (Android port: a decoded BC block is 4 rows of 4 RGBA8 texels.)
                     const bool decode = fi.convert >= 5;
@@ -13359,6 +13508,14 @@ void main()
                 DestroyView(s_dev, t.storeView, nullptr);
             t.storeView = VK_NULL_HANDLE;
             DestroyImage(t.image);
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+            for (auto& [swizzle, view] : t.packViews)
+                DestroyView(s_dev, view, nullptr);
+            t.packViews.clear();
+            if (t.packImage.image)
+                DestroyImage(t.packImage);
+            t.packOn = false;
+#endif
         }
 
         // Android with less than 6 GB (s_leanBlocks), or NFSMW_TEXTURE_EVICT=<seconds> (0: never): a texture no draw

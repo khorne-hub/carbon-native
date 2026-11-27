@@ -95,6 +95,10 @@ namespace port
         float ps1Scan = 0.3f;       // scanlines
         bool ps1Wobble = false;     // vertices snapped to the grid (the renderer's part: with the game)
         bool ps1Affine = false;     // textures without perspective correction (with the game)
+        // The driving cameras' field of view (bumper, hood, chase near and far), a % of the game's: 75..130 in steps
+        // of 5, over the field the screen's shape already gives (game/carbon/field_of_view.cpp, at once). 100: the
+        // game's own. The movies, the race's start and end, the garage, the menus and the HUD keep theirs.
+        int fov = 100;
         // The game's own options: indexes into the menu's lists. Connected with the game's code
         // (game/carbon/graphics_options.cpp, applied at once): the motion blur, the world's detail (the smallest
         // object the main view still draws), the cars' reflection cube (faces drawn a frame), the road's
@@ -118,6 +122,9 @@ namespace port
         bool checkUpdates = true;   // the app asks GitHub for a newer release, at most once a day (Notices.java reads it)
         bool recAudio = false;      // Sound > Sound in screen recordings: without the low-latency output (port.cpp). At the next start.
         uint32_t uiScale = 100;     // %, our screens
+        // Graphics > GPU driver: a driver of the player's own, its folder under files/gpu_drivers (video/gpu_driver.h);
+        // empty: the system's. From the next start.
+        std::string gpuDriver;
 
         bool operator==(const Prefs&) const = default;  // (the menu's changes waiting for SAVE)
     };

@@ -7,6 +7,7 @@
 // nfsc-port.ini.
 #ifdef __ANDROID__
 #include "port.h"
+#include "port_driver.h"
 #include "port_fps.h"
 #include "port_haptics.h"
 #include "port_jni.h"
@@ -14,6 +15,7 @@
 #include "port_menu.h"
 #include "port_padmap.h"
 #include "port_pics.h"
+#include "port_mods.h"
 #include "port_settings.h"
 #include "port_theme.h"
 #include "port_touch.h"
@@ -49,7 +51,9 @@ namespace port
         using namespace port::theme;
         using settings::Id;
 
-        enum TabId { kGraphics, kPerformance, kTouch, kController, kSound, kSystem, kAbout, kTabs };
+        // (kMods last in the enum, so menu::OpenAt's numbers stay; shown before SYSTEM, as in the MH ports: kTabOrder.)
+        enum TabId { kGraphics, kPerformance, kTouch, kController, kSound, kSystem, kAbout, kMods, kTabs };
+        constexpr int kTabOrder[kTabs] = { kGraphics, kPerformance, kTouch, kController, kSound, kMods, kSystem, kAbout };
         int s_tab = kGraphics;
         bool s_licenses = false;
         std::string s_licenseText;
@@ -66,7 +70,7 @@ namespace port
 
         // Changes wait for SAVE: the menu applies them at once (to see them: opacity, 3D resolution, brightness),
         // but writes nothing; CLOSE (or Back) with changes asks; Discard puts back what was saved.
-        enum class After { Close, ImportPage, Editor, HudEditor };
+        enum class After { Close, ImportPage, Editor, HudEditor, Restart };
         struct Saved
         {
             bool valid = false;
@@ -171,7 +175,7 @@ namespace port
         {
             fprintf(stderr, "[port] the app restarts (System > The app)\n");
             report::FlushLog();
-            jni::RestartApp();
+            jni::RestartGame();
         }
 
         void ExitNow()
@@ -201,13 +205,14 @@ namespace port
                 t = false;
         }
 
-        bool Pending() { return s_saved.valid && (!(P() == s_saved.prefs) || StoredValues() != s_saved.stored); }
+        bool Pending() { return s_saved.valid && (!(P() == s_saved.prefs) || StoredValues() != s_saved.stored || mods::Pending()); }
 
         // True when what was saved has a change that applies at the next start not asked about yet: the question
         // (Restart now / Later) is up then.
         bool SaveChanges()
         {
             SavePrefs();
+            mods::Save();
             if (settings::Dirty() && !settings::Save())
                 ui::Toast(settings::LastError());
             TakeSnapshot();
@@ -236,6 +241,7 @@ namespace port
                     settings::Set(settings::Id(i), s_saved.stored[i]);
             P() = s_saved.prefs;
             fps::Apply();
+            mods::Discard();
             TakeSnapshot();
         }
 
@@ -265,6 +271,10 @@ namespace port
             case After::HudEditor:
                 CloseNow();
                 touch::BeginEditHud();
+                break;
+            case After::Restart:  // (Graphics > GPU driver: the driver chosen opens at a start)
+                CloseNow();
+                menu::RestartGame();
                 break;
             }
         }
@@ -301,6 +311,7 @@ namespace port
             case kController: return L("MANDO", "CONTROLLER");
             case kSound: return L("SONIDO", "SOUND");
             case kSystem: return L("SISTEMA", "SYSTEM");
+            case kMods: return L("MODS Y TRUCOS", "MODS & CHEATS");
             default: return L("CRÉDITOS", "CREDITS");
             }
         }
@@ -370,16 +381,36 @@ namespace port
             d->AddCircleFilled(ImVec2(c.x, c.y - r * 0.45f), 1.8f * s, col);
             NeonLine(d, ImVec2(c.x, c.y - r * 0.12f), ImVec2(c.x, c.y + r * 0.55f), col, 1.8f * s);
         }
+        // A wrench across the circle: its open jaw at the top right, the handle down to the left with its hole.
+        void IconMods(ImDrawList* d, ImVec2 c, float r, ImU32 col)
+        {
+            const float s = S();
+            const ImVec2 h(c.x + r * 0.36f, c.y - r * 0.36f);
+            const float jaw = -IM_PI * 0.25f, open = 0.62f, hr = r * 0.5f;
+            NeonArc(d, h, hr, jaw + open, jaw + 2.0f * IM_PI - open, col, 1.5f * s);
+            for (float a : { jaw + open, jaw - open })
+            {
+                const ImVec2 e(h.x + std::cos(a) * hr, h.y + std::sin(a) * hr);
+                NeonLine(d, e, ImVec2(e.x + (h.x - e.x) * 0.45f, e.y + (h.y - e.y) * 0.45f), col, 1.5f * s);
+            }
+            const float dx = r * 0.1f;  // the handle: two rails to its end
+            const ImVec2 a0(h.x - hr * 0.62f, h.y + hr * 0.62f), a1(c.x - r * 0.78f, c.y + r * 0.78f);
+            NeonLine(d, ImVec2(a0.x - dx, a0.y - dx), ImVec2(a1.x - dx, a1.y - dx), col, 1.4f * s);
+            NeonLine(d, ImVec2(a0.x + dx, a0.y + dx), ImVec2(a1.x + dx, a1.y + dx), col, 1.4f * s);
+            NeonLine(d, ImVec2(a1.x - dx, a1.y - dx), ImVec2(a1.x + dx, a1.y + dx), col, 1.4f * s);
+            d->AddCircleFilled(ImVec2(c.x - r * 0.6f, c.y + r * 0.6f), 1.6f * s, col);
+        }
         theme::TabIcon IconOfTab(int t)
         {
             switch (t)
             {
-            case 0: return IconGraphics;
-            case 1: return IconPerformance;
-            case 2: return IconTouch;
-            case 3: return IconController;
-            case 4: return IconSound;
-            case 5: return IconSystem;
+            case kGraphics: return IconGraphics;
+            case kPerformance: return IconPerformance;
+            case kTouch: return IconTouch;
+            case kController: return IconController;
+            case kSound: return IconSound;
+            case kSystem: return IconSystem;
+            case kMods: return IconMods;
             default: return IconCredits;
             }
         }
@@ -622,6 +653,20 @@ namespace port
             SbRow(Id::Sharpening);
             SbRow(Id::AntiAliasing);
             SbRow(Id::AspectRatio);
+            {
+                // The driving cameras' field of view (Prefs::fov; game/carbon/field_of_view.cpp reads it every frame).
+                float fov = float(std::clamp(P().fov, 75, 130));
+                if (Slider(L("Campo de visión", "Field of view"), &fov, 75.0f, 130.0f, 5.0f, "%.0f%%",
+                        L("Cuánto se ve alrededor del auto con las cámaras de manejo (paragolpes, capó, persecución cerca y lejos). "
+                          "100 %: el del juego. Con más se ve más a los costados y se siente más rápido, pero el juego dibuja más "
+                          "cosas por cuadro: puede costar un poco de rendimiento. Las películas, el garaje, los menús y el HUD no "
+                          "cambian. Se suma a Llenar la pantalla. Se aplica al instante.",
+                          "How much you see around the car with the driving cameras (bumper, hood, chase near and far). 100 %: "
+                          "the game's. More shows more at the sides and feels faster, but the game draws more a frame: it may cost "
+                          "a little performance. Movies, the garage, the menus and the HUD don't change. It adds to Fill "
+                          "Screen. Applies at once.")))
+                    P().fov = int(std::lround(fov));
+            }
             HudEditorRow();
 
             Section(L("PRESENTACIÓN", "PRESENTATION"));
@@ -882,6 +927,10 @@ namespace port
                     L("El desenfoque del propio juego a alta velocidad. Se aplica al instante.",
                       "The game's own blur at speed. Applies at once."));
             }
+
+            // The GPU driver, last (as the MH ports' Graphics > Advanced): port_driver.cpp.
+            if (menu::DriverRows())
+                Leave(After::Restart);
         }
 
         // The preview: the picture alone, a bar along the bottom.
@@ -1577,9 +1626,11 @@ namespace port
                    "uses XenonRecomp (hedge-dev, MIT) and Zig (MIT; with LLVM, Apache-2.0 with LLVM exceptions), which the app "
                    "downloads the first time."));
             Note(L("Usa además FFmpeg (LGPL-2.1), SDL3 (zlib), Dear ImGui (MIT), glslang y SPIRV-Tools (BSD, Apache-2.0), "
-                   "toml++, SIMDe y o1heap (MIT), libmspack (LGPL-2.1), FSR 1 (MIT) y Roboto (Apache-2.0).",
+                   "toml++, SIMDe y o1heap (MIT), libmspack (LGPL-2.1), FSR 1 (MIT), libadrenotools (BSD-2-Clause, para un "
+                   "driver de la GPU propio) y Roboto (Apache-2.0).",
                    "It also uses FFmpeg (LGPL-2.1), SDL3 (zlib), Dear ImGui (MIT), glslang and SPIRV-Tools (BSD, Apache-2.0), "
-                   "toml++, SIMDe and o1heap (MIT), libmspack (LGPL-2.1), FSR 1 (MIT) and Roboto (Apache-2.0)."));
+                   "toml++, SIMDe and o1heap (MIT), libmspack (LGPL-2.1), FSR 1 (MIT), libadrenotools (BSD-2-Clause, for a "
+                   "GPU driver of one's own) and Roboto (Apache-2.0)."));
             if (ActionRow(L("Licencias (GPL-3.0 y terceros)", "Licences (GPL-3.0 and third parties)"), L("Leer", "Read")))
             {
                 s_licenses = true;
@@ -1630,6 +1681,7 @@ namespace port
         theme::StopGlide();
         touch::ReleaseAll();
         ResetFocusHelp();
+        mods::MenuOpened();
         TakeSnapshot();
         TakeBoot();
     }
@@ -1766,10 +1818,14 @@ namespace port
         ImGui::EndDisabled();
 
         // Tabs.
-        const float top = wa.y + 88 * s, tabW = std::clamp((wb.x - wa.x) * 0.22f, 150 * s, 250 * s), tabH = 50 * s;
-        for (int t = 0; t < kTabs; t++)
+        // (Eight tabs: lower ones where the column is short, a large interface size on a 720-high screen.)
+        const float top = wa.y + 88 * s, tabW = std::clamp((wb.x - wa.x) * 0.22f, 150 * s, 250 * s),
+                    tabH = std::max(34 * s, std::min(50 * s, (wb.y - top) / float(kTabs) - 8 * s));
+        s_tabDirty[kMods] = mods::Pending();
+        for (int slot = 0; slot < kTabs; slot++)
         {
-            ImGui::SetCursorScreenPos(ImVec2(wa.x, top + float(t) * (tabH + 8 * s)));
+            const int t = kTabOrder[slot];
+            ImGui::SetCursorScreenPos(ImVec2(wa.x, top + float(slot) * (tabH + 8 * s)));
             ImGui::BeginDisabled(s_ask || s_capture >= 0);
             if (theme::Tab(TabName(t), s_tab == t, ImVec2(tabW, tabH), IconOfTab(t)) && s_tab != t)
             {
@@ -1784,7 +1840,7 @@ namespace port
             if (s_tabDirty[t])
             {
                 // A changed tab's dot: something there waits for SAVE.
-                const ImVec2 c(wa.x + tabW - 16 * s, top + float(t) * (tabH + 8 * s) + 12 * s);
+                const ImVec2 c(wa.x + tabW - 16 * s, top + float(slot) * (tabH + 8 * s) + 12 * s);
                 d->AddCircleFilled(c, 7 * s, Alpha(pal::NEON, 0.25f), 16);
                 d->AddCircleFilled(c, 4 * s, pal::NEON_CORE, 16);
             }
@@ -1830,6 +1886,7 @@ namespace port
             case kController: TabController(); break;
             case kSound: TabSound(); break;
             case kSystem: TabSystem(); break;
+            case kMods: mods::TabRows(); break;
             default: TabAbout(); break;
             }
         ImGui::Dummy(ImVec2(1, 20 * s));

@@ -93,6 +93,25 @@ namespace vfs
         }
     }
 
+    namespace
+    {
+        DiscOverlay s_discOverlay = nullptr;
+
+        std::string Joined(const std::vector<std::string_view>& parts)
+        {
+            std::string key;
+            for (std::string_view p : parts)
+            {
+                if (!key.empty())
+                    key += '\\';
+                key += p;
+            }
+            return key;
+        }
+    }
+
+    void SetDiscOverlay(DiscOverlay overlay) { s_discOverlay = overlay; }
+
     std::optional<Resolved> Resolve(std::string_view guestPath, bool mustExist)
     {
         auto root = Root(guestPath);
@@ -126,6 +145,11 @@ namespace vfs
             start = end + 1;
         }
 
+        const bool overlay = s_discOverlay && resolved.readOnly && !parts.empty();
+        if (overlay)
+            if (auto over = s_discOverlay(Joined(parts), false))
+                return Resolved{ *over, true };
+
         std::filesystem::path current = resolved.host;
         for (size_t i = 0; i < parts.size(); i++)
         {
@@ -141,6 +165,9 @@ namespace vfs
             }
             else
             {
+                if (overlay)
+                    if (auto over = s_discOverlay(Joined(parts), true))
+                        return Resolved{ *over, true };
                 return std::nullopt;
             }
         }
