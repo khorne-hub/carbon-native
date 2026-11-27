@@ -185,6 +185,7 @@ namespace video
             VkFence inFlight = VK_NULL_HANDLE;
             VkFence acquired = VK_NULL_HANDLE;  // Android: its image's buffer free (AcquireFence)
             bool acquiredPending = false;       // `acquired` given to an acquire and not yet waited for
+            uint64_t presentSeq = 0;            // Android: the present thread's job that waits on `inFlight` (PresentFenceFree)
             VkBuffer staging = VK_NULL_HANDLE;
             VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
             void* stagingMapped = nullptr;
@@ -809,11 +810,13 @@ namespace video
         // in turns). On the Adreno vkQueuePresentKHR waits on the CPU until the picture's GPU work is done: 13 ms a
         // present with the game's frame queued ahead of it (2026-11-27), so on the main thread it held back the next
         // picture and fewer were shown than the game made (63 a second against the game's 43 and their 43 made). The
-        // thread waits for the picture's fence first and then presents, the swapchain's lock held only for that. One
-        // present is handed over at a time: the next waits for it to be done (so the frame slot's fence is never reset
-        // under it, and presents keep their order).
+        // thread waits for the picture's fence first and then presents, the swapchain's lock held only for that. Up to
+        // NFSC_PRESENT_DEPTH (1-3, 2 by default) presents are handed over, in order: with one the main thread still
+        // waited for each picture's GPU work (the composite queued behind the game's next frame), and showed no more.
+        // A frame slot's fence isn't reset before the present thread is past its wait (presentSeq).
         struct PresentJob
         {
+            uint64_t seq = 0;
             uint32_t imageIndex = 0;
             VkFence fence = VK_NULL_HANDLE;
             VkSemaphore wait = VK_NULL_HANDLE;
@@ -826,8 +829,9 @@ namespace video
         std::mutex s_swapMutex;  // the swapchain: its acquire, presents and past timings (the main and present threads)
         std::mutex s_pjMutex;
         std::condition_variable s_pjCv;
-        PresentJob s_pjJob;
-        bool s_pjPending = false;                    // a present handed over and not done (under s_pjMutex)
+        std::deque<PresentJob> s_pjJobs;             // handed over, not yet taken (under s_pjMutex)
+        int s_pjInFlight = 0;                        // handed over and not done (under s_pjMutex)
+        uint64_t s_pjSeq = 0, s_pjFenceSeq = 0;      // the last handed over; the last past its fence wait (under s_pjMutex)
         std::atomic<int> s_pjResult{ VK_SUCCESS };   // the latest present's result other than VK_SUCCESS (the main thread takes it)
         std::atomic<uint64_t> s_pjPresentNs{ 0 }, s_pjPresentMaxNs{ 0 }, s_pjFenceNs{ 0 }, s_pjCount{ 0 };
 
@@ -865,11 +869,17 @@ namespace video
                 PresentJob j;
                 {
                     std::unique_lock lock(s_pjMutex);
-                    s_pjCv.wait(lock, [] { return s_pjPending; });
-                    j = s_pjJob;
+                    s_pjCv.wait(lock, [] { return !s_pjJobs.empty(); });
+                    j = s_pjJobs.front();
+                    s_pjJobs.pop_front();
                 }
                 const int64_t t0 = NowNs();
                 vkWaitForFences(s_device, 1, &j.fence, VK_TRUE, UINT64_MAX);
+                {
+                    std::lock_guard lock(s_pjMutex);
+                    s_pjFenceSeq = j.seq;
+                }
+                s_pjCv.notify_all();
                 VkPresentInfoKHR pi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
                 pi.waitSemaphoreCount = 1;
                 pi.pWaitSemaphores = &j.wait;
@@ -912,7 +922,7 @@ namespace video
                 s_pjCount.fetch_add(1, std::memory_order_relaxed);
                 {
                     std::lock_guard lock(s_pjMutex);
-                    s_pjPending = false;
+                    s_pjInFlight--;
                 }
                 s_pjCv.notify_all();
             }
@@ -922,12 +932,22 @@ namespace video
         void DrainPresent()
         {
             std::unique_lock lock(s_pjMutex);
-            s_pjCv.wait(lock, [] { return !s_pjPending; });
+            s_pjCv.wait(lock, [] { return s_pjInFlight == 0; });
         }
 
-        // Main thread: `j` to the present thread, once the one before is done.
-        void HandOverPresent(const PresentJob& j)
+        // Main thread, before a frame slot's fence is reset: until the present thread is past its wait on it.
+        void PresentFenceFree(uint64_t seq)
         {
+            if (!seq)
+                return;
+            std::unique_lock lock(s_pjMutex);
+            s_pjCv.wait(lock, [seq] { return s_pjFenceSeq >= seq; });
+        }
+
+        // Main thread: `j` to the present thread (its seq set), once fewer than NFSC_PRESENT_DEPTH are in flight.
+        void HandOverPresent(PresentJob& j)
+        {
+            static const int depth = [] { const char* v = std::getenv("NFSC_PRESENT_DEPTH"); return v ? std::clamp(std::atoi(v), 1, 3) : 2; }();
             static const bool started = [] {
                 std::thread(PresentThread).detach();
                 fprintf(stderr, "[video] presents on a thread of their own (NFSC_PRESENT_THREAD=0: on the main thread)\n");
@@ -935,9 +955,10 @@ namespace video
             }();
             (void)started;
             std::unique_lock lock(s_pjMutex);
-            s_pjCv.wait(lock, [] { return !s_pjPending; });
-            s_pjJob = j;
-            s_pjPending = true;
+            s_pjCv.wait(lock, [] { return s_pjInFlight < depth; });
+            j.seq = ++s_pjSeq;
+            s_pjJobs.push_back(j);
+            s_pjInFlight++;
             lock.unlock();
             s_pjCv.notify_all();
         }
@@ -6690,6 +6711,10 @@ void main()
                 s_captureRequests.push_back(std::move(promise));
             return true;
         }
+#ifdef __ANDROID__
+        PresentFenceFree(f.presentSeq);
+        f.presentSeq = 0;
+#endif
         vkResetFences(s_device, 1, &f.inFlight);
 
         if (upload)
@@ -7599,6 +7624,7 @@ void main()
                     frameBetween, frameDesired, frameRefresh, uint8_t(frameMade) };
             }
             HandOverPresent(j);
+            f.presentSeq = j.seq;
             present = VkResult(s_pjResult.exchange(VK_SUCCESS, std::memory_order_relaxed));  // (an earlier present's)
         }
         else if (DrainPresent(); ownQueue)  // (one handed over before an alt turn goes first)
