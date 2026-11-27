@@ -1057,7 +1057,10 @@ namespace port
                 std::string keys = KeyName(k1);
                 if (k2 > 0)
                     keys += " / " + KeyName(k2);
-                std::string help = L("Tocá para elegir su tecla (o una segunda).", "Tap to choose its key (or a second one).");
+                // (kept: the help line reads it after the rows are drawn)
+                static std::string helps[hid::keymap::kControls];
+                std::string& help = helps[i];
+                help = L("Tocá para elegir su tecla (o una segunda).", "Tap to choose its key (or a second one).");
                 for (int code : { k1, k2 })
                     if (const char* other = KeyUsedBy(code, i))
                         help += std::string(" ") + L("Ojo: ", "Note: ") + KeyName(code) + L(" también es de ", " is also on ") + other + ".";
@@ -1510,8 +1513,16 @@ namespace port
         if (Button(pending ? L("GUARDAR##save", "SAVE##save") : L("GUARDADO##save", "SAVED##save"), ImVec2(142 * s, 50 * s), pending, pending))
             SaveChanges();
         ImGui::SetCursorScreenPos(ImVec2(wb.x - 156 * s, wa.y + 10 * s));
-        if (Button(L("CERRAR##close", "CLOSE##close"), ImVec2(156 * s, 50 * s), !pending) ||
-            (!s_ask && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight) || ImGui::IsKeyPressed(ImGuiKey_Escape))))
+        if (Button(L("CERRAR##close", "CLOSE##close"), ImVec2(156 * s, 50 * s), !pending))
+        {
+            // (CLOSE closes the menu from a page of the Controller tab too; B / Esc go back a step)
+            if (s_sub == Sub::PadMap)
+                padmap::Cancel();
+            s_sub = Sub::None;
+            s_capture = -1;
+            menu::Back();
+        }
+        else if (!s_ask && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight) || ImGui::IsKeyPressed(ImGuiKey_Escape)))
             menu::Back();
         ImGui::EndDisabled();
 
