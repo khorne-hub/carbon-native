@@ -44,10 +44,13 @@ namespace port
             LoadPrefs();  // (the device is made before port::Init)
         snprintf(s_gpu, sizeof(s_gpu), "%s", name ? name : "");
         const bool mali = std::strstr(s_gpu, "Mali") != nullptr;
-        s_lowEndChosen = P().lowEnd == 1 || (P().lowEnd == 0 && mali);
+        // (Toaster and Brick are the mode too, with more of its choices: the menu's LowEndLevel.)
+        const int level = P().lowEnd;
+        s_lowEndChosen = level == kLowEndOn || level == kLowEndToaster || level == kLowEndBrick || (level == kLowEndAuto && mali);
         s_lowEnd = s_lowEndChosen || SafeMode();
         fprintf(stderr, "[port] low-end mode %s (%s, %s)\n", s_lowEnd ? "on" : "off",
-            !s_lowEndChosen && SafeMode() ? "safe mode" : P().lowEnd == 0 ? "Auto" : "chosen", s_gpu);
+            !s_lowEndChosen && SafeMode() ? "safe mode" : level == kLowEndAuto ? "Auto" : level == kLowEndToaster ? "Toaster"
+            : level == kLowEndBrick ? "Brick" : "chosen", s_gpu);
         // (Its one-time choices are saved: not for a start that is in the low-end mode only for safe mode.)
         if (s_lowEndChosen && !P().lowEndApplied)
         {
@@ -99,6 +102,98 @@ namespace port
     }
 
     bool LowEndActive() { return s_lowEnd == 1; }
+
+    Lang PhoneLang();
+
+    Prefs DevicePrefs()
+    {
+        Prefs d;
+        const Prefs& now = P();
+        for (int i = 0; i < kPadButtons; i++)
+            d.padMap[i] = int8_t(i);
+        d.lang = PhoneLang();
+        d.profile = now.profile;
+        // (the one-time choices stay made: not again because of a reset)
+        d.lowEndApplied = now.lowEndApplied, d.lowEndLinearApplied = now.lowEndLinearApplied;
+        d.pedalButtonsApplied = now.pedalButtonsApplied, d.crewShownApplied = now.crewShownApplied;
+        d.carReflectionsConsoleApplied = now.carReflectionsConsoleApplied, d.lowEndDetailApplied = now.lowEndDetailApplied;
+        d.lowEndSmallMaliApplied = now.lowEndSmallMaliApplied, d.lowEndSmallMali2Applied = now.lowEndSmallMali2Applied;
+        // The low-end mode's own choices on this phone (NoteGpu's, made once), as it came.
+        if (LowEndChosen())
+        {
+            d.gameMotionBlur = 0;
+            d.gameWorldDetail = 1;
+            d.gameCarReflections = 2;
+            if (SmallMali())
+            {
+                d.gameCarReflections = 0;
+                d.gameRoadReflection = false;
+            }
+        }
+        return d;
+    }
+
+    namespace
+    {
+        std::filesystem::path PresetFile() { return DataDir() / "colour-presets.ini"; }
+
+        std::array<ColourPreset, kColourPresets> ReadPresets()
+        {
+            std::array<ColourPreset, kColourPresets> out{};
+            std::ifstream in(PresetFile());
+            std::string line;
+            while (in && std::getline(in, line))
+            {
+                ColourPreset p;
+                int n = 0;
+                if (std::sscanf(line.c_str(), "preset%d=%f,%f,%f,%f,%f,%f,%f", &n, &p.hue, &p.temperature, &p.tint, &p.brightness, &p.contrast,
+                        &p.saturation, &p.gamma) == 8 && n >= 1 && n <= kColourPresets)
+                {
+                    p.used = true;
+                    out[n - 1] = p;
+                }
+            }
+            return out;
+        }
+    }
+
+    ColourPreset GetColourPreset(int n)
+    {
+        if (n < 1 || n > kColourPresets)
+            return {};
+        return ReadPresets()[n - 1];
+    }
+
+    bool StoreColourPreset(int n, const ColourPreset* p)
+    {
+        if (n < 1 || n > kColourPresets)
+            return false;
+        std::array<ColourPreset, kColourPresets> all = ReadPresets();
+        all[n - 1] = p ? *p : ColourPreset{};
+        all[n - 1].used = p != nullptr;
+        std::ostringstream o;
+        o << "# nfsc-android: the colour presets of Settings > Graphics > Colour (hue, temperature, tint, brightness, contrast, "
+             "saturation, gamma)\n";
+        for (int i = 0; i < kColourPresets; i++)
+            if (all[i].used)
+            {
+                char b[192];
+                snprintf(b, sizeof(b), "preset%d=%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n", i + 1, all[i].hue, all[i].temperature, all[i].tint,
+                    all[i].brightness, all[i].contrast, all[i].saturation, all[i].gamma);
+                o << b;
+            }
+        std::error_code ec;
+        std::filesystem::create_directories(DataDir(), ec);
+        const std::filesystem::path tmp = PresetFile().string() + ".tmp";
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (!(out << o.str()))
+                return false;
+        }
+        std::filesystem::rename(tmp, PresetFile(), ec);
+        fprintf(stderr, "[port] colour preset %d %s%s\n", n, p ? "saved" : "emptied", ec ? " (not written)" : "");
+        return !ec;
+    }
 
     // Two cores or fewer of the small Bifrost GPUs (the Moto g06's Mali-G52 MC2).
     bool SmallMali()
@@ -328,6 +423,8 @@ namespace port
             else if (k == "saturation") p.saturation = f;
             else if (k == "gamma") p.gamma = f;
             else if (k == "temperature") p.temperature = f;
+            else if (k == "hue") p.hue = f;
+            else if (k == "tint") p.tint = f;
             else if (k == "sharp_pixels") p.sharpPixels = i != 0;
             else if (k == "ps1") p.ps1 = i != 0;
             else if (k == "ps1_lines") p.ps1Lines = i;
@@ -337,11 +434,13 @@ namespace port
             else if (k == "ps1_wobble") p.ps1Wobble = i != 0;
             else if (k == "ps1_affine") p.ps1Affine = i != 0;
             else if (k == "fov") p.fov = std::clamp(i, 75, 130);
-            else if (k == "game_shadows") p.gameShadows = i;
+            // (game_shadows, game_bloom, game_particles, from before 2026-11-27: rows that only saved a choice; their values
+            // meant other things and are ignored)
             else if (k == "game_reflections") p.gameReflections = i;
             else if (k == "game_motion_blur") p.gameMotionBlur = i;
-            else if (k == "game_bloom") p.gameBloom = i;
-            else if (k == "game_particles") p.gameParticles = i;
+            else if (k == "game_shadows_on") p.gameShadows = i != 0;
+            else if (k == "game_bloom_on") p.gameBloom = i != 0;
+            else if (k == "game_particles_on") p.gameParticles = i != 0;
             else if (k == "game_world_detail") p.gameWorldDetail = i;
             else if (k == "game_car_reflections") p.gameCarReflections = i;
             else if (k == "game_car_reflections_console") p.gameCarReflectionsConsole = i != 0;
@@ -404,10 +503,11 @@ namespace port
           << "\ndrag_camera=" << p.dragCamera << "\ncamera_speed=" << p.cameraSpeed << "\ncamera_invert=" << p.cameraInvert << "\ncrew_shown_applied=" << p.crewShownApplied << "\nprofile=" << p.profile
           << "\nlog_cap_mb=" << p.logCapMb << "\nlogs_kept=" << p.logsKept << "\ncheck_updates=" << p.checkUpdates << "\nrec_audio=" << p.recAudio << "\nui_scale=" << p.uiScale << "\ngpu_driver=" << p.gpuDriver
           << "\nlook_preset=" << p.lookPreset << "\ncontrast=" << p.contrast << "\nsaturation=" << p.saturation << "\ngamma=" << p.gamma
-          << "\ntemperature=" << p.temperature << "\nsharp_pixels=" << p.sharpPixels << "\nps1=" << p.ps1 << "\nps1_lines=" << p.ps1Lines
+          << "\ntemperature=" << p.temperature << "\nhue=" << p.hue << "\ntint=" << p.tint << "\nsharp_pixels=" << p.sharpPixels << "\nps1=" << p.ps1 << "\nps1_lines=" << p.ps1Lines
           << "\nps1_bits=" << p.ps1Bits << "\nps1_dither=" << p.ps1Dither << "\nps1_scan=" << p.ps1Scan << "\nps1_wobble=" << p.ps1Wobble
-          << "\nps1_affine=" << p.ps1Affine << "\nfov=" << p.fov << "\ngame_shadows=" << p.gameShadows << "\ngame_reflections=" << p.gameReflections
-          << "\ngame_motion_blur=" << p.gameMotionBlur << "\ngame_bloom=" << p.gameBloom << "\ngame_particles=" << p.gameParticles
+          << "\nps1_affine=" << p.ps1Affine << "\nfov=" << p.fov << "\ngame_reflections=" << p.gameReflections
+          << "\ngame_motion_blur=" << p.gameMotionBlur << "\ngame_shadows_on=" << p.gameShadows << "\ngame_bloom_on=" << p.gameBloom
+          << "\ngame_particles_on=" << p.gameParticles
           << "\ngame_world_detail=" << p.gameWorldDetail << "\ngame_car_reflections=" << p.gameCarReflections
           << "\ngame_car_reflections_console=" << p.gameCarReflectionsConsole << "\ncar_reflections_console_applied=" << p.carReflectionsConsoleApplied
           << "\ngame_road_reflection=" << p.gameRoadReflection

@@ -28,7 +28,9 @@ namespace port
         bool sustained = false;     // Android's sustained performance mode (steady clocks, cooler)
         bool keepOn = true;         // the screen stays on while the app is in front
         bool fpsCounter = false;
-        // Low-end mode: 0 Auto (on with a Mali GPU), 1 on, 2 off (LowEndActive). At the next start.
+        // Low-end mode: 0 Auto (on with a Mali GPU), 1 on, 2 off, 3 Toaster, 4 Brick (LowEndActive: at the next start).
+        // Toaster and Brick also set the frame rate, the 3D resolution and the effects when chosen (the menu's
+        // LowEndLevel); Brick's smaller textures follow the level at once (BrickTextures).
         int lowEnd = 0;
         bool lowEndApplied = false; // its one-time choices (the game's motion blur off) made
         bool lowEndLinearApplied = false; // its later one-time choice (bilinear scaling to the screen) made
@@ -87,6 +89,8 @@ namespace port
         float saturation = 1.0f;    // 0..2
         float gamma = 1.0f;         // 0.6..1.6 (above 1: lighter mid-tones)
         float temperature = 0.0f;   // -1 cool .. +1 warm
+        float hue = 0.0f;           // degrees round the colour wheel, -180..180
+        float tint = 0.0f;          // -1 green .. +1 magenta
         bool sharpPixels = false;   // Filter: each of the picture's pixels a crisp square
         bool ps1 = false;           // the PS1 mode
         int ps1Lines = 240;         // its grid's rows
@@ -102,9 +106,12 @@ namespace port
         // The game's own options: indexes into the menu's lists. Connected with the game's code
         // (game/carbon/graphics_options.cpp, applied at once): the motion blur, the world's detail (the smallest
         // object the main view still draws), the cars' reflection cube (faces drawn a frame), the road's
-        // reflection. Not yet: shadows, bloom, particles (chosen and saved only). The rear-view mirror is always off
-        // (graphics_options.cpp; the owner's call of 2026-11-25): no setting.
-        int gameShadows = 2, gameReflections = 2, gameMotionBlur = 1, gameBloom = 1, gameParticles = 2;
+        // reflection, the shadows (the cars' and the world's models'), the bloom, the particles. The rear-view mirror
+        // is always off (graphics_options.cpp; the owner's call of 2026-11-25): no setting.
+        int gameReflections = 2, gameMotionBlur = 1;
+        // (game_shadows_on= etc.: the old game_shadows/game_bloom/game_particles of the rows that only saved a choice
+        // are ignored, their values meant something else.)
+        bool gameShadows = true, gameBloom = true, gameParticles = true;
         int gameWorldDetail = 3;      // 0 very low, 1 low, 2 medium, 3 the game's (kWorldDetailPixels)
         int gameCarReflections = 3;   // -1 off (no cube; nfsc-cubo), 0 a face every 2 frames, 1 a face a frame, 2 two faces a frame, 3 all six (the game's)
         // Original reflections as on the console (nfsc-gpu4, the owner's call of 2026-11-25: on by default): at 45+
@@ -137,6 +144,25 @@ namespace port
     // The world's detail: the main view's smallest object, in pixels (eView::PixelMinSize; the game's is 12).
     constexpr int kWorldDetailPixels[4] = { 64, 40, 24, 0 };
     bool LowEndActive();
+    // The low-end mode's levels (Prefs::lowEnd).
+    constexpr int kLowEndAuto = 0, kLowEndOn = 1, kLowEndOff = 2, kLowEndToaster = 3, kLowEndBrick = 4;
+    // Brick chosen (Prefs::lowEnd, live: the menu's draft too): the 3D world's textures from their mip 2, a sixteenth of
+    // their size, sampled nearest (gpu/renderer.cpp).
+    inline bool BrickTextures();
+    // What the options are as this phone comes (Prefs{} and the low-end mode's one-time choices made here): the menu's
+    // Reset puts a page's or a section's back to these.
+    Prefs DevicePrefs();
+    // The three colour presets a player saves (Graphics > Colour), in colour-presets.ini beside nfsc-port.ini, written at
+    // once (not with the menu's SAVE). Brightness is the runtime's (settings Brightness).
+    struct ColourPreset
+    {
+        bool used = false;
+        float hue = 0, temperature = 0, tint = 0, brightness = 0, contrast = 1, saturation = 1, gamma = 1;  // (brightness: -5..5)
+        bool operator==(const ColourPreset&) const = default;
+    };
+    constexpr int kColourPresets = 3;
+    ColourPreset GetColourPreset(int n);                   // 1..3
+    bool StoreColourPreset(int n, const ColourPreset* p);  // nullptr: empty it
     // A Mali-G52/G51/G31 of one or two cores (the Moto g06's G52 MC2): the low-end mode's smallest GPUs.
     bool SmallMali();
     // The low-end mode on by the player's choice or Auto (not only for a safe-mode start): its one-time choices,
@@ -168,4 +194,5 @@ namespace port
 
     // Our text, in the language chosen: L("Spanish", "English").
     inline const char* L(const char* es, const char* en) { return P().lang == Lang::Es ? es : en; }
+    inline bool BrickTextures() { return P().lowEnd == kLowEndBrick; }
 }

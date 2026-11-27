@@ -115,7 +115,9 @@ namespace port::theme
         bool Held(bool active) { return active && (!Track().on || (Clean() && !Track().touch)); }
         // Focused, and lit for it: by a controller or the keys, not by a finger (ImGui focuses what a finger presses,
         // so the row a slide set off on lit up as the list scrolled).
-        bool Lit(bool focused) { return focused && !Finger(); }
+        // (Finger first, every time: it also hides ImGui's nav cursor, and must run each frame a row is drawn - with no
+        // row focused, after a slide had scrolled the list, it wasn't, and the cursor's frame round the list stayed.)
+        bool Lit(bool focused) { return !Finger() && focused; }
         // Lit: focused as above, held as above, or under a mouse (a finger has no hover: the row it scrolled by and let
         // go over isn't lit).
         bool Hot(bool hovered, bool focused, bool active)
