@@ -105,4 +105,6 @@ namespace port::theme
     // ui.cpp's toast and performance overlay, drawn our way.
     void DrawToast(const char* text);
     void DrawPerfHud(const float* frameMs, int count, float averageMs, float worstMs, float cpuMs, float gpuMs, float draws);
+    // Its plate at size 1, in points (the controls' editor moves and sizes it: touch::CounterPlace).
+    constexpr float kPerfHudW = 236.0f, kPerfHudH = 112.0f;
 }

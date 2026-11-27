@@ -4,6 +4,7 @@
 #include "port_theme.h"
 #include "port_jni.h"
 #include "port_settings.h"
+#include "port_adpf.h"
 #include "port_touch.h"
 
 #include <SDL3/SDL.h>
@@ -1287,7 +1288,7 @@ namespace port::theme
         k = std::clamp(k, 0.3f, 3.0f);
         const float s = S() * k;
         ImDrawList* d = ImGui::GetForegroundDrawList();
-        const ImVec2 b(a.x + 236 * s, a.y + 96 * s);
+        const ImVec2 b(a.x + kPerfHudW * s, a.y + kPerfHudH * s);
         Plate(d, a, b, 9 * s, false, 0.82f);
         const float fps = averageMs > 0 ? 1000.0f / averageMs : 0.0f;
         const ImU32 col = fps >= 55.0f ? NEON : fps >= 28.0f ? AMBER : WARM;
@@ -1300,7 +1301,10 @@ namespace port::theme
         Hud(d, ImVec2(nx, a.y + 26 * s), 13 * k, TEXT, buf, 0.0f, 0.06f);
         snprintf(buf, sizeof(buf), "%s %.1f", L("PEOR", "WORST"), worstMs);
         Hud(d, ImVec2(a.x + 150 * s, a.y + 10 * s), 12 * k, TEXT_DIM, buf, 0.0f, 0.08f);
-        // The battery's temperature, read every 2 s (a JNI call): warm from 42 C.
+        // The phone's heat, as our MH ports' counter shows it: the battery's temperature (read every 2 s, a JNI call)
+        // and Android's thermal status in a word (port_adpf's, read by its thread every 2 s; nothing when unknown).
+        // Amber from 42 C, light or the headroom at 0.85; warm from 45 C, moderate or the headroom at 1 (the phone
+        // slows itself down).
         static float tempC = -1.0f;
         static double tempAt = -10.0;
         if (ImGui::GetTime() - tempAt > 2.0)
@@ -1308,10 +1312,28 @@ namespace port::theme
             tempAt = ImGui::GetTime();
             tempC = jni::BatteryTemperature();
         }
-        if (tempC > 0.0f)
         {
-            snprintf(buf, sizeof(buf), "%.1f\xC2\xB0" "C", tempC);
-            Hud(d, ImVec2(a.x + 176 * s, a.y + 78 * s), 12 * k, tempC >= 42.0f ? WARM : TEXT_DIM, buf, 0.0f, 0.06f);
+            const int st = adpf::ThermalStatus();
+            const float room = adpf::ThermalHeadroom();
+            const bool hot = st >= 2 || room >= 1.0f || tempC >= 45.0f, warm = st == 1 || room >= 0.85f || tempC >= 42.0f;
+            float x = a.x + 12 * s;
+            const float y = a.y + 94 * s;
+            if (tempC > 0.0f)
+            {
+                snprintf(buf, sizeof(buf), "%.1f\xC2\xB0" "C", tempC);
+                Hud(d, ImVec2(x, y), 12 * k, hot ? WARM : warm ? AMBER : TEXT, buf, 0.0f, 0.06f);
+                x += HudExtent(12 * k, buf, 0.06f).x + 12 * s;
+            }
+            if (st >= 0 && st <= 6)
+            {
+                static const char* const kStatusEs[7] = { "NORMAL", "LEVE", "MODERADO", "GRAVE", "CR\xC3\x8DTICO", "EMERGENCIA", "APAGANDO" };
+                static const char* const kStatusEn[7] = { "NORMAL", "LIGHT", "MODERATE", "SEVERE", "CRITICAL", "EMERGENCY", "SHUTDOWN" };
+                const char* label = L("T\xC3\x89RMICO", "THERMAL");
+                Hud(d, ImVec2(x, y), 12 * k, TEXT_DIM, label, 0.0f, 0.08f);
+                x += HudExtent(12 * k, label, 0.08f).x + 5 * s;
+                Hud(d, ImVec2(x, y), 12 * k, st >= 2 ? WARM : st == 1 ? AMBER : TEXT_DIM, P().lang == Lang::Es ? kStatusEs[st] : kStatusEn[st],
+                    st >= 1 ? 0.4f : 0.0f, 0.08f);
+            }
         }
         snprintf(buf, sizeof(buf), "CPU %.1f  GPU %.1f", cpuMs, gpuMs);
         Hud(d, ImVec2(a.x + 12 * s, a.y + 78 * s), 12 * k, TEXT_DIM, buf, 0.0f, 0.06f);

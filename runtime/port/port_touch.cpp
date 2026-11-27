@@ -375,8 +375,8 @@ namespace port::touch
         // doesn't fit between them) the row's next place, 0.73, over the race's time and position (lower on 4:3,
         // 0.18-0.25 of the height) and left of the controller-style menus' RB.
         ImVec2 GearSpot() { return ImVec2((W() < 1.6f * H() ? 0.73f : kGearX) * W(), kGearY * H()); }
-        // The FPS counter's plate at its size (theme::DrawPerfHud's, 236 x 96 points at size 1), in pixels.
-        ImVec2 CounterSize(const Control& c) { return ImVec2(236.0f * S() * c.size, 96.0f * S() * c.size); }
+        // The FPS counter's plate at its size (theme::DrawPerfHud's), in pixels.
+        ImVec2 CounterSize(const Control& c) { return ImVec2(kPerfHudW * S() * c.size, kPerfHudH * S() * c.size); }
         // A control's centre, in pixels.
         ImVec2 Centre(const Control& c)
         {
