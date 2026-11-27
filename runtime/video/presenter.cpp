@@ -1501,6 +1501,15 @@ namespace video
             // present times (two a step with Smooth Motion) beside the one on
             // screen; with 3 the acquire blocked the main thread a refresh.
             info.minImageCount = std::max(caps.minImageCount, s_androidTiming ? 4u : 2u);
+#ifdef SB_GAME_CARBON
+            // Made pictures (90/120, or 30 with frame generation; the hold of Frame Rate 30) put a picture a refresh
+            // in the compositor's queue up to ~80 ms ahead: 6. Measured on the Anbernic at 30 with frame generation:
+            // with 4 the main thread waited 11.4 ms a frame for an image and 97 % of the game's pictures found a newer
+            // one already waiting; with 6, 0.4 ms and 1 %. (60 and no cap: 4, as before.)
+            if (s_androidTiming)
+                if (const int target = port::PeekTargetFps(); target > 60 || target == 30 || target < 0)
+                    info.minImageCount = std::max(info.minImageCount, 6u);
+#endif
             // NFSC_SWAP_IMAGES=<n> (measurements): that many (the main thread's wait for one: the [ritmo] line).
             if (const char* v = std::getenv("NFSC_SWAP_IMAGES"); v && std::atoi(v) >= 2)
                 info.minImageCount = std::max(caps.minImageCount, uint32_t(std::atoi(v)));
