@@ -18,12 +18,16 @@ set(BUILD_SHARED_LIBS ON)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/libadrenotools adrenotools)
 unset(BUILD_SHARED_LIBS)
 set(NFSC_JNILIBS ${CMAKE_CURRENT_SOURCE_DIR}/../app/src/main/jniLibs/arm64-v8a CACHE PATH "The app's jniLibs for arm64-v8a")
+set(nfsc_driver_copies)
 foreach(lib adrenotools hook_impl main_hook)
   target_link_options(${lib} PRIVATE -Wl,-z,max-page-size=16384)
-  add_custom_command(TARGET ${lib} POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E make_directory ${NFSC_JNILIBS}
-    COMMAND ${CMAKE_STRIP} --strip-unneeded -o ${NFSC_JNILIBS}/lib${lib}.so $<TARGET_FILE:${lib}>
-    VERBATIM)
+  list(APPEND nfsc_driver_copies COMMAND ${CMAKE_STRIP} --strip-unneeded -o ${NFSC_JNILIBS}/lib${lib}.so $<TARGET_FILE:${lib}>)
 endforeach()
+add_custom_target(nfsc_driver_jnilibs ALL
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${NFSC_JNILIBS}
+  ${nfsc_driver_copies}
+  DEPENDS adrenotools hook_impl main_hook
+  COMMENT "libadrenotools.so, libhook_impl.so, libmain_hook.so -> ${NFSC_JNILIBS}"
+  VERBATIM)
 # (file_redirect_hook and gsl_alloc_hook serve the Adreno-only features, never asked for here: not built.)
 set_target_properties(file_redirect_hook gsl_alloc_hook PROPERTIES EXCLUDE_FROM_ALL ON)
