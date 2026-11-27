@@ -135,14 +135,15 @@ namespace port::mods
         ModInfo ScanMod(const std::string& name)
         {
             ModInfo m;
-            std::error_code ec;
+            std::error_code ec, one;
             const fs::path root = ModRoot(name);
             for (auto it = fs::recursive_directory_iterator(root, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
             {
-                if (!it->is_regular_file(ec))
+                if (!it->is_regular_file(one))
                     continue;
-                std::string key = Upper(fs::relative(it->path(), root, ec).generic_string());
-                m.bytes += it->file_size(ec);
+                std::string key = Upper(fs::relative(it->path(), root, one).generic_string());
+                const auto bytes = it->file_size(one);
+                m.bytes += one ? 0 : bytes;
                 if (key == "NFS\\ZDIR.BIN")
                     m.index = true;
                 m.keys.push_back(std::move(key));
@@ -1055,12 +1056,13 @@ namespace port::mods
                 continue;
             const fs::path root = ModRoot(r.name);
             int n = 0;
-            for (auto it = fs::recursive_directory_iterator(root, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
+            std::error_code walk, one;
+            for (auto it = fs::recursive_directory_iterator(root, walk); !walk && it != fs::recursive_directory_iterator(); it.increment(walk))
             {
-                const std::string key = Upper(fs::relative(it->path(), root, ec).generic_string());
-                if (it->is_directory(ec))
+                const std::string key = Upper(fs::relative(it->path(), root, one).generic_string());
+                if (it->is_directory(one))
                     s_ov.dirs[key] = it->path();
-                else if (it->is_regular_file(ec))
+                else if (it->is_regular_file(one))
                 {
                     s_ov.files[key] = it->path();
                     n++;
