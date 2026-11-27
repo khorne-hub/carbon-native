@@ -103,6 +103,13 @@ namespace port
 
         const char* Es(const char* en);  // (the runtime's labels in Spanish, below)
 
+        // Redrawn in-between pictures at 90/120 waiting for Smooth Motion, which starts with the game: until the next
+        // start they are generated ones (nfsc-ritmo, video/presenter.cpp). Generated ones need no restart.
+        bool RedrawnWaits()
+        {
+            return P().fps > 60 && !FrameGenWanted() && RestartWaits(Id::SmoothMotion);
+        }
+
         // The options changed (saved or not) that take effect only at the next start, by their names in the menu.
         std::vector<std::string> RestartChanges()
         {
@@ -112,8 +119,8 @@ namespace port
             if (P().lowEnd != s_boot.lowEnd)
                 out.push_back(L("Modo gama baja", "Low-end mode"));
             // (Target FPS above 60 or back: Smooth Motion is set up at the start, game/carbon/hfr.cpp)
-            if (RestartWaits(Id::SmoothMotion))
-                out.push_back(L("FPS objetivo (90/120)", "Target FPS (90/120)"));
+            if (RedrawnWaits())
+                out.push_back(L("Cuadros intermedios recalculados", "Redrawn in-between pictures"));
             for (size_t i = 0; i < settings::kCount; i++)
             {
                 const settings::Option& o = settings::Info(Id(i));
@@ -639,11 +646,11 @@ namespace port
                 static std::string help;
                 help = std::string(L("Cuántos cuadros por segundo muestra el juego. Auto: se adapta al calor (60, o 30 si el teléfono se "
                                      "calienta). 90/120: fijos, el juego sigue en 60 pasos por segundo (misma física y tiempos) y dibuja un "
-                                     "cuadro intermedio entre cada dos (desde el próximo arranque); no baja solo a 60 aunque el teléfono se "
+                                     "cuadro intermedio entre cada dos (los recalculados, desde el próximo arranque); no baja solo a 60 aunque el teléfono se "
                                      "caliente: si no llega, se ve menos parejo. Sin tope: sin sincronía vertical. Pantalla: ",
                                      "How many pictures a second the game shows. Auto: adapts to the heat (60, or 30 when the phone gets "
                                      "hot). 90/120: fixed, the game still runs 60 steps a second (the same physics and timing) and draws a "
-                                     "picture between each two (from the next start); it doesn't drop to 60 by itself even when the phone gets "
+                                     "picture between each two (redrawn ones from the next start); it doesn't drop to 60 by itself even when the phone gets "
                                      "hot: if the phone can't keep up, it looks less even. No cap: no V-Sync. Display: ")) +
                     jni::RefreshRates() + " Hz.";
                 if (Choice(L("FPS objetivo", "Target FPS"), &cur, names, count, help.c_str()))
@@ -651,9 +658,6 @@ namespace port
                     P().fps = values[cur];
                     fps::Apply();
                 }
-                // (90/120 or back to 60 or less: Smooth Motion from the next start)
-                if (high && (P().fps > 60 || RestartWaits(Id::SmoothMotion)))
-                    RestartMark(L("FPS objetivo", "Target FPS"), RestartWaits(Id::SmoothMotion));
                 // 90/120: how the in-between pictures are made (video/frame_gen.h or Smooth Motion). Live.
                 if (P().fps > 60)
                 {
@@ -679,6 +683,8 @@ namespace port
                                 "more frame; they start with the game (if it started at 60, from the next start; generated ones until "
                                 "then).")))
                         P().frameGen = k == 0 ? 1 : 2;
+                    if (k == 1)  // (redrawn: Smooth Motion, from the next start when the game started without it)
+                        RestartMark(L("Cuadros intermedios", "In-between pictures"), RedrawnWaits());
                 }
                 // Steady frame rate (the MH ports'). Live (at 90/120 redrawn: from the next start).
                 if (P().fps == 60 || P().fps > 60)
