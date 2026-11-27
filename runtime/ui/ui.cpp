@@ -1211,9 +1211,24 @@ namespace ui
         if (!s_frameBuilt)
             return;
         s_frameBuilt = false;
-        // Font uploads submit and wait on the shared queue.
+        // Font uploads (a texture made or updated: new glyphs, a new size) submit and wait on the shared queue, so
+        // they take its lock; the rest only records into `cmd` and doesn't (the lock held through every frame's UI
+        // kept the command processor's submits waiting meanwhile).
+        ImDrawData* data = ImGui::GetDrawData();
+        bool uploads = false;
+        if (data->Textures)
+            for (ImTextureData* tex : *data->Textures)
+                uploads |= tex->Status == ImTextureStatus_WantCreate || tex->Status == ImTextureStatus_WantUpdates;
+        if (!uploads)
+        {
+            ImGui_ImplVulkan_RenderDrawData(data, cmd);
+            return;
+        }
+        static uint32_t s_uploads = 0;
+        if (++s_uploads <= 8 || s_uploads % 50 == 0)
+            fprintf(stderr, "[ui] font texture upload %u (it waits for the GPU's queue)\n", s_uploads);
         std::lock_guard lock(*s_target.queueMutex);
-        ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cmd);
+        ImGui_ImplVulkan_RenderDrawData(data, cmd);
     }
 
     void SetModal(std::function<void()> draw)

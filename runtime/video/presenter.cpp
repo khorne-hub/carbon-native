@@ -88,6 +88,13 @@ namespace video
         VkDevice s_device = VK_NULL_HANDLE;
         uint32_t s_queueFamily = 0;
         VkQueue s_queue = VK_NULL_HANDLE;
+#ifdef __ANDROID__
+        // A second queue of the same family, for vkQueuePresentKHR alone (its own lock), so a present the driver holds
+        // doesn't hold the shared queue's lock and with it the command processor's submits. NFSC_PRESENT_QUEUE=0
+        // presents on the shared queue under its lock as before; =alt:<s> in turns (measurements). Null: one queue only.
+        VkQueue s_presentQueue = VK_NULL_HANDLE;
+        std::mutex s_presentQueueMutex;  // its present and WaitIdle's wait (another thread's)
+#endif
 
         VkSwapchainKHR s_swapchain = VK_NULL_HANDLE;
         VkFormat s_swapFormat = VK_FORMAT_B8G8R8A8_UNORM;
@@ -176,6 +183,9 @@ namespace video
             VkCommandBuffer cmd = VK_NULL_HANDLE;
             VkSemaphore imageAvailable = VK_NULL_HANDLE;
             VkFence inFlight = VK_NULL_HANDLE;
+            VkFence acquired = VK_NULL_HANDLE;  // Android: its image's buffer free (AcquireFence)
+            bool acquiredPending = false;       // `acquired` given to an acquire and not yet waited for
+            uint64_t presentSeq = 0;            // Android: the present thread's job that waits on `inFlight` (PresentFenceFree)
             VkBuffer staging = VK_NULL_HANDLE;
             VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
             void* stagingMapped = nullptr;
@@ -260,6 +270,41 @@ namespace video
         // vblank it was handed over in: with the real picture of its step
         // handed over in the same vblank, that would be after it.
         uint64_t s_submitSeq = 0, s_pendingSeq = 0, s_betweenSeq = 0;
+#ifdef __ANDROID__
+        // NFSC_FRONT_WAIT=1 (alt:<s> in turns): the command processor, having handed over a game picture, waits (up to a
+        // vblank) for the main thread's submit of what it makes of it, so that work goes to the GPU before the game's
+        // next frame instead of behind it (with presents no longer holding the queue's lock the game's frames filled the
+        // GPU's queue and the pictures shown fell behind). The picture's seq taken and submitted (under s_frontWaitMutex).
+        std::mutex s_frontWaitMutex;
+        std::condition_variable s_frontWaitCv;
+        uint64_t s_frontSubmittedSeq = 0;
+        std::atomic<bool> s_ownQueueNow{ false };  // the main thread's last present was on the present queue (from its thread)
+        std::atomic<uint64_t> s_frontWaitNs{ 0 }, s_frontWaits{ 0 }, s_frontWaitTimeouts{ 0 };
+        bool FrontWaitOn()
+        {
+            static double alt = 0.0;
+            static const bool on = [] {
+                const char* v = std::getenv("NFSC_FRONT_WAIT");
+                if (v && std::strncmp(v, "alt:", 4) == 0)
+                {
+                    alt = std::max(2.0, std::atof(v + 4));
+                    return true;
+                }
+                return v ? v[0] == '1' : true;
+            }();
+            if (alt <= 0.0)
+                return on && s_presentQueue && s_ownQueueNow.load(std::memory_order_relaxed);
+            static const auto start = std::chrono::steady_clock::now();
+            static int last = -1;
+            const bool now = int64_t(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() / alt) % 2 == 0;
+            if (int(now) != last)
+            {
+                last = int(now);
+                fprintf(stderr, "[ritmo] the game waits for its picture's submit: %s (NFSC_FRONT_WAIT alt)\n", now ? "on" : "off");
+            }
+            return now;
+        }
+#endif
 #if !defined(__APPLE__)
         int64_t s_lastRealAt = 0;
 #endif
@@ -464,8 +509,17 @@ namespace video
         // shared queue, wait on it under the queue mutex.
         void WaitIdle()
         {
-            std::lock_guard lock(s_queueMutex);
-            vkQueueWaitIdle(s_queue);
+            {
+                std::lock_guard lock(s_queueMutex);
+                vkQueueWaitIdle(s_queue);
+            }
+#ifdef __ANDROID__
+            if (s_presentQueue)
+            {
+                std::lock_guard lock(s_presentQueueMutex);
+                vkQueueWaitIdle(s_presentQueue);
+            }
+#endif
         }
 
         bool Check(VkResult r, const char* what)
@@ -686,6 +740,13 @@ namespace video
             double fenceMs = 0, acquireMs = 0, fenceMax = 0, acquireMax = 0;
             uint64_t frames = 0;
             uint64_t sooner = 0;  // NFSC_LATE_SOONER: game frames a vblank or more after the last shown a refresh sooner
+            // The main thread's frame submit: waiting for the shared queue's lock, in vkQueueSubmit, in
+            // vkQueuePresentKHR (sums and the longest, ms), and the presents made on the present queue.
+            double qLockMs = 0, qLockMax = 0, qSubmitMs = 0, qSubmitMax = 0, qPresentMs = 0, qPresentMax = 0;
+            uint64_t qOwn = 0;
+            double qReleaseMs = 0, qReleaseMax = 0;  // the CPU's wait for the image's buffer (AcquireFence)
+            uint64_t qReleases = 0;
+            uint64_t qThreaded = 0;  // presents handed to the present thread (the main thread's "present": the hand-over)
         } s_ritmo;
         int64_t s_heldLastAt = 0;  // the last held game frame's present time (NFSC_LATE_SOONER)
 #endif
@@ -723,6 +784,219 @@ namespace video
                 fprintf(stderr, "[ritmo] late game frames a refresh sooner: %s (NFSC_LATE_SOONER alt)\n", now ? "on" : "off");
             }
             return now;
+        }
+
+        // An acquire with a fence too, waited for on the CPU before the frame's submit takes the queue's lock:
+        // NFSC_ACQUIRE_FENCE=0 off (the submit's semaphore wait alone, as before), alt:<s> in turns.
+        bool AcquireFence()
+        {
+            static double alt = 0.0;
+            static const bool on = [] {
+                const char* v = std::getenv("NFSC_ACQUIRE_FENCE");
+                if (v && std::strncmp(v, "alt:", 4) == 0)
+                {
+                    alt = std::max(2.0, std::atof(v + 4));
+                    return true;
+                }
+                return v ? v[0] != '0' : s_presentQueue != VK_NULL_HANDLE;  // (by default with the present queue)
+            }();
+            if (alt <= 0.0)
+                return on;
+            static const int64_t start = NowNs();
+            static int last = -1;
+            const bool now = int64_t(double(NowNs() - start) / (alt * 1e9)) % 2 == 0;
+            if (int(now) != last)
+            {
+                last = int(now);
+                fprintf(stderr, "[ritmo] the image's buffer waited for before the queue's lock: %s (NFSC_ACQUIRE_FENCE alt)\n", now ? "on" : "off");
+            }
+            return now;
+        }
+
+        // The present on the present queue (s_presentQueue, outside the shared queue's lock), when there is one:
+        // NFSC_PRESENT_QUEUE=0 never (not even made), alt:<s> in turns of that many seconds (measurements).
+        bool PresentOnOwnQueue()
+        {
+            if (!s_presentQueue)
+                return false;
+            static double alt = 0.0;
+            static const bool on = [] {
+                const char* v = std::getenv("NFSC_PRESENT_QUEUE");
+                if (v && std::strncmp(v, "alt:", 4) == 0)
+                {
+                    alt = std::max(2.0, std::atof(v + 4));
+                    return true;
+                }
+                return !(v && v[0] == '0');
+            }();
+            if (alt <= 0.0)
+                return on;
+            static const int64_t start = NowNs();
+            static int last = -1;
+            const bool now = int64_t(double(NowNs() - start) / (alt * 1e9)) % 2 == 0;
+            if (int(now) != last)
+            {
+                last = int(now);
+                fprintf(stderr, "[ritmo] presents on %s (NFSC_PRESENT_QUEUE alt)\n", now ? "their own queue" : "the shared queue");
+            }
+            return now;
+        }
+
+        // The present on a thread of its own, on the present queue (NFSC_PRESENT_THREAD=0: on the main thread; alt:<s>
+        // in turns). On the Adreno vkQueuePresentKHR waits on the CPU until the picture's GPU work is done: 13 ms a
+        // present with the game's frame queued ahead of it (2026-11-27), so on the main thread it held back the next
+        // picture and fewer were shown than the game made (63 a second against the game's 43 and their 43 made). The
+        // thread waits for the picture's fence first and then presents, the swapchain's lock held only for that. Up to
+        // NFSC_PRESENT_DEPTH (1-3, 2 by default) presents are handed over, in order: with one the main thread still
+        // waited for each picture's GPU work (the composite queued behind the game's next frame), and showed no more.
+        // A frame slot's fence isn't reset before the present thread is past its wait (presentSeq).
+        struct PresentJob
+        {
+            uint64_t seq = 0;
+            uint32_t imageIndex = 0;
+            VkFence fence = VK_NULL_HANDLE;
+            VkSemaphore wait = VK_NULL_HANDLE;
+            VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+            bool timed = false;          // VK_GOOGLE_display_timing: its id and desired time
+            uint32_t timingId = 0;
+            uint64_t desired = 0;
+            PresentTiming timing{};      // for s_timings, `presented` set at the present
+        };
+        std::mutex s_swapMutex;  // the swapchain: its acquire, presents and past timings (the main and present threads)
+        std::mutex s_pjMutex;
+        std::condition_variable s_pjCv;
+        std::deque<PresentJob> s_pjJobs;             // handed over, not yet taken (under s_pjMutex)
+        int s_pjInFlight = 0;                        // handed over and not done (under s_pjMutex)
+        uint64_t s_pjSeq = 0, s_pjFenceSeq = 0;      // the last handed over; the last past its fence wait (under s_pjMutex)
+        std::atomic<int> s_pjResult{ VK_SUCCESS };   // the latest present's result other than VK_SUCCESS (the main thread takes it)
+        std::atomic<uint64_t> s_pjPresentNs{ 0 }, s_pjPresentMaxNs{ 0 }, s_pjFenceNs{ 0 }, s_pjCount{ 0 };
+
+        bool PresentOnThread()
+        {
+            if (!s_presentQueue || s_presentTiming)
+                return false;
+            static double alt = 0.0;
+            static const bool on = [] {
+                const char* v = std::getenv("NFSC_PRESENT_THREAD");
+                if (v && std::strncmp(v, "alt:", 4) == 0)
+                {
+                    alt = std::max(2.0, std::atof(v + 4));
+                    return true;
+                }
+                return !(v && v[0] == '0');
+            }();
+            if (alt <= 0.0)
+                return on;
+            static const int64_t start = NowNs();
+            static int last = -1;
+            const bool now = int64_t(double(NowNs() - start) / (alt * 1e9)) % 2 == 0;
+            if (int(now) != last)
+            {
+                last = int(now);
+                fprintf(stderr, "[ritmo] presents on %s (NFSC_PRESENT_THREAD alt)\n", now ? "a thread of their own" : "the main thread");
+            }
+            return now;
+        }
+
+        void PresentThread()
+        {
+            for (;;)
+            {
+                PresentJob j;
+                {
+                    std::unique_lock lock(s_pjMutex);
+                    s_pjCv.wait(lock, [] { return !s_pjJobs.empty(); });
+                    j = s_pjJobs.front();
+                    s_pjJobs.pop_front();
+                }
+                const int64_t t0 = NowNs();
+                vkWaitForFences(s_device, 1, &j.fence, VK_TRUE, UINT64_MAX);
+                {
+                    std::lock_guard lock(s_pjMutex);
+                    s_pjFenceSeq = j.seq;
+                }
+                s_pjCv.notify_all();
+                VkPresentInfoKHR pi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+                pi.waitSemaphoreCount = 1;
+                pi.pWaitSemaphores = &j.wait;
+                pi.swapchainCount = 1;
+                pi.pSwapchains = &j.swapchain;
+                pi.pImageIndices = &j.imageIndex;
+                VkPresentTimeGOOGLE time{};
+                VkPresentTimesInfoGOOGLE times{ VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE };
+                if (j.timed)
+                {
+                    time.presentID = j.timingId;
+                    time.desiredPresentTime = j.desired;
+                    times.swapchainCount = 1;
+                    times.pTimes = &time;
+                    pi.pNext = &times;
+                }
+                VkResult r;
+                int64_t presented, t1;
+                {
+                    std::lock_guard swap(s_swapMutex);
+                    std::lock_guard queue(s_presentQueueMutex);
+                    presented = t1 = NowNs();
+                    r = vkQueuePresentKHR(s_presentQueue, &pi);
+                }
+                const int64_t t2 = NowNs();
+                if (j.timed && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR))
+                {
+                    std::lock_guard lock(s_timingMutex);
+                    j.timing.presented = presented;
+                    s_timings.push_back(j.timing);
+                    while (s_timings.size() > 64)  // never reported (a dropped buffer): forgotten
+                        s_timings.pop_front();
+                }
+                if (r != VK_SUCCESS)
+                    s_pjResult.store(int(r), std::memory_order_relaxed);
+                s_pjFenceNs.fetch_add(uint64_t(t1 - t0), std::memory_order_relaxed);
+                s_pjPresentNs.fetch_add(uint64_t(t2 - t1), std::memory_order_relaxed);
+                if (uint64_t(t2 - t1) > s_pjPresentMaxNs.load(std::memory_order_relaxed))
+                    s_pjPresentMaxNs.store(uint64_t(t2 - t1), std::memory_order_relaxed);
+                s_pjCount.fetch_add(1, std::memory_order_relaxed);
+                {
+                    std::lock_guard lock(s_pjMutex);
+                    s_pjInFlight--;
+                }
+                s_pjCv.notify_all();
+            }
+        }
+
+        // Until the present handed over is done (before the swapchain or the surface is made again; any thread).
+        void DrainPresent()
+        {
+            std::unique_lock lock(s_pjMutex);
+            s_pjCv.wait(lock, [] { return s_pjInFlight == 0; });
+        }
+
+        // Main thread, before a frame slot's fence is reset: until the present thread is past its wait on it.
+        void PresentFenceFree(uint64_t seq)
+        {
+            if (!seq)
+                return;
+            std::unique_lock lock(s_pjMutex);
+            s_pjCv.wait(lock, [seq] { return s_pjFenceSeq >= seq; });
+        }
+
+        // Main thread: `j` to the present thread (its seq set), once fewer than NFSC_PRESENT_DEPTH are in flight.
+        void HandOverPresent(PresentJob& j)
+        {
+            static const int depth = [] { const char* v = std::getenv("NFSC_PRESENT_DEPTH"); return v ? std::clamp(std::atoi(v), 1, 3) : 2; }();
+            static const bool started = [] {
+                std::thread(PresentThread).detach();
+                fprintf(stderr, "[video] presents on a thread of their own (NFSC_PRESENT_THREAD=0: on the main thread)\n");
+                return true;
+            }();
+            (void)started;
+            std::unique_lock lock(s_pjMutex);
+            s_pjCv.wait(lock, [] { return s_pjInFlight < depth; });
+            j.seq = ++s_pjSeq;
+            s_pjJobs.push_back(j);
+            s_pjInFlight++;
+            lock.unlock();
+            s_pjCv.notify_all();
         }
 #endif
 
@@ -1014,12 +1288,15 @@ namespace video
         void ReadAndroidTimings()
         {
             uint32_t count = 0;
-            if (s_pastTiming(s_device, s_swapchain, &count, nullptr) != VK_SUCCESS || !count)
-                return;
             VkPastPresentationTimingGOOGLE past[16];
-            count = std::min<uint32_t>(count, 16);
-            if (s_pastTiming(s_device, s_swapchain, &count, past) < VK_SUCCESS)
-                return;
+            {
+                std::lock_guard swap(s_swapMutex);  // (the present thread's presents)
+                if (s_pastTiming(s_device, s_swapchain, &count, nullptr) != VK_SUCCESS || !count)
+                    return;
+                count = std::min<uint32_t>(count, 16);
+                if (s_pastTiming(s_device, s_swapchain, &count, past) < VK_SUCCESS)
+                    return;
+            }
             static const bool log = [] { const char* v = std::getenv("NFSMW_PACING_LOG"); return !(v && v[0] == '0'); }();
             for (uint32_t i = 0; i < count; i++)
             {
@@ -1085,11 +1362,24 @@ namespace video
                             if (r.count[k])
                                 kinds += std::format("; {} {}: margin p10/50/90 {:.1f}/{:.1f}/{:.1f} ms, {} late", names[k], r.count[k],
                                     pct(r.margin[k], 0.1), pct(r.margin[k], 0.5), pct(r.margin[k], 0.9), r.late[k]);
+                        const gpu::renderer::SubmitTimes cp = gpu::renderer::TakeSubmitTimes();
+                        const double secs = std::max(1e-3, double(onScreen - r.first) / 1e9);
                         fprintf(stderr, "[ritmo] %.1f s: %zu presents on screen %.2f ms on average (median %.2f), worst 1%% %.2f ms, 0.1%% %.2f ms%s; "
-                                        "main thread a frame: slot wait %.2f ms (max %.1f), image wait %.2f ms (max %.1f)%s\n",
+                                        "main thread a frame: slot wait %.2f ms (max %.1f), image wait %.2f ms (max %.1f)%s; "
+                                        "queue: main thread lock %.1f ms/s (max %.1f), submit %.1f ms/s (max %.1f), present %.1f ms/s (max %.1f), "
+                                        "%llu presents on their own queue, %llu on their thread (its fence wait %.1f ms/s, present %.1f ms/s, max %.1f); "
+                                        "buffer waited for before the lock %llu times, %.1f ms/s (max %.1f); "
+                                        "command processor %llu submits, lock %.1f ms/s (max %.1f), submit %.1f ms/s (max %.1f), %llu waits for its picture's submit (%.1f ms/s, %llu timed out)\n",
                             double(onScreen - r.first) / 1e9, r.shownMs.size(), mean, p50, p99, p999, kinds.c_str(),
                             r.frames ? r.fenceMs / double(r.frames) : 0.0, r.fenceMax, r.frames ? r.acquireMs / double(r.frames) : 0.0, r.acquireMax,
-                            r.sooner ? std::format("; {} late game frames a refresh sooner", r.sooner).c_str() : "");
+                            r.sooner ? std::format("; {} late game frames a refresh sooner", r.sooner).c_str() : "",
+                            r.qLockMs / secs, r.qLockMax, r.qSubmitMs / secs, r.qSubmitMax, r.qPresentMs / secs, r.qPresentMax,
+                            (unsigned long long)r.qOwn, (unsigned long long)r.qThreaded, double(s_pjFenceNs.exchange(0)) / 1e6 / secs,
+                            double(s_pjPresentNs.exchange(0)) / 1e6 / secs, double(s_pjPresentMaxNs.exchange(0)) / 1e6,
+                            (unsigned long long)r.qReleases, r.qReleaseMs / secs, r.qReleaseMax,
+                            (unsigned long long)cp.submits, cp.lockMs / secs, cp.lockMaxMs, cp.submitMs / secs,
+                            cp.submitMaxMs, (unsigned long long)s_frontWaits.exchange(0), double(s_frontWaitNs.exchange(0)) / 1e6 / secs,
+                            (unsigned long long)s_frontWaitTimeouts.exchange(0));
                         const int64_t keep = r.last;
                         r = {};
                         r.first = r.last = keep;
@@ -1276,6 +1566,9 @@ namespace video
 
         void DestroySwapchain()
         {
+#ifdef __ANDROID__
+            DrainPresent();
+#endif
             {
                 s_swapchainUse.Retire();  // the waiter is off it after this, and stays off
                 std::lock_guard lock(s_timingMutex);
@@ -1302,6 +1595,7 @@ namespace video
         // there is no window yet (still in the background).
         bool RecreateSurface()
         {
+            DrainPresent();
             vkDeviceWaitIdle(s_device);
             if (s_surface)
                 vkDestroySurfaceKHR(s_instance, s_surface, nullptr);
@@ -1322,6 +1616,9 @@ namespace video
 
         bool CreateSwapchain()
         {
+#ifdef __ANDROID__
+            DrainPresent();  // (the old swapchain, given to the new one, is the present thread's too)
+#endif
 #ifdef __ANDROID__
             if (!s_surface || s_surfaceLost)
             {
@@ -4826,11 +5123,43 @@ void main()
             devExts.push_back(VK_GOOGLE_DISPLAY_TIMING_EXTENSION_NAME);
 #endif
 
-        float priority = 1.0f;
+        const float priorities[2] = { 1.0f, 1.0f };
         VkDeviceQueueCreateInfo qci{ VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
         qci.queueFamilyIndex = s_queueFamily;
         qci.queueCount = 1;
-        qci.pQueuePriorities = &priority;
+        qci.pQueuePriorities = priorities;
+#ifdef __ANDROID__
+        {
+            uint32_t familyCount = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(s_physical, &familyCount, nullptr);
+            std::vector<VkQueueFamilyProperties> families(familyCount);
+            vkGetPhysicalDeviceQueueFamilyProperties(s_physical, &familyCount, families.data());
+            // By default with Qualcomm's own driver only (the Adreno's: measured on the Galaxy S25 Ultra, 2026-11-27);
+            // on a Mali the game's frames were the same and the pictures on screen a little less even. NFSC_PRESENT_QUEUE
+            // set (1, 0 or alt:<s>) decides anywhere.
+            bool qcom = false;
+            {
+                VkPhysicalDeviceProperties base{};
+                vkGetPhysicalDeviceProperties(s_physical, &base);
+                if (base.apiVersion >= VK_API_VERSION_1_2)
+                {
+                    VkPhysicalDeviceDriverProperties driver{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+                    VkPhysicalDeviceProperties2 props2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+                    props2.pNext = &driver;
+                    vkGetPhysicalDeviceProperties2(s_physical, &props2);
+                    qcom = driver.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
+                }
+            }
+            const char* v = std::getenv("NFSC_PRESENT_QUEUE");
+            const bool wanted = v ? v[0] != '0' : qcom;
+            if (s_queueFamily < familyCount && families[s_queueFamily].queueCount >= 2 && wanted)
+                qci.queueCount = 2;
+            fprintf(stderr, "[video] queue family %u: %u queues; presents on %s\n", s_queueFamily,
+                s_queueFamily < familyCount ? families[s_queueFamily].queueCount : 0,
+                qci.queueCount == 2 ? "a queue of their own, from a thread of their own (the game waits for its picture's submit)"
+                                    : "the shared queue");
+        }
+#endif
         VkPhysicalDeviceFeatures supported;
         vkGetPhysicalDeviceFeatures(s_physical, &supported);
         VkPhysicalDeviceFeatures features{};
@@ -4932,6 +5261,10 @@ void main()
         video::driver::DeviceMade(s_physical);  // (the driver in use, in the log)
 #endif
         vkGetDeviceQueue(s_device, s_queueFamily, 0, &s_queue);
+#ifdef __ANDROID__
+        if (qci.queueCount == 2)
+            vkGetDeviceQueue(s_device, s_queueFamily, 1, &s_presentQueue);
+#endif
         pushfb::SetDevice(s_device, pushExt);
         gpu::renderer::SetShaderTarget(props.apiVersion);
         if (s_hdrMetadataExt)
@@ -5014,6 +5347,10 @@ void main()
             VkFenceCreateInfo fi{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
             fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
             vkCreateFence(s_device, &fi, nullptr, &f.inFlight);
+#ifdef __ANDROID__
+            VkFenceCreateInfo ai{ VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+            vkCreateFence(s_device, &ai, nullptr, &f.acquired);
+#endif
         }
         if (const char* v = std::getenv("NFSMW_GPU_TIMING"); v && v[0] == '1')
         {
@@ -6186,6 +6523,7 @@ void main()
                             // 3 a fill picture (the pair's own made picture follows)
         int64_t frameFixedAt = 0;  // Android, frame generation: a queued made picture's present time
         VkImage fgQueuedKept = VK_NULL_HANDLE;  // ... and for the pair's own, the game's picture to follow it
+        uint64_t tookSeq = 0;  // a game picture taken from the renderer now (its s_pendingSeq): NFSC_FRONT_WAIT's
         {
             std::lock_guard lock(s_pendingMutex);
 #if defined(__APPLE__)
@@ -6266,6 +6604,7 @@ void main()
                 frameVblank = s_pendingVblank;
                 frameShift = s_pendingShift;
                 frameTarget = s_pendingTarget;
+                tookSeq = s_pendingSeq;
             }
         }
         const bool upload = !pixels.empty();
@@ -6468,7 +6807,39 @@ void main()
             f.aaOnceView = VK_NULL_HANDLE;
         }
         uint32_t imageIndex;
+#ifdef __ANDROID__
+        if (f.acquiredPending)  // (a frame that returned between its acquire and its submit)
+        {
+            vkWaitForFences(s_device, 1, &f.acquired, VK_TRUE, UINT64_MAX);
+            vkResetFences(s_device, 1, &f.acquired);
+            f.acquiredPending = false;
+        }
+        const bool acquireFence = AcquireFence();
+        VkResult acquire;
+        for (;;)
+        {
+            // With presents handed to the present thread the acquire can't hold the swapchain's lock while it waits for
+            // a buffer only their present frees (the display froze so, 2026-11-27): 2 ms at a time, the lock let go
+            // between (VK_TIMEOUT leaves the semaphore and the fence alone).
+            bool waiting;
+            {
+                std::lock_guard lock(s_pjMutex);
+                waiting = s_pjInFlight > 0;
+            }
+            {
+                std::lock_guard swap(s_swapMutex);  // (the present thread's presents)
+                acquire = vkAcquireNextImageKHR(s_device, s_swapchain, waiting ? 2'000'000 : UINT64_MAX, f.imageAvailable,
+                    acquireFence ? f.acquired : VK_NULL_HANDLE, &imageIndex);
+            }
+            if (acquire != VK_TIMEOUT && acquire != VK_NOT_READY)
+                break;
+            std::unique_lock lock(s_pjMutex);
+            s_pjCv.wait_for(lock, std::chrono::milliseconds(2));
+        }
+        f.acquiredPending = acquireFence && (acquire == VK_SUCCESS || acquire == VK_SUBOPTIMAL_KHR);
+#else
         VkResult acquire = vkAcquireNextImageKHR(s_device, s_swapchain, UINT64_MAX, f.imageAvailable, VK_NULL_HANDLE, &imageIndex);
+#endif
 #ifdef __ANDROID__
         {
             const double fenceMs = double(fenceTo - fenceFrom) / 1e6, acquireMs = double(NowNs() - fenceTo) / 1e6;
@@ -6502,6 +6873,10 @@ void main()
                 s_captureRequests.push_back(std::move(promise));
             return true;
         }
+#ifdef __ANDROID__
+        PresentFenceFree(f.presentSeq);
+        f.presentSeq = 0;
+#endif
         vkResetFences(s_device, 1, &f.inFlight);
 
         if (upload)
@@ -7150,8 +7525,53 @@ void main()
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &s_renderDone[imageIndex];
         gpu::renderer::WaitFrontSubmitted();  // (Mali: the renderer's frame submitted from its own thread first)
+#ifdef __ANDROID__
+        // The image's buffer free before the queue's lock is taken (AcquireFence): the submit's wait on it is then
+        // already met, so a driver that waits on the CPU for the compositor's release fence inside vkQueueSubmit
+        // doesn't do it holding the lock the command processor's submits need.
+        if (f.acquiredPending)
+        {
+            const int64_t from = NowNs();
+            vkWaitForFences(s_device, 1, &f.acquired, VK_TRUE, UINT64_MAX);
+            vkResetFences(s_device, 1, &f.acquired);
+            f.acquiredPending = false;
+            const double ms = double(NowNs() - from) / 1e6;
+            s_ritmo.qReleaseMs += ms;
+            s_ritmo.qReleaseMax = std::max(s_ritmo.qReleaseMax, ms);
+            s_ritmo.qReleases++;
+        }
+#endif
+        const int64_t qLockFrom = NowNs();
         std::unique_lock queueLock(s_queueMutex);
+        const int64_t qLockTo = NowNs();
         vkQueueSubmit(s_queue, 1, &si, f.inFlight);
+#ifdef __ANDROID__
+        if (tookSeq)
+        {
+            {
+                std::lock_guard lock(s_frontWaitMutex);
+                s_frontSubmittedSeq = tookSeq;
+            }
+            s_frontWaitCv.notify_all();
+        }
+#endif
+        bool ownQueue = false;  // presented on the present queue, the shared one's lock let go after the submit
+#ifdef __ANDROID__
+        {
+            const double lockMs = double(qLockTo - qLockFrom) / 1e6, submitMs = double(NowNs() - qLockTo) / 1e6;
+            Ritmo& r = s_ritmo;
+            r.qLockMs += lockMs;
+            r.qLockMax = std::max(r.qLockMax, lockMs);
+            r.qSubmitMs += submitMs;
+            r.qSubmitMax = std::max(r.qSubmitMax, submitMs);
+            ownQueue = PresentOnOwnQueue();
+            if (ownQueue)
+                queueLock.unlock();
+        }
+#else
+        (void)qLockFrom;
+        (void)qLockTo;
+#endif
         frontLock.unlock();
 
         VkPresentInfoKHR pi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
@@ -7412,16 +7832,63 @@ void main()
 #endif
         if (at > ready && at - ready < 100'000'000)
         {
-            queueLock.unlock();
+            if (!ownQueue)
+                queueLock.unlock();
 #ifdef _WIN32
             platform::SleepUntil(at);  // a high-resolution timer: a 1 ms sleep_until wakes ~1.3 ms late here
 #else
             std::this_thread::sleep_until(std::chrono::steady_clock::time_point(std::chrono::nanoseconds(at)));
 #endif
-            queueLock.lock();
+            if (!ownQueue)
+                queueLock.lock();
             presented = NowNs();
         }
+#ifdef __ANDROID__
+        const int64_t qPresentFrom = NowNs();
+        VkResult present;
+        const bool threaded = ownQueue && PresentOnThread();
+        if (threaded)
+        {
+            PresentJob j;
+            j.imageIndex = imageIndex;
+            j.fence = f.inFlight;
+            j.wait = s_renderDone[imageIndex];
+            j.swapchain = s_swapchain;
+            if (s_androidTiming)
+            {
+                j.timed = true;
+                j.timingId = androidTime.presentID;
+                j.desired = androidTime.desiredPresentTime;
+                j.timing = { id, s_swapchainGeneration, 0, frameBetween != 0.0f || frameMade == 2 || frameMade == 3 ? 0 : frameVblank, ready,
+                    frameBetween, frameDesired, frameRefresh, uint8_t(frameMade) };
+            }
+            HandOverPresent(j);
+            f.presentSeq = j.seq;
+            present = VkResult(s_pjResult.exchange(VK_SUCCESS, std::memory_order_relaxed));  // (an earlier present's)
+        }
+        else if (DrainPresent(); ownQueue)  // (one handed over before an alt turn goes first)
+        {
+            std::lock_guard swap(s_swapMutex);
+            std::lock_guard lock(s_presentQueueMutex);
+            present = vkQueuePresentKHR(s_presentQueue, &pi);
+        }
+        else
+        {
+            std::lock_guard swap(s_swapMutex);
+            present = vkQueuePresentKHR(s_queue, &pi);
+        }
+        {
+            const double presentMs = double(NowNs() - qPresentFrom) / 1e6;
+            Ritmo& r = s_ritmo;
+            r.qPresentMs += presentMs;
+            r.qPresentMax = std::max(r.qPresentMax, presentMs);
+            r.qOwn += ownQueue;
+            r.qThreaded += threaded;
+            s_ownQueueNow.store(threaded, std::memory_order_relaxed);
+        }
+#else
         VkResult present = vkQueuePresentKHR(s_queue, &pi);
+#endif
 #ifdef __ANDROID__
         if (present == VK_ERROR_SURFACE_LOST_KHR)
         {
@@ -7429,7 +7896,8 @@ void main()
             present = VK_ERROR_OUT_OF_DATE_KHR;
         }
 #endif
-        queueLock.unlock();
+        if (!ownQueue)
+            queueLock.unlock();
         if (s_presentTiming && (present == VK_SUCCESS || present == VK_SUBOPTIMAL_KHR))
         {
             std::lock_guard lock(s_timingMutex);
@@ -7438,7 +7906,9 @@ void main()
             s_timingCv.notify_one();
         }
 #ifdef __ANDROID__
-        if (s_androidTiming && (present == VK_SUCCESS || present == VK_SUBOPTIMAL_KHR))
+        if (s_androidTiming && threaded)
+            ReadAndroidTimings();
+        else if (s_androidTiming && (present == VK_SUCCESS || present == VK_SUBOPTIMAL_KHR))
         {
             {
                 std::lock_guard lock(s_timingMutex);
@@ -7631,10 +8101,12 @@ void main()
         }
         if (!s_window)
             return;
+        uint64_t mySeq;  // (NFSC_FRONT_WAIT)
+        {
         std::lock_guard lock(s_pendingMutex);
         if (s_pendingNew)
             s_dropped++;
-        s_pendingSeq = ++s_submitSeq;
+        s_pendingSeq = mySeq = ++s_submitSeq;
         s_pending.clear();
         s_pendingImage = image;
         s_pendingComponents = components;
@@ -7647,6 +8119,26 @@ void main()
         s_pendingVblank = s_guestVblank.load(std::memory_order_relaxed);
         s_pendingShift = shift;
         s_pendingTarget = target;
+        }
+        (void)mySeq;
+#ifdef __ANDROID__
+        if (FrontWaitOn() && !s_background.load(std::memory_order_relaxed))
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            std::unique_lock lock(s_frontWaitMutex);
+            // NFSC_FRONT_WAIT_MS: the longest wait (16.7 by default, a vblank; 1-50).
+            static const auto most = std::chrono::microseconds([] {
+                const char* v = std::getenv("NFSC_FRONT_WAIT_MS");
+                return v ? int64_t(std::clamp(std::atof(v), 1.0, 50.0) * 1000.0) : int64_t(16'667);
+            }());
+            const bool met = s_frontWaitCv.wait_for(lock, most, [mySeq] { return s_frontSubmittedSeq >= mySeq; });
+            s_frontWaitNs.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
+                std::memory_order_relaxed);
+            s_frontWaits.fetch_add(1, std::memory_order_relaxed);
+            if (!met)
+                s_frontWaitTimeouts.fetch_add(1, std::memory_order_relaxed);
+        }
+#endif
     }
 
     void WaitGpuIdle()
