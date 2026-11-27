@@ -1144,8 +1144,12 @@ namespace port
             SbRow(Id::TriggerDeadzone);
             SbRow(Id::Vibration);
             Section(L("MAPEO (QUÉ BOTÓN FÍSICO HACE CADA UNO)", "MAPPING (WHICH PHYSICAL BUTTON DOES EACH)"));
-            static const char* names[kPadButtons] = { "A", "B", "X", "Y", "Back", "Guide", "Start", "LS", "RS", "LB", "RB",
-                "D-pad ↑", "D-pad ↓", "D-pad ←", "D-pad →" };
+            // (words for the D-pad: the menu's font has no arrows)
+            static const char* namesEs[kPadButtons] = { "A", "B", "X", "Y", "Back", "Guide", "Start", "LS", "RS", "LB", "RB",
+                "Cruceta arriba", "Cruceta abajo", "Cruceta izq.", "Cruceta der." };
+            static const char* namesEn[kPadButtons] = { "A", "B", "X", "Y", "Back", "Guide", "Start", "LS", "RS", "LB", "RB",
+                "D-pad up", "D-pad down", "D-pad left", "D-pad right" };
+            const char* const* names = P().lang == Lang::Es ? namesEs : namesEn;
             static const int shown[] = { 0, 1, 2, 3, 9, 10, 7, 8, 4, 6, 11, 12, 13, 14 };
             for (int t : shown)
             {
