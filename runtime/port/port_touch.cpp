@@ -439,20 +439,22 @@ namespace port::touch
         {
             const ImVec2 o = Centre(c);
             const float cx = o.x, cy = o.y, r = Radius(c);
+            // (The pedals a little wider than they were (0.42), the owner, 2026-11-27.)
             if (c.kind == Kind::Gas || c.kind == Kind::Brake)
             {
-                a = ImVec2(cx - r * 0.42f, cy - r);
-                b = ImVec2(cx + r * 0.42f, cy + r);
+                a = ImVec2(cx - r * 0.50f, cy - r);
+                b = ImVec2(cx + r * 0.50f, cy + r);
             }
             else if (c.kind == Kind::Steer && P().steer == Steer::Slider)
             {
                 a = ImVec2(cx - r * 1.5f, cy - r * 0.45f);
                 b = ImVec2(cx + r * 1.5f, cy + r * 0.45f);
             }
+            // (The arrows a little lower than they were (0.55), the owner, 2026-11-27.)
             else if (c.kind == Kind::Steer && P().steer == Steer::Buttons)
             {
-                a = ImVec2(cx - r * 1.35f, cy - r * 0.55f);
-                b = ImVec2(cx + r * 1.35f, cy + r * 0.55f);
+                a = ImVec2(cx - r * 1.35f, cy - r * 0.45f);
+                b = ImVec2(cx + r * 1.35f, cy + r * 0.45f);
             }
             else if (c.kind == Kind::Counter)
             {
