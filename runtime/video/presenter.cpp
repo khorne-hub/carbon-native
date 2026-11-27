@@ -277,6 +277,7 @@ namespace video
         std::mutex s_frontWaitMutex;
         std::condition_variable s_frontWaitCv;
         uint64_t s_frontSubmittedSeq = 0;
+        std::atomic<bool> s_ownQueueNow{ false };  // the main thread's last present was on the present queue (from its thread)
         std::atomic<uint64_t> s_frontWaitNs{ 0 }, s_frontWaits{ 0 }, s_frontWaitTimeouts{ 0 };
         bool FrontWaitOn()
         {
@@ -288,10 +289,10 @@ namespace video
                     alt = std::max(2.0, std::atof(v + 4));
                     return true;
                 }
-                return v && v[0] == '1';
+                return v ? v[0] == '1' : true;
             }();
             if (alt <= 0.0)
-                return on;
+                return on && s_presentQueue && s_ownQueueNow.load(std::memory_order_relaxed);
             static const auto start = std::chrono::steady_clock::now();
             static int last = -1;
             const bool now = int64_t(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() / alt) % 2 == 0;
@@ -796,7 +797,7 @@ namespace video
                     alt = std::max(2.0, std::atof(v + 4));
                     return true;
                 }
-                return !(v && v[0] == '0');
+                return v ? v[0] != '0' : s_presentQueue != VK_NULL_HANDLE;  // (by default with the present queue)
             }();
             if (alt <= 0.0)
                 return on;
@@ -5077,13 +5078,30 @@ void main()
             vkGetPhysicalDeviceQueueFamilyProperties(s_physical, &familyCount, nullptr);
             std::vector<VkQueueFamilyProperties> families(familyCount);
             vkGetPhysicalDeviceQueueFamilyProperties(s_physical, &familyCount, families.data());
+            // By default with Qualcomm's own driver only (the Adreno's: measured on the Galaxy S25 Ultra, 2026-11-27);
+            // on a Mali the game's frames were the same and the pictures on screen a little less even. NFSC_PRESENT_QUEUE
+            // set (1, 0 or alt:<s>) decides anywhere.
+            bool qcom = false;
+            {
+                VkPhysicalDeviceProperties base{};
+                vkGetPhysicalDeviceProperties(s_physical, &base);
+                if (base.apiVersion >= VK_API_VERSION_1_2)
+                {
+                    VkPhysicalDeviceDriverProperties driver{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+                    VkPhysicalDeviceProperties2 props2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+                    props2.pNext = &driver;
+                    vkGetPhysicalDeviceProperties2(s_physical, &props2);
+                    qcom = driver.driverID == VK_DRIVER_ID_QUALCOMM_PROPRIETARY;
+                }
+            }
             const char* v = std::getenv("NFSC_PRESENT_QUEUE");
-            const bool off = v && v[0] == '0';
-            if (s_queueFamily < familyCount && families[s_queueFamily].queueCount >= 2 && !off)
+            const bool wanted = v ? v[0] != '0' : qcom;
+            if (s_queueFamily < familyCount && families[s_queueFamily].queueCount >= 2 && wanted)
                 qci.queueCount = 2;
             fprintf(stderr, "[video] queue family %u: %u queues; presents on %s\n", s_queueFamily,
                 s_queueFamily < familyCount ? families[s_queueFamily].queueCount : 0,
-                qci.queueCount == 2 ? "a queue of their own" : "the shared queue");
+                qci.queueCount == 2 ? "a queue of their own, from a thread of their own (the game waits for its picture's submit)"
+                                    : "the shared queue");
         }
 #endif
         VkPhysicalDeviceFeatures supported;
@@ -6717,10 +6735,25 @@ void main()
         }
         const bool acquireFence = AcquireFence();
         VkResult acquire;
+        for (;;)
         {
-            std::lock_guard swap(s_swapMutex);  // (the present thread's presents)
-            acquire = vkAcquireNextImageKHR(s_device, s_swapchain, UINT64_MAX, f.imageAvailable,
-                acquireFence ? f.acquired : VK_NULL_HANDLE, &imageIndex);
+            // With presents handed to the present thread the acquire can't hold the swapchain's lock while it waits for
+            // a buffer only their present frees (the display froze so, 2026-11-27): 2 ms at a time, the lock let go
+            // between (VK_TIMEOUT leaves the semaphore and the fence alone).
+            bool waiting;
+            {
+                std::lock_guard lock(s_pjMutex);
+                waiting = s_pjInFlight > 0;
+            }
+            {
+                std::lock_guard swap(s_swapMutex);  // (the present thread's presents)
+                acquire = vkAcquireNextImageKHR(s_device, s_swapchain, waiting ? 2'000'000 : UINT64_MAX, f.imageAvailable,
+                    acquireFence ? f.acquired : VK_NULL_HANDLE, &imageIndex);
+            }
+            if (acquire != VK_TIMEOUT && acquire != VK_NOT_READY)
+                break;
+            std::unique_lock lock(s_pjMutex);
+            s_pjCv.wait_for(lock, std::chrono::milliseconds(2));
         }
         f.acquiredPending = acquireFence && (acquire == VK_SUCCESS || acquire == VK_SUBOPTIMAL_KHR);
 #else
@@ -7703,6 +7736,7 @@ void main()
             r.qPresentMax = std::max(r.qPresentMax, presentMs);
             r.qOwn += ownQueue;
             r.qThreaded += threaded;
+            s_ownQueueNow.store(threaded, std::memory_order_relaxed);
         }
 #else
         VkResult present = vkQueuePresentKHR(s_queue, &pi);
