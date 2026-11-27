@@ -443,6 +443,264 @@ namespace port
                 P().saturation = kPresets[k].s;
                 P().gamma = kPresets[k].g;
                 P().temperature = kPresets[k].t;
+                P().hue = 0.0f;
+                P().tint = 0.0f;
+            }
+        }
+
+        // ---- Reset (as the MH ports' "Reset this page" / "Reset this section"): a section's options (one block of a
+        // tab) or the page's (the whole tab) back as this phone comes (DevicePrefs, the runtime's defaults), in the
+        // draft: nothing is written until SAVE. A question first.
+        struct ResetAsk
+        {
+            bool on = false;
+            int tab = 0, block = -1;  // block -1: the page
+            std::string what;         // the section's name
+        } s_reset;
+
+        void ResetIds(std::initializer_list<Id> ids)
+        {
+            for (Id id : ids)
+                if (!settings::Info(id).forced)
+                    settings::Reset(id);
+        }
+
+        void ResetBlock(int tab, int block)
+        {
+            const Prefs f = DevicePrefs();
+            Prefs& d = P();
+            const bool all = block < 0;
+            auto in = [&](int b) { return all || block == b; };
+            switch (tab)
+            {
+            case kGraphics:
+                if (in(0))
+                {
+                    ResetIds({ Id::InternalResolution, Id::Scaling, Id::Sharpening, Id::AntiAliasing, Id::AspectRatio });
+                    d.sceneScale = f.sceneScale, d.sharpPixels = f.sharpPixels, d.fov = f.fov;
+                }
+                if (in(1))
+                {
+                    ResetIds({ Id::VSync });
+                    d.fps = f.fps, d.frameGen = f.frameGen;
+                }
+                if (in(2))
+                    ResetIds({ Id::Anisotropy, Id::Mipmaps, Id::ShadowResolution });
+                if (in(3))
+                {
+                    ResetIds({ Id::Brightness, Id::DisplayGamma });
+                    d.lookPreset = f.lookPreset, d.contrast = f.contrast, d.saturation = f.saturation, d.gamma = f.gamma;
+                    d.temperature = f.temperature, d.hue = f.hue, d.tint = f.tint;
+                }
+                if (in(4))
+                {
+                    d.ps1 = f.ps1, d.ps1Lines = f.ps1Lines, d.ps1Bits = f.ps1Bits, d.ps1Dither = f.ps1Dither, d.ps1Scan = f.ps1Scan;
+                    d.ps1Wobble = f.ps1Wobble, d.ps1Affine = f.ps1Affine;
+                }
+                if (in(5))
+                {
+                    d.gameWorldDetail = f.gameWorldDetail, d.gameCarReflections = f.gameCarReflections;
+                    d.gameCarReflectionsConsole = f.gameCarReflectionsConsole, d.gameRoadReflection = f.gameRoadReflection;
+                    d.gameMotionBlur = f.gameMotionBlur, d.gameShadows = f.gameShadows, d.gameBloom = f.gameBloom;
+                    d.gameParticles = f.gameParticles;
+                }
+                if (in(6))
+                    d.gpuDriver = f.gpuDriver;  // (from the next start, as its row)
+                break;
+            case kPerformance:
+                ResetIds({ Id::PerformanceOverlay, Id::AsyncShaders });
+                d.sustained = f.sustained, d.keepOn = f.keepOn, d.lowEnd = f.lowEnd;
+                break;
+            case kTouch:
+                if (in(0))
+                {
+                    d.touch = f.touch, d.padStyle = f.padStyle, d.dragCamera = f.dragCamera, d.cameraSpeed = f.cameraSpeed;
+                    d.cameraInvert = f.cameraInvert, d.steer = f.steer, d.steerSmooth = f.steerSmooth, d.steerSpeed = f.steerSpeed;
+                    d.analogPedals = f.analogPedals, d.opacity = f.opacity, d.haptics = f.haptics, d.hideWithPad = f.hideWithPad;
+                }
+                if (in(1))
+                    d.tiltRange = f.tiltRange, d.tiltDeadzone = f.tiltDeadzone, d.tiltCenter = f.tiltCenter;
+                if (in(2))
+                    d.phoneRumble = f.phoneRumble;
+                if (in(3))
+                    d.longPressHide = f.longPressHide;
+                break;
+            case kController:
+                ResetIds({ Id::StickDeadzone, Id::TriggerDeadzone, Id::Vibration });
+                d.padMap = f.padMap, d.faceButtons = f.faceButtons;
+                break;
+            case kSound:
+                ResetIds({ Id::MasterVolume, Id::Mute, Id::MuteInBackground });
+                break;
+            case kSystem:
+                d.lang = f.lang, d.uiScale = f.uiScale, d.checkUpdates = f.checkUpdates, d.logCapMb = f.logCapMb, d.logsKept = f.logsKept;
+                break;
+            default:
+                break;
+            }
+            fps::Apply();
+            fprintf(stderr, "[port] settings: tab %d %s%d reset (not saved yet)\n", tab, all ? "page" : "section ", all ? 0 : block);
+        }
+
+        // At the end of a section (block: its number in the tab, in ResetBlock) or of the page (-1).
+        void ResetRow(int block, const char* what = nullptr)
+        {
+            ImGui::PushID(1000 + block);
+            const bool page = block < 0;
+            if (ActionRow(page ? L("Restablecer esta página", "Reset this page") : L("Restablecer esta sección", "Reset this section"),
+                    L("Restablecer", "Reset"),
+                    page ? L("Devuelve las opciones de esta página a como vienen en este teléfono. Nada cambia hasta que guardes.",
+                             "Puts this page's options back as they come on this phone. Nothing changes until you save.")
+                         : L("Devuelve las opciones de esta sección a como vienen en este teléfono. Nada cambia hasta que guardes.",
+                             "Puts this section's options back as they come on this phone. Nothing changes until you save.")))
+            {
+                s_reset.on = true;
+                s_reset.tab = s_tab;
+                s_reset.block = block;
+                s_reset.what = what ? what : "";
+            }
+            ImGui::PopID();
+        }
+
+        // ---- The three colour presets (port_settings.h ColourPreset): a preset's own page, as the MH ports' (Use, Save
+        // the current colour here, Clear: the last two ask with a second tap).
+        int s_colourSlot = 0;       // 1..3: its page shown in place of the tab's rows
+        float s_colourSlotScroll = 0.0f;  // the tab's place to come back to (points)
+        std::string s_colourArm;    // the action a first tap armed
+        std::string s_colourSaid;   // what the last action did
+
+        ColourPreset CurrentColour()
+        {
+            const Prefs& p = P();
+            ColourPreset c;
+            c.used = true;
+            c.hue = p.hue, c.temperature = p.temperature, c.tint = p.tint, c.contrast = p.contrast, c.saturation = p.saturation;
+            c.gamma = p.gamma;
+            c.brightness = float(settings::GetStoredValue(Id::Brightness));
+            return c;
+        }
+
+        bool SameColour(const ColourPreset& a, const ColourPreset& b)
+        {
+            auto eq = [](float x, float y) { return std::fabs(x - y) < 0.0005f; };
+            return eq(a.hue, b.hue) && eq(a.temperature, b.temperature) && eq(a.tint, b.tint) && eq(a.brightness, b.brightness) &&
+                eq(a.contrast, b.contrast) && eq(a.saturation, b.saturation) && eq(a.gamma, b.gamma);
+        }
+
+        // What a preset holds, in words: the controls away from the game's ("Tono +20°, Contraste +10"), or that it's empty.
+        std::string ColourWhat(const ColourPreset& c)
+        {
+            if (!c.used)
+                return L("Vacío.", "Empty.");
+            struct Part { float v; const char* es; const char* en; const char* unit; };
+            const Part parts[] = { { c.hue, "Tono", "Hue", "°" }, { c.temperature * 100.0f, "Temperatura", "Temperature", "" },
+                { c.tint * 100.0f, "Tinte", "Tint", "" }, { c.brightness, "Brillo", "Brightness", "" },
+                { (c.contrast - 1.0f) * 100.0f, "Contraste", "Contrast", "" }, { (c.saturation - 1.0f) * 100.0f, "Saturación", "Saturation", "" },
+                { (c.gamma - 1.0f) * 100.0f, "Gamma", "Gamma", "" } };
+            std::string t;
+            for (const Part& p : parts)
+            {
+                const int v = int(std::lround(p.v));
+                if (v == 0)
+                    continue;
+                char one[64];
+                snprintf(one, sizeof(one), "%s%s %+d%s", t.empty() ? "" : ", ", L(p.es, p.en), v, p.unit);
+                t += one;
+            }
+            return t.empty() ? std::string(L("Los colores del propio juego.", "The game's own colours.")) : t + ".";
+        }
+
+        void ColourPresetLinks()
+        {
+            for (int n = 1; n <= kColourPresets; n++)
+            {
+                const ColourPreset c = GetColourPreset(n);
+                char label[64];
+                snprintf(label, sizeof(label), L("Preajuste %d (%s)", "Preset %d (%s)"), n, c.used ? L("guardado", "saved") : L("vacío", "empty"));
+                static std::string help[kColourPresets];
+                help[n - 1] = ColourWhat(c) + " " + L("Guarda los controles de color (tono, temperatura, tinte, brillo, contraste, saturación y gamma) "
+                                                      "para volver a ellos con Usar. Se guarda al momento, aparte del botón Guardar.",
+                                                      "Keeps the colour controls (hue, temperature, tint, brightness, contrast, saturation and gamma) "
+                                                      "to come back to them with Use. Saved at once, apart from the Save button.");
+                ImGui::PushID(2000 + n);
+                if (ActionRow(label, L("Abrir", "Open"), help[n - 1].c_str()))
+                {
+                    s_colourSlotScroll = ImGui::GetScrollY() / S();
+                    s_colourSlot = n;
+                    s_colourArm.clear();
+                    s_colourSaid.clear();
+                    s_resetScroll = true;
+                    theme::StopGlide();
+                }
+                ImGui::PopID();
+            }
+        }
+
+        // A preset's page.
+        void ColourPresetPage()
+        {
+            const int n = s_colourSlot;
+            const ColourPreset kept = GetColourPreset(n), now = CurrentColour();
+            const bool same = kept.used && SameColour(kept, now);
+            char title[48];
+            snprintf(title, sizeof(title), L("PREAJUSTE DE COLOR %d", "COLOUR PRESET %d"), n);
+            Section(title);
+            Note(ColourWhat(kept).c_str(), kText);
+            ImGui::BeginDisabled(!kept.used || same);
+            if (ActionRow(L("Usar este color", "Use this colour"), L("Usar", "Use"),
+                    L("Pone este preajuste en los controles de la sección Color: la imagen cambia en el momento, y Guardar lo conserva.",
+                      "Puts this preset on the Colour section's controls: the picture changes at once, and Save keeps it.")))
+            {
+                Prefs& d = P();
+                d.hue = kept.hue, d.temperature = kept.temperature, d.tint = kept.tint, d.contrast = kept.contrast;
+                d.saturation = kept.saturation, d.gamma = kept.gamma;
+                d.lookPreset = 6;  // (Custom)
+                settings::Set(Id::Brightness, double(kept.brightness));
+                s_colourArm.clear();
+                s_colourSaid.clear();
+                s_colourSlot = 0;  // (back to the tab, at the presets: the controls show the values)
+                s_pendingScroll = s_colourSlotScroll;
+            }
+            ImGui::EndDisabled();
+            // (an action that replaces or empties the preset: a first tap arms it, its button says to tap again)
+            ImGui::BeginDisabled(same);
+            const bool armSave = s_colourArm == "save";
+            if (ActionRow(L("Guardar el color actual aquí", "Save the current colour here"),
+                    armSave ? L("Tocá otra vez", "Tap again") : L("Guardar", "Save"),
+                    L("Guarda en este preajuste los controles de color como están ahora, en el momento: no hace falta el Guardar del menú.",
+                      "Keeps the colour controls as they are now in this preset, at once: the menu's Save is not needed for it.")))
+            {
+                if (kept.used && !armSave)
+                    s_colourArm = "save";
+                else
+                {
+                    s_colourArm.clear();
+                    s_colourSaid = StoreColourPreset(n, &now) ? L("Guardado.", "Saved.") : L("No se pudo guardar.", "It couldn't be saved.");
+                }
+            }
+            ImGui::EndDisabled();
+            ImGui::BeginDisabled(!kept.used);
+            const bool armClear = s_colourArm == "clear";
+            if (ActionRow(L("Vaciar", "Clear"), armClear ? L("Tocá otra vez", "Tap again") : L("Vaciar", "Clear"),
+                    L("Vacía este preajuste. El color con el que jugás queda como está.", "Empties this preset. The colour you play with stays as it is."),
+                    true))
+            {
+                if (!armClear)
+                    s_colourArm = "clear";
+                else
+                {
+                    s_colourArm.clear();
+                    s_colourSaid = StoreColourPreset(n, nullptr) ? L("Vaciado.", "Emptied.") : L("No se pudo guardar.", "It couldn't be saved.");
+                }
+            }
+            ImGui::EndDisabled();
+            if (!s_colourSaid.empty())
+                Note(s_colourSaid.c_str(), kText);
+            if (ActionRow(L("Volver", "Back"), L("Volver", "Back")))
+            {
+                s_colourArm.clear();
+                s_colourSlot = 0;
+                s_pendingScroll = s_colourSlotScroll;
             }
         }
 
@@ -541,6 +799,7 @@ namespace port
                     P().fov = int(std::lround(fov));
             }
             HudEditorRow();
+            ResetRow(0);
 
             Section(L("PRESENTACIÓN", "PRESENTATION"));
             {
@@ -649,11 +908,13 @@ namespace port
                             "itself and tries again later. The HUD, the controls and the menus are never warped. Off by default."));
             }
             SbRow(Id::VSync);
+            ResetRow(1);
 
             Section(L("TEXTURAS Y SOMBRAS", "TEXTURES AND SHADOWS"));
             SbRow(Id::Anisotropy);
             SbRow(Id::Mipmaps);
             SbRow(Id::ShadowResolution);
+            ResetRow(2);
 
             Section(L("COLOR", "COLOUR"));
             {
@@ -685,11 +946,29 @@ namespace port
                     P().temperature = t / 100.0f;
                     custom = true;
                 }
+                float hue = P().hue;
+                if (Slider(L("Tono", "Hue"), &hue, -180.0f, 180.0f, 5.0f, "%+.0f°",
+                        L("Gira todos los colores de la imagen del juego por la rueda de colores, en grados. 0: los colores del propio juego.",
+                          "Turns every colour of the game's picture round the colour wheel, in degrees. 0: the game's own colours.")))
+                {
+                    P().hue = hue;
+                    custom = true;
+                }
+                float tint = P().tint * 100.0f;
+                if (Slider(L("Tinte", "Tint"), &tint, -100.0f, 100.0f, 5.0f, "%+.0f",
+                        L("Magenta (+) o verde (-), para corregir una pantalla que tira hacia uno de los dos.",
+                          "Magenta (+) or green (-), to correct a screen that leans to one of them.")))
+                {
+                    P().tint = tint / 100.0f;
+                    custom = true;
+                }
             }
             if (custom)
                 P().lookPreset = 6;
             SbRow(Id::DisplayGamma);
             PreviewRow();
+            ColourPresetLinks();
+            ResetRow(3);
 
             Section(L("MODO PS1", "PS1 MODE"));
             Toggle(L("Modo PS1", "PS1 mode"), &P().ps1,
@@ -738,6 +1017,7 @@ namespace port
             }
             ImGui::EndDisabled();
             PreviewRow();
+            ResetRow(4);
 
             Section(L("DETALLE DEL JUEGO", "THE GAME'S DETAIL"));
             {
@@ -797,11 +1077,35 @@ namespace port
                 Choice(L("Desenfoque de movimiento", "Motion blur"), &P().gameMotionBlur, es ? onOff : onOffEn, 2,
                     L("El desenfoque del propio juego a alta velocidad. Se aplica al instante.",
                       "The game's own blur at speed. Applies at once."));
+                // Shadows, bloom and particles (game/carbon/graphics_options.cpp), at once.
+                auto onOffRow = [&](const char* label, bool* v, const char* help) {
+                    int k = *v ? 1 : 0;
+                    if (Choice(label, &k, es ? onOff : onOffEn, 2, help))
+                        *v = k != 0;
+                };
+                onOffRow(L("Sombras", "Shadows"), &P().gameShadows,
+                    L("La sombra debajo de cada auto y las de los objetos de la ciudad. Apagadas: el juego no las dibuja, un poco más "
+                      "rápido, pero los autos se ven como flotando. Se aplica al instante.",
+                      "The shadow under each car and those of the city's objects. Off: the game doesn't draw them, a little faster, "
+                      "but the cars look as if floating. Applies at once."));
+                onOffRow(L("Resplandor (bloom)", "Bloom"), &P().gameBloom,
+                    L("El brillo que se derrama alrededor de las luces y el cielo. Apagado: la imagen más limpia y la GPU se ahorra sus "
+                      "pasadas (más en los teléfonos débiles). Se aplica al instante.",
+                      "The glow that spills round lights and the sky. Off: a cleaner picture, and the GPU saves its passes (more so on "
+                      "weak phones). Applies at once."));
+                onOffRow(L("Partículas", "Particles"), &P().gameParticles,
+                    L("Los efectos de partículas del juego: humo de las ruedas, chispas, polvo, agua. Apagadas: más rápido donde hay "
+                      "muchas, en un teléfono débil. Se aplica al instante.",
+                      "The game's particle effects: tyre smoke, sparks, dust, water. Off: faster where there are many of them, on a "
+                      "weak phone. Applies at once."));
             }
+            ResetRow(5);
 
             // The GPU driver, last (as the MH ports' Graphics > Advanced): port_driver.cpp.
             if (menu::DriverRows())
                 Leave(After::Restart);
+            ResetRow(6);
+            ResetRow(-1);
         }
 
         // The preview: the picture alone, a bar along the bottom.
@@ -863,6 +1167,106 @@ namespace port
             ImGui::PopStyleColor();
         }
 
+        // The low-end mode's levels, as the MH ports' low_end: Toaster and Brick set their choices in the draft at once (each
+        // still changeable afterwards; SAVE keeps them); back from them, what they lowered comes back where it still has
+        // the value they set: to the low-end mode's own choices (On, or Auto on a Mali) or to the game's (Off, Auto
+        // elsewhere). The low-end mode itself (internal resolution 1x, no anti-aliasing by default, bilinear scaling)
+        // starts with the next start, as before.
+        constexpr int kToasterFps = 30, kToasterScale = 25;
+        void LowEndLevel(int level)
+        {
+            Prefs& d = P();
+            const int was = d.lowEnd;
+            d.lowEnd = level;
+            const bool toaster = level == kLowEndToaster || level == kLowEndBrick;
+            const bool wasToaster = was == kLowEndToaster || was == kLowEndBrick;
+            if (toaster)
+            {
+                // Toaster: the battery and the heat first. 30 FPS, the lowest 3D resolution, no effects, the least of
+                // the reflections and the world's small far things, no anti-aliasing.
+                d.fps = kToasterFps;
+                d.sceneScale = kToasterScale;
+                d.gameMotionBlur = 0;
+                d.gameShadows = d.gameBloom = d.gameParticles = false;
+                d.gameRoadReflection = false;
+                d.gameCarReflections = 0;
+                d.gameWorldDetail = std::min(d.gameWorldDetail, 1);
+                settings::Set(Id::AntiAliasing, 0.0);
+                // Brick: its textures follow the level (BrickTextures), with the picture's pixels sharp.
+                if (level == kLowEndBrick)
+                    d.sharpPixels = true;
+                else if (was == kLowEndBrick)
+                    d.sharpPixels = false;
+            }
+            else if (wasToaster)
+            {
+                const bool mali = std::strstr(GpuName(), "Mali") != nullptr;
+                const bool low = level == kLowEndOn || (level == kLowEndAuto && mali);
+                if (d.fps == kToasterFps)
+                    d.fps = Prefs{}.fps;
+                if (d.sceneScale == kToasterScale)
+                    d.sceneScale = 0;
+                d.gameShadows = d.gameBloom = d.gameParticles = true;
+                if (was == kLowEndBrick)
+                    d.sharpPixels = false;
+                if (!d.gameRoadReflection)
+                    d.gameRoadReflection = !(low && SmallMali());
+                if (d.gameCarReflections == 0)
+                    d.gameCarReflections = low ? (SmallMali() ? 0 : 2) : 3;
+                if (d.gameWorldDetail <= 1)
+                    d.gameWorldDetail = low ? 1 : 3;
+                if (!low && d.gameMotionBlur == 0)
+                    d.gameMotionBlur = 1;
+                if (settings::GetInt(Id::AntiAliasing) == 0)
+                    settings::Reset(Id::AntiAliasing);
+            }
+            fps::Apply();
+        }
+
+        const char* LowEndHelp(int level)
+        {
+            switch (level)
+            {
+            case kLowEndOn:
+                return L("Sí: los cuadros antes que el aspecto, para un teléfono débil. Resolución interna 1x, sin antialiasing, "
+                         "escalado lineal y menos detalle y reflejos del juego, y la resolución 3D que mantiene la carrera jugable "
+                         "en este teléfono. Se aplica al reiniciar; después podés cambiar cada opción.",
+                         "On: frames before looks, for a weak phone. Internal resolution 1x, no anti-aliasing, linear scaling, less of "
+                         "the game's detail and reflections, and the 3D resolution that keeps a race playable on this phone. Applies at "
+                         "the next start; you can still change each option afterwards.");
+            case kLowEndOff:
+                return L("No: el juego como lo dejan las opciones, con la resolución y los cuadros que elegiste. Sí cambia aspecto por "
+                         "cuadros en un teléfono débil; Tostadora, por batería y un teléfono fresco.",
+                         "Off: the game as the options make it, at the resolution and frame rate you chose. On trades looks for frames "
+                         "on a weak phone; Toaster trades them for battery and a cool phone.");
+            case kLowEndToaster:
+                return L("Tostadora: la batería y el calor del teléfono antes que todo. 30 FPS parejos (la mitad del trabajo que a 60), "
+                         "la resolución 3D al mínimo (25 %), sin efectos (sombras, resplandor, partículas, desenfoque), los reflejos y "
+                         "el detalle lejano al mínimo y sin antialiasing. La imagen más simple, para carreras largas con una sola carga. "
+                         "Las opciones cambian al elegirla; lo de gama baja (resolución interna 1x) al reiniciar. Después podés cambiar "
+                         "cada una.",
+                         "Toaster: the battery and the phone's heat before everything. A steady 30 FPS (half the work of 60), the lowest "
+                         "3D resolution (25 %), no effects (shadows, bloom, particles, motion blur), the least of the reflections and far "
+                         "detail, and no anti-aliasing. The plainest picture, for long sessions on one charge. The options change when you "
+                         "pick it; the low-end part (internal resolution 1x) at the next start. You can still change each of them "
+                         "afterwards.");
+            case kLowEndBrick:
+                return L("Ladrillo: debajo de Tostadora, para los teléfonos más débiles. Todo lo de Tostadora y además las texturas del "
+                         "mundo a la dieciseisava parte de su tamaño, dibujadas como bloques grandes y nítidos, con los píxeles de la "
+                         "imagen nítidos: menos para leer en cada cuadro. Se ve pixelado, un poco como la PS1, pero no se agrega nada por "
+                         "el aspecto (eso es el modo PS1). Después podés cambiar cada ajuste de Tostadora.",
+                         "Brick: below Toaster, for the weakest phones. Everything Toaster does, and the world's textures at a sixteenth "
+                         "of their size, drawn as big sharp blocks, with the picture's pixels sharp: less to read each frame. It looks "
+                         "blocky, a little like the PS1, but nothing is added for the look (that is the PS1 mode). You can still change "
+                         "each of Toaster's settings afterwards.");
+            default:
+                return L("Auto: el modo gama baja se prende solo donde hace falta (los teléfonos con GPU Mali). Sí cambia aspecto por "
+                         "cuadros; Tostadora, por batería y un teléfono fresco; Ladrillo, para los más débiles. Se aplica al reiniciar.",
+                         "Auto: the low-end mode turns itself on where it is needed (phones with a Mali GPU). On trades looks for "
+                         "frames; Toaster trades them for battery and a cool phone; Brick, for the weakest. Applies at the next start.");
+            }
+        }
+
         void TabPerformance()
         {
             Section(L("CONTADOR", "COUNTER"));
@@ -878,20 +1282,27 @@ namespace port
                 fps::Apply();
             Section(L("GAMA BAJA", "LOW END"));
             {
-                static const char* modes[] = { "Auto", "Sí", "No" };
-                static const char* modesEn[] = { "Auto", "On", "Off" };
-                P().lowEnd = std::clamp(P().lowEnd, 0, 2);
-                Choice(L("Modo gama baja", "Low-end mode"), &P().lowEnd, P().lang == Lang::Es ? modes : modesEn, 3,
-                    L("Menos resolución y efectos para que el juego vaya más fluido en teléfonos más débiles. Auto: se activa solo "
-                      "donde hace falta. Se aplica al reiniciar.",
-                      "Less resolution and fewer effects so the game runs smoother on weaker phones. Auto: on by itself where it is "
-                      "needed. Applies at the next start."));
+                static const char* modes[] = { "Auto", "Sí", "No", "Tostadora", "Ladrillo" };
+                static const char* modesEn[] = { "Auto", "On", "Off", "Toaster", "Brick" };
+                int level = std::clamp(P().lowEnd, 0, 4);
+                if (level != P().lowEnd)
+                    P().lowEnd = level;
+                if (Choice(L("Modo gama baja", "Low-end mode"), &level, P().lang == Lang::Es ? modes : modesEn, 5, LowEndHelp(P().lowEnd)))
+                    LowEndLevel(level);
                 char now[160];
-                snprintf(now, sizeof(now), "%s: %s", L("Ahora", "Now"), LowEndActive() ? L("activo", "on") : L("apagado", "off"));
+                const int lv = P().lowEnd;
+                const bool next = lv == kLowEndOn || lv == kLowEndToaster || lv == kLowEndBrick ||
+                    (lv == kLowEndAuto && std::strstr(GpuName(), "Mali") != nullptr);
+                if (next != LowEndActive())
+                    snprintf(now, sizeof(now), "%s: %s · %s: %s", L("Ahora", "Now"), LowEndActive() ? L("activo", "on") : L("apagado", "off"),
+                        L("al reiniciar", "at the next start"), next ? L("activo", "on") : L("apagado", "off"));
+                else
+                    snprintf(now, sizeof(now), "%s: %s", L("Ahora", "Now"), LowEndActive() ? L("activo", "on") : L("apagado", "off"));
                 Note(now);
             }
             Section(L("MOTOR", "ENGINE"));
             SbRow(Id::AsyncShaders);
+            ResetRow(-1);
         }
 
         void TabTouch()
@@ -939,6 +1350,7 @@ namespace port
                     L("Mover, agrandar, cambiar la opacidad, ocultar, perfiles, exportar e importar.", "Move, resize, fade, hide, profiles, export and import.")))
                 Leave(After::Editor);
             HudEditorRow();
+            ResetRow(0);
             Section(L("INCLINACIÓN (GIROSCOPIO)", "TILT (MOTION)"));
             const bool tilt = touch::TiltAvailable();
             ImGui::BeginDisabled(!tilt);
@@ -953,6 +1365,7 @@ namespace port
             ImGui::EndDisabled();
             if (!tilt)
                 Note(L("Este aparato no tiene acelerómetro.", "This device has no accelerometer."));
+            ResetRow(1);
             Section(L("VIBRACIÓN DEL JUEGO", "THE GAME'S RUMBLE"));
             {
                 // (as our MH ports' Game rumble on the phone, with its strength)
@@ -975,6 +1388,7 @@ namespace port
                     haptics::Sample();
                 }
             }
+            ResetRow(2);
             Section(L("OCULTAR Y PERSONALIZAR", "HIDE AND CUSTOMIZE"));
             Toggle(L("Pulsación larga oculta los controles", "Long press hides the controls"), &P().longPressHide,
                 L("Mantené apretado un lugar vacío de la pantalla y se esconden todos los controles (para mirar la carrera o sacar "
@@ -993,6 +1407,8 @@ namespace port
                     pics::RequestAdd();
             }
             ImGui::EndDisabled();
+            ResetRow(3);
+            ResetRow(-1);
         }
 
         // ---- Controller > Map a controller, Keys (pages in place of the tab's rows) ----------------------------------
@@ -1286,6 +1702,7 @@ namespace port
                        "cambiarlas.",
                        "With a keyboard connected its keys show here (W/S gas and brake, A/D steering, the arrows...), to change "
                        "them."));
+            ResetRow(-1);
         }
 
         void TabSound()
@@ -1296,6 +1713,7 @@ namespace port
             SbRow(Id::MuteInBackground);
             Note(L("El volumen de música y efectos por separado está en las opciones de audio del propio juego.",
                    "Music and effects volumes are in the game's own audio options."));
+            ResetRow(-1);
         }
 
         std::string LatestLog()
@@ -1366,6 +1784,7 @@ namespace port
                     k = i;
             if (Choice(L("Registros guardados", "Logs kept"), &k, keptNames, 4, nullptr))
                 P().logsKept = kept[k];
+            ResetRow(-1);
             Section(L("AVANZADO", "ADVANCED"));
             if (ActionRow(L("Borrar caché de shaders", "Clear the shader cache"), L("Borrar", "Clear"),
                     L("Se vuelven a compilar al jugar (tirones la primera vez).", "They compile again while playing (hitches the first time)."), true))
@@ -1475,6 +1894,8 @@ namespace port
     void MenuOpened()
     {
         s_licenses = false;
+        s_colourSlot = 0;
+        s_reset.on = false;
         s_lookPreview = false;
         s_ask = false;
         s_sub = Sub::None;
@@ -1490,8 +1911,16 @@ namespace port
     {
         void Back()
         {
-            if (s_ask)
+            if (s_reset.on)
+                s_reset.on = false;
+            else if (s_ask)
                 s_ask = false;  // keep editing
+            else if (s_colourSlot > 0)
+            {
+                s_colourArm.clear();
+                s_colourSlot = 0;
+                s_pendingScroll = s_colourSlotScroll;
+            }
             else if (s_lookPreview)
             {
                 s_lookPreview = false;
@@ -1599,7 +2028,8 @@ namespace port
         if (!pending)
             for (bool& t : s_tabDirty)
                 t = false;
-        ImGui::BeginDisabled(s_ask || s_capture >= 0);
+        const bool asking = s_ask || s_reset.on || s_capture >= 0;
+        ImGui::BeginDisabled(asking);
         ImGui::SetCursorScreenPos(ImVec2(wb.x - 156 * s - 150 * s, wa.y + 10 * s));
         if (Button(pending ? L("GUARDAR##save", "SAVE##save") : L("GUARDADO##save", "SAVED##save"), ImVec2(142 * s, 50 * s), pending, pending))
             SaveChanges();
@@ -1613,7 +2043,7 @@ namespace port
             s_capture = -1;
             menu::Back();
         }
-        else if (!s_ask && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight) || ImGui::IsKeyPressed(ImGuiKey_Escape)))
+        else if (!asking && (ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight) || ImGui::IsKeyPressed(ImGuiKey_Escape)))
             menu::Back();
         ImGui::EndDisabled();
 
@@ -1626,13 +2056,14 @@ namespace port
         {
             const int t = kTabOrder[slot];
             ImGui::SetCursorScreenPos(ImVec2(wa.x, top + float(slot) * (tabH + 8 * s)));
-            ImGui::BeginDisabled(s_ask || s_capture >= 0);
+            ImGui::BeginDisabled(asking);
             if (theme::Tab(TabName(t), s_tab == t, ImVec2(tabW, tabH), IconOfTab(t)) && s_tab != t)
             {
                 s_tab = t;
                 s_licenses = false;
                 s_sub = Sub::None;
                 s_capture = -1;
+                s_colourSlot = 0;
                 s_resetScroll = true;
                 theme::StopGlide();
             }
@@ -1657,8 +2088,8 @@ namespace port
             ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoScrollbar);
         // A finger moves the list as an Android list (theme::DragScroll: past the slop, up or down; a flick glides; a
         // touch on a gliding list only stops it); the rows take only a clean tap (theme: Tapped).
-        ImGui::BeginDisabled(s_ask || s_capture >= 0);
-        theme::DragScroll(!s_ask && s_capture < 0);
+        ImGui::BeginDisabled(asking);
+        theme::DragScroll(!asking);
         if (s_resetScroll)
         {
             ImGui::SetScrollY(0.0f);
@@ -1677,6 +2108,8 @@ namespace port
             ImGui::PopStyleColor();
             ImGui::PopFont();
         }
+        else if (s_colourSlot > 0 && s_tab == kGraphics)
+            ColourPresetPage();
         else
             switch (s_tab)
             {
@@ -1797,6 +2230,47 @@ namespace port
             if (Button(L("SEGUIR EDITANDO##askback", "KEEP EDITING##askback"), ImVec2(bw, bh), false) ||
                 ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight) || ImGui::IsKeyPressed(ImGuiKey_Escape))
                 s_ask = false;
+            ImGui::End();
+        }
+        if (s_reset.on)
+        {
+            // Reset this section / this page? Over the menu, dimmed: RESET / CANCEL.
+            ImGui::SetNextWindowPos(ImVec2(0, 0));
+            ImGui::SetNextWindowSize(io.DisplaySize);
+            ImGui::SetNextWindowFocus();
+            ImGui::Begin("##port_menu_reset", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+            d = ImGui::GetWindowDrawList();
+            d->AddRectFilled(ImVec2(0, 0), io.DisplaySize, Alpha(pal::VOID_, 0.72f));
+            const float pw = std::min(620 * s, io.DisplaySize.x - 40 * s), ph = 236 * s;
+            const ImVec2 pa((io.DisplaySize.x - pw) * 0.5f, (io.DisplaySize.y - ph) * 0.5f), pb(pa.x + pw, pa.y + ph);
+            Plate(d, pa, pb, 18 * s, true, 0.97f);
+            const bool page = s_reset.block < 0;
+            Hud(d, ImVec2(pa.x + 28 * s, pa.y + 22 * s), 22, kText, page ? L("¿RESTABLECER ESTA PÁGINA?", "RESET THIS PAGE?")
+                                                                          : L("¿RESTABLECER ESTA SECCIÓN?", "RESET THIS SECTION?"), 0.6f, 0.1f);
+            NeonLine(d, ImVec2(pa.x + 28 * s, pa.y + 62 * s), ImVec2(pa.x + 200 * s, pa.y + 62 * s), pal::NEON, 1.6f * s);
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s, pa.y + 78 * s));
+            ImGui::PushTextWrapPos(pb.x - 28 * s);
+            ImGui::PushFont(nullptr, TextSize(16));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(kText));
+            ImGui::TextUnformatted(page ? L("Las opciones de esta página vuelven a como vienen en este teléfono. Nada se escribe hasta que toques GUARDAR.",
+                                            "This page's options go back as they come on this phone. Nothing is written until you tap SAVE.")
+                                        : L("Las opciones de esta sección vuelven a como vienen en este teléfono. Nada se escribe hasta que toques GUARDAR.",
+                                            "This section's options go back as they come on this phone. Nothing is written until you tap SAVE."));
+            ImGui::PopStyleColor();
+            ImGui::PopFont();
+            ImGui::PopTextWrapPos();
+            const float bw = (pw - 56 * s - 12 * s) / 2.0f, bh = 52 * s, by = pb.y - bh - 22 * s;
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s, by));
+            if (Button(L("RESTABLECER##resetyes", "RESET##resetyes"), ImVec2(bw, bh), true))
+            {
+                ResetBlock(s_reset.tab, s_reset.block);
+                s_reset.on = false;
+                ui::Toast(L("Restablecido: tocá GUARDAR para conservarlo", "Reset: tap SAVE to keep it"), 2.5);
+            }
+            ImGui::SetCursorScreenPos(ImVec2(pa.x + 28 * s + bw + 12 * s, by));
+            if (Button(L("CANCELAR##resetno", "CANCEL##resetno"), ImVec2(bw, bh), false) || ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight) ||
+                ImGui::IsKeyPressed(ImGuiKey_Escape))
+                s_reset.on = false;
             ImGui::End();
         }
         ImGui::PopStyleVar(2);

@@ -19,7 +19,7 @@ namespace port::look
 // look0: the PS1 grid's cells across and down (0: off), the dither's strength, levels a channel - 1
 // look1: contrast, saturation, gamma, temperature (-1 cool .. +1 warm)
 // look2: the tone table on, sharp pixels on, scanlines, the frame's parity
-// look3: the window's pixels a source texel, across and down
+// look3: the window's pixels a source texel, across and down; the hue's turn (radians), the tint (-1 green .. +1 magenta)
 layout(set = 0, binding = 1) uniform sampler2D toneTable;
 
 vec3 lookTone(vec3 c)
@@ -31,8 +31,15 @@ vec3 lookTone(vec3 c)
 
 vec3 lookGrade(vec3 c)
 {
-    float t = p.look1.w;
-    c *= vec3(1.0 + 0.10 * t, 1.0 + 0.015 * t, 1.0 - 0.13 * t);
+    if (p.look3.z != 0.0)
+    {
+        // Round the grey axis (Rodrigues): every colour turned by the same angle on the wheel, the greys kept.
+        const vec3 k = vec3(0.57735027);
+        float ca = cos(p.look3.z), sa = sin(p.look3.z);
+        c = max(c * ca + cross(k, c) * sa + k * dot(k, c) * (1.0 - ca), 0.0);
+    }
+    float t = p.look1.w, n = p.look3.w;
+    c *= vec3(1.0 + 0.10 * t + 0.05 * n, 1.0 + 0.015 * t - 0.11 * n, 1.0 - 0.13 * t + 0.05 * n);
     float l = dot(c, vec3(0.299, 0.587, 0.114));
     c = mix(vec3(l), c, p.look1.y);
     c = clamp((c - 0.5) * p.look1.x + 0.5, 0.0, 1.0);
@@ -378,6 +385,8 @@ void main()
         o.saturation = std::clamp(p.saturation, 0.0f, 2.0f);
         o.gamma = std::clamp(p.gamma, 0.6f, 1.6f);
         o.temperature = std::clamp(p.temperature, -1.0f, 1.0f);
+        o.hue = std::clamp(p.hue, -180.0f, 180.0f) * 3.14159265f / 180.0f;
+        o.tint = std::clamp(p.tint, -1.0f, 1.0f);
         o.ps1 = p.ps1;
         o.sharp = p.sharpPixels && !p.ps1;
         o.ps1Lines = float(std::clamp(p.ps1Lines, 120, 720));
@@ -385,7 +394,7 @@ void main()
         o.ps1Dither = std::clamp(p.ps1Dither, 0.0f, 1.0f);
         o.ps1Scan = std::clamp(p.ps1Scan, 0.0f, 1.0f);
         const bool neutral = std::fabs(o.contrast - 1.0f) < 0.005f && std::fabs(o.saturation - 1.0f) < 0.005f && std::fabs(o.gamma - 1.0f) < 0.005f &&
-            std::fabs(o.temperature) < 0.005f;
+            std::fabs(o.temperature) < 0.005f && std::fabs(o.hue) < 0.001f && std::fabs(o.tint) < 0.005f;
         o.active = o.ps1 || o.sharp || !neutral;
         return o;
     }
@@ -395,7 +404,7 @@ void main()
         const float rows = p.ps1 ? std::min(p.ps1Lines, float(std::max(dh, 1))) : 0.0f;
         const float cols = p.ps1 ? std::round(rows * float(dw) / float(std::max(dh, 1))) : 0.0f;
         const float v[16] = { cols, rows, p.ps1Dither, p.ps1Levels, p.contrast, p.saturation, p.gamma, p.temperature, tone ? 1.0f : 0.0f,
-            p.sharp ? 1.0f : 0.0f, p.ps1Scan, float(frame & 1), float(dw) / float(std::max(w, 1u)), float(dh) / float(std::max(h, 1u)), 0.0f, 0.0f };
+            p.sharp ? 1.0f : 0.0f, p.ps1Scan, float(frame & 1), float(dw) / float(std::max(w, 1u)), float(dh) / float(std::max(h, 1u)), p.hue, p.tint };
         std::copy(v, v + 16, out);
     }
 

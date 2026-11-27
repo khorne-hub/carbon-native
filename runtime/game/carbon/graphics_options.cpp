@@ -29,6 +29,28 @@
 //     some 40 or 25 m away: traffic, rivals and cops appeared in front of
 //     the player out of nothing (the game's 12 px draws a car from ~130 m).
 //     Both draws now run with the game's value (put back right after).
+//
+//   - Shadows: the players' render list (sub_824EDFE0) records some draws
+//     straight into numbered buckets of the frame's command list (begin
+//     sub_825047B0, end sub_82504978) and queues a command that draws a bucket
+//     on the render thread (sub_8251BF58 -> sub_8251F0F8, whose record holds
+//     +8 the view, +12 the bucket's name, +16 its number): "WorldModelShadow"
+//     (the world models' shadows, sub_825C4898), "CarAmbientShadow" (the
+//     shadow under each car, from the cars' draw), "WorldModelShadowRVM" (the
+//     mirror's, sub_824EFA40). Off: those buckets aren't drawn (the next
+//     frame records them afresh).
+//
+//   - Bloom: the visual treatment (sub_82507908, the frame's last pass of the
+//     game) adds the bloom picture times fBloomScale (visualtreatment.fx: its
+//     handle at +136 of the effect at 0x82C652C4; the effect's SetFloat is
+//     sub_824EAE88). Off: 0 there, and the post-processing chain
+//     (sub_824ECBE8) skips the "DownScaleForBloom" downscales that make it
+//     (sub_8250C588; not those of the speed blur's own chain, sub_82506580).
+//
+//   - Particles: the emitters' draw (sub_824E0190, its "EMITTER_SYSTEM"
+//     texture pages: smoke, sparks, dust, rain) and the next effects list
+//     (sub_82510160, also skipped while the game pauses its rendering: the
+//     byte at 0x82C65044). Off: neither draws.
 #include <stdafx.h>
 #include <kernel/function.h>
 #include <game/hfr.h>
@@ -58,6 +80,14 @@ extern "C" PPC_FUNC(__imp__sub_825AA5E0);
 extern "C" PPC_FUNC(__imp__sub_822C99A0);
 extern "C" PPC_FUNC(__imp__sub_8236AAE8);
 extern "C" PPC_FUNC(__imp__sub_8231DEC8);
+extern "C" PPC_FUNC(__imp__sub_8251F0F8);
+extern "C" PPC_FUNC(__imp__sub_824ECBE8);
+extern "C" PPC_FUNC(__imp__sub_82506580);
+extern "C" PPC_FUNC(__imp__sub_8250C588);
+extern "C" PPC_FUNC(__imp__sub_82507908);
+extern "C" PPC_FUNC(__imp__sub_824EAE88);
+extern "C" PPC_FUNC(__imp__sub_824E0190);
+extern "C" PPC_FUNC(__imp__sub_82510160);
 
 PPC_FUNC(sub_82506AA0)
 {
@@ -105,6 +135,10 @@ namespace
     // same faces, their draws left out: a cube of one plain colour, car_cube.h).
     int s_envOffMode = 0;
     bool s_cubeBlank = false;  // the option Off (mode 0): the renderer leaves out the draws into the cube's faces
+    // Measuring the parts of Shadows, Bloom and Particles off: "set shadowparts N" (bit 0 the world models', bit 1 the
+    // cars'), "set bloomchain 0" (bloom off keeps the downscales), "set fx2 0" (particles off keeps the second list).
+    int s_shadowParts = 3;
+    bool s_bloomChain = true, s_fx2 = true;
 
     void ReadPokes()
     {
@@ -148,6 +182,15 @@ namespace
                 else if (!std::strcmp(key, "mirror")) s_mirrorGame = iv != 0;
                 else if (!std::strcmp(key, "envoff")) s_envOffMode = iv;
                 else if (!std::strcmp(key, "blur")) pr.gameMotionBlur = iv;
+                else if (!std::strcmp(key, "shadows")) pr.gameShadows = iv != 0;
+                else if (!std::strcmp(key, "bloom")) pr.gameBloom = iv != 0;
+                else if (!std::strcmp(key, "particles")) pr.gameParticles = iv != 0;
+                else if (!std::strcmp(key, "lowend")) pr.lowEnd = iv;  // (Brick's textures: live)
+                else if (!std::strcmp(key, "hue")) pr.hue = float(iv);
+                else if (!std::strcmp(key, "tint")) pr.tint = float(iv) / 100.0f;
+                else if (!std::strcmp(key, "shadowparts")) s_shadowParts = iv;
+                else if (!std::strcmp(key, "bloomchain")) s_bloomChain = iv != 0;
+                else if (!std::strcmp(key, "fx2")) s_fx2 = iv != 0;
                 // (Measuring: the 3D resolution, live at the next swap; the frame rate forced, 0 lets go; the
                 // presenter's tone pass and UI, video::SetPresentDev.)
                 else if (!std::strcmp(key, "scale")) pr.sceneScale = iv;
@@ -685,6 +728,131 @@ PPC_FUNC(sub_822C99A0)
 #else
     __imp__sub_822C99A0(ctx, base);
 #endif
+}
+
+#ifdef __ANDROID__
+namespace
+{
+    // The buckets' names (strings in the game's data, the command's +12).
+    constexpr uint32_t kWorldModelShadow = 0x8209B478, kCarAmbientShadow = 0x8209B498, kWorldModelShadowRvm = 0x8209B560;
+    constexpr uint32_t kVisualTreatmentFx = 0x82C652C4;  // the visual treatment's effect (its fBloomScale handle at +136)
+    thread_local int t_postChain = 0;    // in the post-processing chain (sub_824ECBE8), not in the speed blur's (sub_82506580)
+    thread_local bool t_visualTreatment = false;
+
+    void LogOnce(bool& done, const char* what)
+    {
+        if (!done)
+        {
+            done = true;
+            fprintf(stderr, "[detail] %s\n", what);
+        }
+    }
+}
+#endif
+
+// A recorded bucket drawn (the render thread): the shadows' left out while Shadows is off.
+PPC_FUNC(sub_8251F0F8)
+{
+#ifdef __ANDROID__
+    if (!port::P().gameShadows)
+    {
+        const uint32_t name = PPC_LOAD_U32(ctx.r3.u32 + 12);
+        if (((s_shadowParts & 1) && (name == kWorldModelShadow || name == kWorldModelShadowRvm)) || ((s_shadowParts & 2) && name == kCarAmbientShadow))
+        {
+            static bool logged = false;
+            LogOnce(logged, "shadows off: the world models' and the cars' shadows not drawn");
+            return;
+        }
+    }
+#endif
+    __imp__sub_8251F0F8(ctx, base);
+}
+
+PPC_FUNC(sub_824ECBE8)
+{
+#ifdef __ANDROID__
+    t_postChain++;
+    __imp__sub_824ECBE8(ctx, base);
+    t_postChain--;
+#else
+    __imp__sub_824ECBE8(ctx, base);
+#endif
+}
+
+PPC_FUNC(sub_82506580)
+{
+#ifdef __ANDROID__
+    const int was = t_postChain;
+    t_postChain = 0;
+    __imp__sub_82506580(ctx, base);
+    t_postChain = was;
+#else
+    __imp__sub_82506580(ctx, base);
+#endif
+}
+
+// DownScale4x4 (r3 the source, r4 the texture it resolves into): the bloom's two in the post-processing chain left out
+// while Bloom is off (nothing reads their picture then: fBloomScale is 0).
+PPC_FUNC(sub_8250C588)
+{
+#ifdef __ANDROID__
+    if (t_postChain > 0 && !port::P().gameBloom && s_bloomChain)
+    {
+        static bool logged = false;
+        LogOnce(logged, "bloom off: its downscales not drawn, fBloomScale 0");
+        return;
+    }
+#endif
+    __imp__sub_8250C588(ctx, base);
+}
+
+PPC_FUNC(sub_82507908)
+{
+#ifdef __ANDROID__
+    t_visualTreatment = true;
+    __imp__sub_82507908(ctx, base);
+    t_visualTreatment = false;
+#else
+    __imp__sub_82507908(ctx, base);
+#endif
+}
+
+// An effect's SetFloat (r3 the effect's platform part, r4 the parameter's handle, r5 the float): the visual treatment's
+// fBloomScale 0 while Bloom is off.
+PPC_FUNC(sub_824EAE88)
+{
+#ifdef __ANDROID__
+    if (t_visualTreatment && !port::P().gameBloom)
+    {
+        const uint32_t fx = PPC_LOAD_U32(kVisualTreatmentFx);
+        if (fx >= 0x40000000u && ctx.r4.u32 == PPC_LOAD_U32(fx + 136) && ctx.r5.u32 >= 0x40000000u)
+            PPC_STORE_U32(ctx.r5.u32, 0);
+    }
+#endif
+    __imp__sub_824EAE88(ctx, base);
+}
+
+// The emitters' draw (r4 the view) and the next effects list: not while Particles is off.
+PPC_FUNC(sub_824E0190)
+{
+#ifdef __ANDROID__
+    if (!port::P().gameParticles)
+    {
+        static bool logged = false;
+        LogOnce(logged, "particles off: the emitters not drawn");
+        return;
+    }
+#endif
+    __imp__sub_824E0190(ctx, base);
+}
+
+PPC_FUNC(sub_82510160)
+{
+#ifdef __ANDROID__
+    if (!port::P().gameParticles && s_fx2)
+        return;
+#endif
+    __imp__sub_82510160(ctx, base);
 }
 
 PPC_FUNC(sub_825AA5E0)

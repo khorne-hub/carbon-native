@@ -153,6 +153,10 @@ namespace gpu::renderer
         // a mipmapped texture of 256 texels or more loads from its first mip, half the size and a quarter of the
         // memory (a race's decoded textures: ~580 MB -> ~200 MB). NFSMW_TEXTURE_DROP=0/1.
         bool s_dropTopMip = false;
+        // Android port: the low-end mode's Brick (port::BrickTextures, live): every mipmapped texture from its mip 2 (a
+        // sixteenth of its size and memory; mip 1 for one with a single level below), sampled nearest: big sharp blocks,
+        // less for the GPU to read. A change drops the texture cache (ApplyLiveSettings), as Mipmaps does.
+        bool s_brick = false;
         bool s_extraBC = false;   // NFSMW_EXTRA_BC=1: DXT5A, DXT3A and CTX1 decoded too
         bool s_noLinearFilter[64] = {};  // Android port: Xenos texture formats whose host format this GPU can't filter
         VkDevice s_dev = VK_NULL_HANDLE;
@@ -6072,10 +6076,12 @@ void main()
             // Android port: a format this GPU can't filter (Mali: 16-bit
             // UNORM, 32-bit float) is sampled nearest; linear reads black there.
             const bool noFilter = s_noLinearFilter[uint32_t(f.format) & 63];
+            // Brick: a mipmapped texture's blocks sharp (nearest), its smaller levels only (they're all it has).
+            const bool brick = s_brick && maxLevel >= 1;
             uint64_t key = uint64_t(f.clamp_x) | (uint64_t(f.clamp_y) << 3) | (uint64_t(f.clamp_z) << 6) |
                 (uint64_t(f.mag_filter) << 9) | (uint64_t(f.min_filter) << 11) | (uint64_t(f.border_color) << 13) |
                 (uint64_t(f.mip_filter) << 15) | (uint64_t(f.aniso_filter) << 17) | (uint64_t(f.mip_min_level) << 20) |
-                (uint64_t(maxLevel) << 24) | (uint64_t(uint8_t(anisotropy)) << 32) | (uint64_t(noFilter) << 40);
+                (uint64_t(maxLevel) << 24) | (uint64_t(uint8_t(anisotropy)) << 32) | (uint64_t(noFilter) << 40) | (uint64_t(brick) << 41);
             auto& slot = s_samplers[key];
             if (slot)
                 return slot;
@@ -6098,7 +6104,7 @@ void main()
             // Mips as the fetch constant says: point or linear between
             // levels, or the base level only; its level range and bias.
             sci.mipmapMode = f.mip_filter == xenos::TextureFilter::kLinear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
-            if (noFilter)
+            if (noFilter || brick)
             {
                 sci.magFilter = sci.minFilter = VK_FILTER_NEAREST;
                 sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
@@ -6113,7 +6119,7 @@ void main()
             static const float gameAniso[8] = { 1, 1, 2, 4, 8, 16, 1, 1 };
             float aniso = anisotropy > 0 ? float(anisotropy) : gameAniso[uint32_t(f.aniso_filter) & 7];
             aniso = std::min(aniso, s_maxAnisotropy);
-            if (aniso > 1.0f && sci.minFilter == VK_FILTER_LINEAR)
+            if (aniso > 1.0f && sci.minFilter == VK_FILTER_LINEAR && !brick)
             {
                 sci.anisotropyEnable = VK_TRUE;
                 sci.maxAnisotropy = aniso;
@@ -6413,7 +6419,8 @@ void main()
             }
             const bool shadowMap = !cube && !volume && format == 22 && width == 1600 && height == 1600 &&
                 pitchTexels == 1600 && maxLevel == 0;
-            const uint32_t dropLevels = s_dropTopMip && !volume && maxLevel >= 1 && std::max(width, height) >= 256 ? 1u : 0u;
+            const uint32_t dropLevels = s_brick && !volume && maxLevel >= 1 ? std::min(maxLevel, 2u)
+                : s_dropTopMip && !volume && maxLevel >= 1 && std::max(width, height) >= 256 ? 1u : 0u;
             if (shadowMap)
             {
                 auto it = s_shadowTargetsByResolve.find(base);
@@ -13762,6 +13769,18 @@ void main()
                 if (mips != s_loadMips)
                     ApplyMipmaps(mips);
             }
+#ifdef __ANDROID__
+            if (port::BrickTextures() != s_brick)
+            {
+                auto start = std::chrono::steady_clock::now();
+                Flush();
+                s_brick = port::BrickTextures();
+                const size_t textures = DropTextures([](const Texture&) { return true; });
+                fprintf(stderr, "[renderer] Brick %s: %zu textures dropped in %.1f ms (loaded again as they are drawn%s)\n",
+                    s_brick ? "on" : "off", textures, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(),
+                    s_brick ? ", mipmapped ones from their mip 2, sampled nearest" : "");
+            }
+#endif
 #ifndef SB_GAME_CARBON
             const int32_t shadowSetting = settings::GetInt(settings::Id::ShadowResolution);
             if (shadowSetting != s_shadowResolutionSetting)

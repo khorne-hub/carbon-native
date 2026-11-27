@@ -26,6 +26,7 @@ namespace port::look
         bool sharp = false;   // sharp pixels (Filter)
         // The shader's push constants (look0..look3, 64 bytes), filled by Pack.
         float contrast = 1, saturation = 1, gamma = 1, temperature = 0;
+        float hue = 0, tint = 0;  // radians round the wheel; -1 green .. +1 magenta (look3.z, look3.w)
         float ps1Lines = 240, ps1Levels = 31, ps1Dither = 1, ps1Scan = 0.3f;
     };
     Params Current();
