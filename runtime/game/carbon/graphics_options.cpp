@@ -35,10 +35,12 @@
 //     sub_825047B0, end sub_82504978) and queues a command that draws a bucket
 //     on the render thread (sub_8251BF58 -> sub_8251F0F8, whose record holds
 //     +8 the view, +12 the bucket's name, +16 its number): "WorldModelShadow"
-//     (the world models' shadows, sub_825C4898), "CarAmbientShadow" (the
-//     shadow under each car, from the cars' draw), "WorldModelShadowRVM" (the
-//     mirror's, sub_824EFA40). Off: those buckets aren't drawn (the next
-//     frame records them afresh).
+//     (the world models' shadows, sub_825C4898) and "WorldModelShadowRVM" (the
+//     mirror's, sub_824EFA40). Off: those buckets aren't drawn (the next frame
+//     records them afresh). The shadow under each car: a car's draw
+//     (sub_825A4278, CarRenderInfo::Render) calls sub_825A7338 for it, the
+//     car's "CARSHADOW" texture (its render info +1020) on the ground, outside
+//     reflections (Most Wanted's DrawAmbientShadow); off, it returns at once.
 //
 //   - Bloom: the visual treatment (sub_82507908, the frame's last pass of the
 //     game) adds the bloom picture times fBloomScale (visualtreatment.fx: its
@@ -81,6 +83,7 @@ extern "C" PPC_FUNC(__imp__sub_822C99A0);
 extern "C" PPC_FUNC(__imp__sub_8236AAE8);
 extern "C" PPC_FUNC(__imp__sub_8231DEC8);
 extern "C" PPC_FUNC(__imp__sub_8251F0F8);
+extern "C" PPC_FUNC(__imp__sub_825A7338);
 extern "C" PPC_FUNC(__imp__sub_824ECBE8);
 extern "C" PPC_FUNC(__imp__sub_82506580);
 extern "C" PPC_FUNC(__imp__sub_8250C588);
@@ -136,7 +139,8 @@ namespace
     int s_envOffMode = 0;
     bool s_cubeBlank = false;  // the option Off (mode 0): the renderer leaves out the draws into the cube's faces
     // Measuring the parts of Shadows, Bloom and Particles off: "set shadowparts N" (bit 0 the world models', bit 1 the
-    // cars'), "set bloomchain 0" (bloom off keeps the downscales), "set fx2 0" (particles off keeps the second list).
+    // cars' own, bit 2 the whole CarAmbientShadow bucket: the cars' draws issued straight, not only the shadow), "set
+    // bloomchain 0" (bloom off keeps the downscales), "set fx2 0" (particles off keeps the second list).
     int s_shadowParts = 3;
     bool s_bloomChain = true, s_fx2 = true;
 
@@ -757,15 +761,29 @@ PPC_FUNC(sub_8251F0F8)
     if (!port::P().gameShadows)
     {
         const uint32_t name = PPC_LOAD_U32(ctx.r3.u32 + 12);
-        if (((s_shadowParts & 1) && (name == kWorldModelShadow || name == kWorldModelShadowRvm)) || ((s_shadowParts & 2) && name == kCarAmbientShadow))
+        if (((s_shadowParts & 1) && (name == kWorldModelShadow || name == kWorldModelShadowRvm)) || ((s_shadowParts & 4) && name == kCarAmbientShadow))
         {
             static bool logged = false;
-            LogOnce(logged, "shadows off: the world models' and the cars' shadows not drawn");
+            LogOnce(logged, "shadows off: the world models' shadows not drawn");
             return;
         }
     }
 #endif
     __imp__sub_8251F0F8(ctx, base);
+}
+
+// The shadow under a car (r3 the car's render info, r4 the view): not while Shadows is off.
+PPC_FUNC(sub_825A7338)
+{
+#ifdef __ANDROID__
+    if (!port::P().gameShadows && (s_shadowParts & 2))
+    {
+        static bool logged = false;
+        LogOnce(logged, "shadows off: the cars' shadows not drawn");
+        return;
+    }
+#endif
+    __imp__sub_825A7338(ctx, base);
 }
 
 PPC_FUNC(sub_824ECBE8)
