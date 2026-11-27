@@ -140,7 +140,7 @@ namespace port
             for (size_t i = 0; i < settings::kCount; i++)
             {
                 const settings::Option& o = settings::Info(Id(i));
-                if (!o.hidden && !o.forced && RestartWaits(Id(i)))
+                if (!o.hidden && !o.forced && Id(i) != Id::SmoothMotion && RestartWaits(Id(i)))  // (Smooth Motion: RedrawnWaits)
                     out.push_back(Es(o.label));
             }
             if (P().logCapMb != s_boot.logCapMb)
