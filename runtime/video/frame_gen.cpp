@@ -239,9 +239,11 @@ void main()
 
         // The last field's 3x3 median, each component on its own, and in w its confidence (nfsc-fg60): a vector of
         // more than a few pixels that few of its 5x5 neighbours in the field move with (a cluster of stray vectors:
-        // an animated light strip matched to the road somewhere else, a palm's trunk across a flat sky) or a very
-        // large one (more than a.z-a.w pixels between the two pictures: thin things, edges and new content break
-        // there) is trusted less; the made picture is A and B's blend there (kCompose). a.w 0: all trusted.
+        // an animated light strip matched to the road somewhere else, a palm's trunk across a flat sky), or one far
+        // from the picture's own motion (more than a.z-a.w pixels from the median of a 5x3 grid of the field: a sign
+        // torn into pieces by vectors of 150-200 pixels where everything round it moved 16; a camera turn moves
+        // everything alike and stays trusted), is trusted less; the made picture is A and B's blend there
+        // (kCompose). a.w 0: all trusted.
         const char* kClean = R"(#version 460
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D vi;
@@ -269,7 +271,27 @@ void main()
             for (int x = -2; x <= 2; x++)
                 n += distance(texelFetch(vi, clamp(p + ivec2(x, y), ivec2(0), hi), 0).xy, m.xy) < tol ? 1.0 : 0.0;
         c = 1.0 - smoothstep(6.0, 12.0, mag) * (1.0 - smoothstep(0.24, 0.44, n / 25.0));
-        c *= 1.0 - smoothstep(pc.a.z, pc.a.w, mag);
+        vec2 g[15];
+        for (int j = 0; j < 3; j++)
+            for (int i = 0; i < 5; i++)
+                g[j * 5 + i] = texelFetch(vi, ivec2((i + 1) * (hi.x + 1) / 6, (j + 1) * (hi.y + 1) / 4), 0).xy;
+        vec2 med = vec2(0.0);
+        for (int k = 0; k < 15; k++)
+        {
+            int lx = 0, ly = 0, ex = 0, ey = 0;
+            for (int q = 0; q < 15; q++)
+            {
+                lx += g[q].x < g[k].x ? 1 : 0;
+                ex += g[q].x == g[k].x ? 1 : 0;
+                ly += g[q].y < g[k].y ? 1 : 0;
+                ey += g[q].y == g[k].y ? 1 : 0;
+            }
+            if (lx <= 7 && lx + ex > 7)
+                med.x = g[k].x;
+            if (ly <= 7 && ly + ey > 7)
+                med.y = g[k].y;
+        }
+        c *= 1.0 - smoothstep(pc.a.z, pc.a.w, distance(m.xy, med));
     }
     imageStore(vo, p, vec4(m.xyz, c));
 }
@@ -744,7 +766,8 @@ void main()
                 const Bind br[] = { Tex(s.lv[a][k].view, false), Tex(s.lv[b][k].view, false), Tex(s.fd[k + 1].view, false), Store(s.fd[k].view) };
                 Dispatch(cmd, s.refine, br, 4, pr, sizeof(pr), s.fw[k], s.fh[k]);
             }
-            // (The motion trusted less from 64 pixels between the two pictures and not at all from 128, at 720 lines.)
+            // (A motion trusted less from 64 pixels off the picture's own between the two pictures, and not at all from
+            // 128, at 720 lines.)
             const float lines = float(s.h) / 720.0f;
             const float pm[4] = { float(s.fw[1]), float(s.fh[1]), s.safeNow ? 64.0f * lines : 0.0f, s.safeNow ? 128.0f * lines : 0.0f };
             const Bind bm[] = { Tex(s.fd[1].view, false), Store(s.vm.view) };
