@@ -259,6 +259,106 @@ namespace
         return name.rfind("HUD_", 0) == 0 || name.rfind("Hud_", 0) == 0;
     }
 
+    // --- Off the console's frame (the menus on a wider screen) ------------------
+    // The front end is Hor+ (game/carbon/ultrawide.cpp): a screen wider than 16:9 shows more of the 640 x 480
+    // front end at its sides, and with it what the game keeps just out of the console's frame. The profile picker
+    // (ALIAS, MC_List.fng: the storage list) has a column of seven bars with the game's unlocalized placeholder text
+    // ("UNLOCALIZED...", strings 9B483B04-09 and 044F9B51 at x 855-945 of the front end) just past the right edge of
+    // the console's frame (x 783.8), and a 20:9 screen showed them. In the packages below, a leaf object of the menu
+    // whose polygons, as its cached render last built them, have their centre outside the console's 16:9 frame is not
+    // drawn: those strings and the bars under them (from x ~776, their centre past the edge), which a 16:9 screen
+    // shows a sliver of at most; the list, its title and its prompts are well inside. Only there: in the other menus
+    // much of what lies past the frame is meant to be seen on a wide screen (the world map's territories, labels).
+    // NFSC_FE_OFFFRAME (env.txt): 0 as before; "all" every menu package, by the stricter rule (wholly outside the
+    // frame; measurements only: the world map loses a label that shows); "pkg:<a.fng>,<b.fng>" those packages
+    // (tests). NFSC_FE_OFFFRAME_LOG=1: each object out of the frame, once (package, hash, box), left out or not.
+    constexpr const char* kOffFramePackages[] = { "MC_List.fng" };
+    struct OffFrameMode
+    {
+        bool all = false, none = false;
+        std::vector<std::string> packages;
+    };
+    const OffFrameMode& OffFrame()
+    {
+        static const OffFrameMode m = [] {
+            OffFrameMode r;
+            const char* v = std::getenv("NFSC_FE_OFFFRAME");
+            const std::string e = v ? v : "";
+            if (e == "0")
+                r.none = true;
+            else if (e == "all")
+                r.all = true;
+            else if (e.rfind("pkg:", 0) == 0)
+            {
+                std::stringstream ss(e.substr(4));
+                for (std::string item; std::getline(ss, item, ',');)
+                    if (!item.empty())
+                        r.packages.push_back(item);
+            }
+            else
+                for (const char* name : kOffFramePackages)
+                    r.packages.push_back(name);
+            std::string list;
+            for (const std::string& name : r.packages)
+                list += " " + name;
+            fprintf(stderr, "[fe] off the console's frame: %s\n", r.none ? "drawn (NFSC_FE_OFFFRAME=0)" : r.all ? "not drawn, every menu"
+                : ("not drawn in" + list).c_str());
+            return r;
+        }();
+        return m;
+    }
+    bool OffFrameLog() { static const bool on = [] { const char* v = std::getenv("NFSC_FE_OFFFRAME_LOG"); return v && v[0] == '1'; }(); return on; }
+    std::string s_pkgName;           // the package drawn now (a menu's: PrepForPackage)
+    bool s_pkgOffFrame = false;      // its objects out of the frame are left out
+    bool s_pkgByCentre = false;      // and those whose centre is (OffFramePackages: not "all")
+
+    // Whether a menu's leaf object lies wholly outside the console's frame (byCentre: or its centre does), by its
+    // cached polygons (not rebuilt this frame: its flags have no FF_Dirty, and it isn't hidden by the game); x0..y1 its
+    // box (FE px) when it does.
+    bool OutOfFrame(uint32_t object, bool byCentre, float& x0, float& x1, float& y0, float& y1)
+    {
+        if (U32(object + 0x18) == 5)  // a group: its children are drawn through its render context
+            return false;
+        if (U32(object + 0x1C) & (kDirty | 0xC))
+            return false;
+        const uint32_t cached = U32(object + 0x58);
+        const float gx = game::FrontEndGameScaleX(), gy = game::FrontEndGameScaleY();
+        if (!Ptr(cached) || !(gx > 0.05f) || !(gy > 0.05f))
+            return false;
+        const float left = 320.0f - 320.0f / gx, right = 320.0f + 320.0f / gx;
+        const float top = 240.0f - 240.0f / gy, bottom = 240.0f + 240.0f / gy;
+        x0 = y0 = 1e30f;
+        x1 = y1 = -1e30f;
+        int shown = 0;
+        const uint32_t head = cached + 0x18;
+        uint32_t n = U32(head);
+        for (int i = 0; i < 128 && Ptr(n) && n != head; i++, n = U32(n))
+        {
+            bool clear = true;
+            for (int v = 0; v < 4; v++)
+                clear = clear && (U32(n + 0x90 + v * 4) & 0xFF) == 0;
+            if (clear)
+                continue;
+            for (int v = 0; v < 4; v++)
+            {
+                const float x = F32(n + 0x10 + v * 16), y = F32(n + 0x14 + v * 16);
+                if (!std::isfinite(x) || !std::isfinite(y))
+                    return false;
+                x0 = std::min(x0, x);
+                x1 = std::max(x1, x);
+                y0 = std::min(y0, y);
+                y1 = std::max(y1, y);
+            }
+            shown++;
+        }
+        if (!shown || (Ptr(n) && n != head))  // nothing drawn, or more polygons than looked at
+            return false;
+        if (x0 >= right || x1 <= left || y0 >= bottom || y1 <= top)
+            return true;
+        const float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f;
+        return byCentre && (cx >= right || cx <= left || cy >= bottom || cy <= top);
+    }
+
     // --- The game's render thread ------------------------------------------
     struct ObjInfo
     {
@@ -690,6 +790,13 @@ PPC_FUNC(sub_822FCBE8)
     if (pkg != s_pkg)
     {
         s_pkg = pkg;
+        s_pkgName = Ptr(pkg) ? Str(U32(pkg + 0xC)) : std::string();
+        {
+            const OffFrameMode& m = OffFrame();
+            const bool listed = std::find(m.packages.begin(), m.packages.end(), s_pkgName) != m.packages.end();
+            s_pkgOffFrame = !m.none && (m.all || listed);
+            s_pkgByCentre = s_pkgOffFrame && !m.all;
+        }
         // Each package's verdict, with its top-level count then (one not the HUD is looked at again when it changes:
         // a package's objects can come after its first frame).
         static std::unordered_map<uint32_t, std::pair<bool, uint32_t>> hud;
@@ -743,6 +850,25 @@ PPC_FUNC(sub_82307378)
     const uint32_t object = ctx.r4.u32;
     if (!s_inHud)
     {
+        // A menu's object wholly outside the console's frame (OutOfFrame): not drawn where that is on.
+        float x0, x1, y0, y1;
+        if ((s_pkgOffFrame || OffFrameLog()) && OutOfFrame(object, s_pkgByCentre, x0, x1, y0, y1))
+        {
+            if (OffFrameLog())
+            {
+                static std::unordered_set<uint64_t> logged;
+                const uint32_t hash = U32(object + 0x10);
+                const uint64_t key = (uint64_t(HashUpper(s_pkgName.c_str())) << 32) | hash;
+                if (logged.size() < 2048 && logged.insert(key).second)
+                    fprintf(stderr, "[fe] out of the frame: '%s' %08X type %u x %.1f..%.1f y %.1f..%.1f (frame x %.1f..%.1f y %.1f..%.1f)%s\n",
+                        s_pkgName.c_str(), hash, U32(object + 0x18), x0, x1, y0, y1,
+                        320.0f - 320.0f / game::FrontEndGameScaleX(), 320.0f + 320.0f / game::FrontEndGameScaleX(),
+                        240.0f - 240.0f / game::FrontEndGameScaleY(), 240.0f + 240.0f / game::FrontEndGameScaleY(),
+                        s_pkgOffFrame ? ": not drawn" : "");
+            }
+            if (s_pkgOffFrame)
+                return;
+        }
         __imp__sub_82307378(ctx, base);
         return;
     }

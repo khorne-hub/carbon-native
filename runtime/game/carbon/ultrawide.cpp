@@ -77,6 +77,8 @@ namespace
     std::atomic<bool> s_hooksSeen{ false };
     std::atomic<float> s_frontEndX{ 0.0f };
     std::atomic<float> s_frontEndY{ 0.0f };
+    std::atomic<float> s_frontEndGameX{ 0.0f };  // the game's own (16:9), before the widening
+    std::atomic<float> s_frontEndGameY{ 0.0f };
 
     bool WidenedViewId(uint32_t id)
     {
@@ -177,6 +179,16 @@ namespace game
         return s_frontEndY.load(std::memory_order_relaxed);
     }
 
+    float FrontEndGameScaleX()
+    {
+        return s_frontEndGameX.load(std::memory_order_relaxed);
+    }
+
+    float FrontEndGameScaleY()
+    {
+        return s_frontEndGameY.load(std::memory_order_relaxed);
+    }
+
     // The minimap's hiding-spot icon, parked below the front end and pulsing
     // across the band's edge (gpu/edge_bars.h Parked).
     bool FrontEndParksByCentre()
@@ -206,6 +218,8 @@ void UltrawideProjection(PPCRegister& r7, PPCRegister& f5, PPCRegister& f11)
 void UltrawideFrontEnd(PPCRegister& f13, PPCRegister& f0)
 {
     const Scales scale = s_scales.load(std::memory_order_relaxed);
+    s_frontEndGameX.store(float(f13.f64), std::memory_order_relaxed);
+    s_frontEndGameY.store(float(f0.f64), std::memory_order_relaxed);
     if (scale.x != 1.0f)
         ScaleRegister(f13, scale.x);
     if (scale.y != 1.0f)

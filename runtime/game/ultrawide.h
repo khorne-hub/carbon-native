@@ -39,6 +39,10 @@ namespace game
     // the renderer recognises front-end draws by them.
     float FrontEndScaleX();
     float FrontEndScaleY();
+    // The same scales as the game set them (its 16:9 frame), before the widening: the console's frame in front-end
+    // px is 320 +- 320 / x by 240 +- 240 / y. NFS: Carbon only (game/carbon/hud_layout.cpp); 0 before the first frame.
+    float FrontEndGameScaleX();
+    float FrontEndGameScaleY();
     // Vert+'s band clip (gpu/edge_bars.h Parked): whether a front-end
     // primitive whose centre lies past the 16:9 band counts as parked off the
     // frame, as well as one wholly past it. NFS: Carbon's pulsing minimap
