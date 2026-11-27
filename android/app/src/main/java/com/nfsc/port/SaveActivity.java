@@ -57,6 +57,9 @@ public class SaveActivity extends Activity {
                     + "content folder, or the 454107EC one in it). The profiles it brings replace the ones of the same name; the "
                     + "others stay as they are. The one you had is kept in a copy (save_backups), and the game restarts to load it."));
         }
+        page.text(page.L("En un teléfono con poca memoria, Android puede cerrar el juego mientras elegís el archivo: guardá antes tu "
+                + "carrera en el juego.", "On a phone short of memory, Android may close the game while you pick the file: save your career "
+                + "in the game first."));
         List<SaveStore.Profile> mine = SaveStore.profiles(SaveStore.active(this));
         page.heading(page.L("Tu partida ahora", "Your save now"));
         page.text(mine.isEmpty() ? page.L("Todavía no hay ninguna.", "There is none yet.") : SaveStore.lines(mine));

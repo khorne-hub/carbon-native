@@ -30,6 +30,12 @@ final class Page {
     Page(Activity a, String title, String subtitle) {
         this.a = a;
         es = SaveStore.es(a);
+        // (Android may have closed the game while a picker was in front, on a phone short of memory: this screen comes
+        // back in a new process, without the game's activity, so its log is opened here)
+        if (NfscActivity.jlogFile == null) {
+            java.io.File logs = new java.io.File(SaveStore.data(a), "logs");
+            if (logs.isDirectory()) NfscActivity.jlogFile = new java.io.File(logs, "java.txt");
+        }
         a.getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         FrameLayout root = new FrameLayout(a);
         root.addView(new MissingPage.Backdrop(a), new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
@@ -71,10 +77,12 @@ final class Page {
         side.setPadding(Look.pti(a, 18), 0, 0, 0);
         row.addView(side, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
 
-        root.setOnApplyWindowInsetsListener((v, insets) -> {  // (clear of a camera's cut-out and the system's bars)
+        // (the page clear of a camera's cut-out and the system's bars; the backdrop to the screen's edges)
+        final int padL = page.getPaddingLeft(), padT = page.getPaddingTop(), padR = page.getPaddingRight(), padB = page.getPaddingBottom();
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
             android.graphics.Insets i = Build.VERSION.SDK_INT >= 30
                     ? insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()) : null;
-            if (i != null) v.setPadding(i.left, i.top, i.right, i.bottom);
+            if (i != null) page.setPadding(padL + i.left, padT + i.top, padR + i.right, padB + i.bottom);
             return insets;
         });
         a.setContentView(root);
