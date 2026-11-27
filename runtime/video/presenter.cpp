@@ -5151,7 +5151,10 @@ void main()
                 }
             }
             const char* v = std::getenv("NFSC_PRESENT_QUEUE");
-            const bool wanted = v ? v[0] != '0' : qcom;
+            // Off by default again (the owner, 2026-11-27, after playing it: the game waiting for its picture's submit
+            // took the command processor from ~11 to ~19.5 ms a frame with generated pictures); NFSC_PRESENT_QUEUE=1 for it.
+            (void)qcom;
+            const bool wanted = v ? v[0] != '0' : false;
             if (s_queueFamily < familyCount && families[s_queueFamily].queueCount >= 2 && wanted)
                 qci.queueCount = 2;
             fprintf(stderr, "[video] queue family %u: %u queues; presents on %s\n", s_queueFamily,
@@ -6135,7 +6138,9 @@ void main()
             // get made pictures too, up to 2 a pair, by default (nfsc-fps, FPS.md: Galaxy on its battery profile, racing,
             // 84 -> 109 shown a second and the worst 1 % on screen 41.6 -> 25 ms, the game 43 -> 31 a second). Not at 30
             // on a 60 Hz panel (frame generation at 30: its own pairs). NFSC_FRAMEGEN_FILL=0|1|2|alt:<s>[:n] decides.
-            constexpr int kFillAt120 = 2;
+            // Off by default again (the owner, 2026-11-27, after playing it: with up to 2 more made pictures a pair the
+            // game fell to ~32 a second and 7 shown pictures in 10 were made: objects broke up far more than before).
+            constexpr int kFillAt120 = 0;
             static int most = -1;  // (-1: not chosen by env.txt)
             static double alt = 0.0;
             static const bool parsed = [] {
@@ -6176,7 +6181,9 @@ void main()
         // NFSC_FRAMEGEN_AA_ONCE=0|1|alt (nfsc-fps): the anti-aliasing once on the game's picture, before the frame
         // generator (its history and made pictures are then anti-aliased and drawn without it), instead of on every
         // picture shown; alt: 20 s turns, said in the log.
-        constexpr int kAaOnceDefault = 1;
+        // Off by default again (the owner, 2026-11-27): the made pictures get the presenter's AA as in the 1.0.0 of the
+        // morning, which softens their edges.
+        constexpr int kAaOnceDefault = 0;
         bool FrameGenAaOnce()
         {
             static const int mode = [] {
