@@ -122,6 +122,11 @@ namespace video
     // shows a frame every other period, and each guest vblank is two world
     // steps: game/frame_time.cpp).
     int GuestVblankDivider();
+    // Vsync thread, each guest vblank: frames of a guest vblank of 2 or more
+    // refreshes (Frame Rate 30) held for their refresh (VblankLock::SetDivider).
+    // Android: on (NFSC_HOLD_DIVIDER=0 off, alt:<s> on and off every <s>
+    // seconds, for A/B in one run); elsewhere off (NFSC_HOLD_DIVIDER=1 on).
+    bool HoldAtDivider();
     // Development (Android's poke.txt, "set tone|ui N"; -2 leaves one as it is): the picture's tone pass forced
     // (-1 or 1 the setting's, 0 none) and the UI left out (0) for measuring the pass.
     void SetPresentDev(int tone, int ui);

@@ -138,6 +138,17 @@ namespace video
         // NFSMW_PRESENT_HOLD=0: frames are presented when ready at a multiple
         // too (the lock alone, for comparison).
         void SetHold(bool on);
+        // Vsync thread, before each guest vblank's Next calls: the display's
+        // vblanks a guest vblank is (Frame Rate 30: 2). With `hold`, a guest
+        // vblank of 2 or more refreshes holds its frames for their refresh as
+        // at a multiple of 60 Hz (PresentAt, AdaptHold, HoldMultiple: the
+        // refreshes a guest vblank is): at 30 on a 60 Hz panel each frame stays
+        // exactly 2 refreshes on screen, where presented when ready one late by
+        // a refresh came with the next a refresh early (the Moto g06: a third
+        // of them shown 16.7 or 50 ms). A change starts AdaptHold over.
+        void SetDivider(int divider, bool hold);
+        // One display refresh (locked; else the fallback vblank).
+        double RefreshNs() const;
 
         static constexpr int64_t kMaxStepNs = 50'000;       // phase moved per vblank
         static constexpr int64_t kAfterRefreshNs = 1'000'000; // vblank this long after the refresh
@@ -195,6 +206,10 @@ namespace video
         int32_t m_acceptedLate = 0, m_lateAtSlip = 0;
         bool m_slipJudged = true;
         bool m_hold = true;
+        int m_divider = 1;        // display vblanks a guest vblank is (SetDivider)
+        bool m_divHold = false;   // held at a divider (SetDivider)
+        // The refreshes a guest vblank is, for the hold (under the lock).
+        int Multiple() const { return m_display.multiple * (m_divHold ? m_divider : 1); }
         // Locked at a multiple: the last observed frame (cadence counts), and
         // AdaptHold's state: refreshes held past the target, which of the
         // last kHistory frames missed theirs, frames since a change, and

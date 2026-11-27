@@ -18,7 +18,7 @@ namespace video
             m_slipLeftNs = 0;
             // AdaptHold starts over with each lock (another display, maybe),
             // at the refresh right after the vblank's.
-            m_extra = locked ? 1 - m_display.multiple : 0;
+            m_extra = locked ? 1 - Multiple() : 0;
             m_earlierBackoff = 0;
             m_lastEarlier = false;
             m_sinceExtra = 0;
@@ -82,10 +82,35 @@ namespace video
         m_hold = on;
     }
 
+    void VblankLock::SetDivider(int divider, bool hold)
+    {
+        std::lock_guard lock(m_mutex);
+        divider = std::max(1, divider);
+        hold = hold && divider >= 2;
+        if (divider == m_divider && hold == m_divHold)
+            return;
+        m_divider = divider;
+        m_divHold = hold;
+        // AdaptHold over, at the refresh right after the vblank's (as a new lock).
+        m_extra = m_locked ? 1 - Multiple() : 0;
+        m_earlierBackoff = 0;
+        m_lastEarlier = false;
+        m_sinceExtra = 0;
+        m_earlyRun = m_earlyLate = 0;
+        m_lastOnScreen = 0;
+        std::fill(m_missed, m_missed + kHistory, false);
+    }
+
+    double VblankLock::RefreshNs() const
+    {
+        std::lock_guard lock(m_mutex);
+        return m_locked ? m_display.periodNs : double(m_fallbackNs);
+    }
+
     int64_t VblankLock::PresentAt(int64_t vblank, float between) const
     {
         std::lock_guard lock(m_mutex);
-        if (!m_locked || m_display.multiple < 2 || !m_hold || !vblank)
+        if (!m_locked || Multiple() < 2 || !m_hold || !vblank)
             return 0;
         // The last refresh at or before the vblank (it fires kAfterRefreshNs
         // after one, a little later when its thread wakes late), and the
@@ -94,7 +119,7 @@ namespace video
         // more than half a refresh late.
         const double period = m_display.periodNs;
         const double k = std::floor(double(vblank - m_display.gridNs) / period);
-        const double target = double(m_display.gridNs) + (k + m_display.multiple + m_extra + std::round(double(between) * m_display.multiple)) * period;
+        const double target = double(m_display.gridNs) + (k + Multiple() + m_extra + std::round(double(between) * Multiple())) * period;
         return int64_t(std::llround(target - period + double(kHoldAfterRefreshNs)));
     }
 
@@ -121,15 +146,15 @@ namespace video
         }
         const double period = m_display.periodNs;
         m_late[slot] = int32_t(std::llround((double(onScreen - vblank) - m_leadNs) / period));
-        if (m_display.multiple >= 2)
+        if (Multiple() >= 2)
         {
             // Its predecessor's time on screen in refreshes, against the
             // vblanks between them (a gap of more than 0.5 s is a pause).
             if (m_lastOnScreen && onScreen - m_lastOnScreen <= 500'000'000)
             {
                 const int64_t shown = std::llround(double(onScreen - m_lastOnScreen) / period);
-                const int64_t wanted = std::max<int64_t>(1, std::llround(double(vblank - m_lastVblank) / (period * m_display.multiple))) *
-                    m_display.multiple;
+                const int64_t wanted = std::max<int64_t>(1, std::llround(double(vblank - m_lastVblank) / (period * Multiple()))) *
+                    Multiple();
                 (shown == wanted ? m_even : shown < wanted ? m_shorter : m_longer)++;
             }
             m_lastOnScreen = onScreen;
@@ -189,11 +214,11 @@ namespace video
         // quarters of one: a present wait that returns late, as 1% do by up
         // to 2 ms, isn't a frame shown late at 240 Hz).
         const double k = std::floor(double(vblank - m_display.gridNs) / period);
-        const double target = double(m_display.gridNs) + (k + m_display.multiple) * period;
+        const double target = double(m_display.gridNs) + (k + Multiple()) * period;
         m_missed[m_missedNext] = double(onScreen) - target > (double(m_extra) + 0.75) * period;
         m_missedNext = (m_missedNext + 1) % kHistory;
         const double fewerAt = target + double(m_extra - 1) * period - period / 2 - double(kHoldMarginNs);
-        if (m_extra > 1 - m_display.multiple)
+        if (m_extra > 1 - Multiple())
         {
             m_earlyLate += double(ready) > fewerAt;
             m_earlyRun++;
@@ -204,7 +229,7 @@ namespace video
         if (m_sinceExtra < kHistory || m_steadyVblanks < kHistory || m_count < kHistory)
             return;
         const uint32_t missed = uint32_t(std::count(m_missed, m_missed + kHistory, true));
-        if (missed >= kMissedToHoldLonger && m_extra < kMaxExtraVblanks * m_display.multiple)
+        if (missed >= kMissedToHoldLonger && m_extra < kMaxExtraVblanks * Multiple())
         {
             // An earlier target that didn't last (missed within 6 s): wait
             // twice as long before the next try.
@@ -239,7 +264,7 @@ namespace video
     int VblankLock::HoldMultiple() const
     {
         std::lock_guard lock(m_mutex);
-        return m_locked && m_hold && m_display.multiple >= 2 ? m_display.multiple : 1;
+        return m_locked && m_hold && Multiple() >= 2 ? Multiple() : 1;
     }
 
     bool VblankLock::Locked() const
