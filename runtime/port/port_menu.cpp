@@ -1604,7 +1604,9 @@ namespace port
         ImGui::EndDisabled();
 
         // Tabs.
-        const float top = wa.y + 88 * s, tabW = std::clamp((wb.x - wa.x) * 0.22f, 150 * s, 250 * s), tabH = 50 * s;
+        // (Eight tabs: lower ones where the column is short, a large interface size on a 720-high screen.)
+        const float top = wa.y + 88 * s, tabW = std::clamp((wb.x - wa.x) * 0.22f, 150 * s, 250 * s),
+                    tabH = std::max(34 * s, std::min(50 * s, (wb.y - top) / float(kTabs) - 8 * s));
         s_tabDirty[kMods] = mods::Pending();
         for (int slot = 0; slot < kTabs; slot++)
         {
