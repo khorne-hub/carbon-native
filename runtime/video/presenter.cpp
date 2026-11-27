@@ -6439,7 +6439,9 @@ void main()
                 if (chosen != fw.chosen || now - fw.since >= 10'000'000'000)
                 {
                     const double sec = fw.lastOn > fw.firstOn ? double(fw.lastOn - fw.firstOn) / 1e9 : 0.0;
-                    if (sec > 1.0 && fw.shown > 1 && (fw.chosen || s_androidHz > 100.0))  // (a 120 Hz display only)
+                    // (A 120 Hz display only; at 60 too while NFSC_FRAMEGEN60 says, for its A/B.)
+                    static const bool at60Env = std::getenv("NFSC_FRAMEGEN60") != nullptr;
+                    if (sec > 1.0 && fw.shown > 1 && (fw.chosen || s_androidHz > 100.0 || at60Env))
                         fprintf(stderr, "[framegen] window %s, %.1f s: %.1f pictures shown a second (the game's %.1f, made %.1f, redrawn in-between "
                                         "%.1f); gaps of 0/1/2/3/4/5+ refreshes %llu/%llu/%llu/%llu/%llu/%llu\n",
                             fw.chosen ? "generated" : "redrawn", sec, double(fw.shown - 1) / sec, double(fw.game) / sec, double(fw.made) / sec,
@@ -7044,6 +7046,13 @@ void main()
             if (!framegen::Record(g, cmd, s_frameIndex, fgReal, w, h, fgMake, fgT, fgHud, out, fgComponents, s_fgMoreT,
                     fgMake ? s_fgMore : 0))
                 framegen::Restart();
+            else if (!out.made && out.kept && aaOnce)
+            {
+                // No picture made before it (at 60: none needed; at 120: too far apart): the game's picture from the
+                // history too, anti-aliased already, drawn without the AA (nfsc-fg60: else it paid for the AA twice).
+                gpuImage = out.kept;
+                s_frameComponents = 0;
+            }
             else if (out.made && out.kept)
             {
                 s_frameComponents = s_lastComponents = 0;  // (ours: RGBA8 as it is)
