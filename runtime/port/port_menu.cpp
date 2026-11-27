@@ -526,6 +526,20 @@ namespace port
             SbRow(Id::Sharpening);
             SbRow(Id::AntiAliasing);
             SbRow(Id::AspectRatio);
+            {
+                // The driving cameras' field of view (Prefs::fov; game/carbon/field_of_view.cpp reads it every frame).
+                float fov = float(std::clamp(P().fov, 75, 130));
+                if (Slider(L("Campo de visión", "Field of view"), &fov, 75.0f, 130.0f, 5.0f, "%.0f%%",
+                        L("Cuánto se ve alrededor del auto con las cámaras de manejo (paragolpes, capó, persecución cerca y lejos). "
+                          "100 %: el del juego. Con más se ve más a los costados y se siente más rápido, pero el juego dibuja más "
+                          "cosas por cuadro: puede costar un poco de rendimiento. Las películas, el garaje, los menús y el HUD no "
+                          "cambian. Se suma a Llenar la pantalla. Se aplica al instante.",
+                          "How much you see around the car with the driving cameras (bumper, hood, chase near and far). 100 %: "
+                          "the game's. More shows more at the sides and feels faster, but the game draws more a frame: it may cost "
+                          "a little performance. Movies, the garage, the menus and the HUD don't change. It adds to Fill "
+                          "Screen. Applies at once.")))
+                    P().fov = int(std::lround(fov));
+            }
             HudEditorRow();
 
             Section(L("PRESENTACIÓN", "PRESENTATION"));

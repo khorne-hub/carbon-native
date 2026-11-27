@@ -335,6 +335,7 @@ namespace port
             else if (k == "ps1_scan") p.ps1Scan = f;
             else if (k == "ps1_wobble") p.ps1Wobble = i != 0;
             else if (k == "ps1_affine") p.ps1Affine = i != 0;
+            else if (k == "fov") p.fov = std::clamp(i, 75, 130);
             else if (k == "game_shadows") p.gameShadows = i;
             else if (k == "game_reflections") p.gameReflections = i;
             else if (k == "game_motion_blur") p.gameMotionBlur = i;
@@ -404,7 +405,7 @@ namespace port
           << "\nlook_preset=" << p.lookPreset << "\ncontrast=" << p.contrast << "\nsaturation=" << p.saturation << "\ngamma=" << p.gamma
           << "\ntemperature=" << p.temperature << "\nsharp_pixels=" << p.sharpPixels << "\nps1=" << p.ps1 << "\nps1_lines=" << p.ps1Lines
           << "\nps1_bits=" << p.ps1Bits << "\nps1_dither=" << p.ps1Dither << "\nps1_scan=" << p.ps1Scan << "\nps1_wobble=" << p.ps1Wobble
-          << "\nps1_affine=" << p.ps1Affine << "\ngame_shadows=" << p.gameShadows << "\ngame_reflections=" << p.gameReflections
+          << "\nps1_affine=" << p.ps1Affine << "\nfov=" << p.fov << "\ngame_shadows=" << p.gameShadows << "\ngame_reflections=" << p.gameReflections
           << "\ngame_motion_blur=" << p.gameMotionBlur << "\ngame_bloom=" << p.gameBloom << "\ngame_particles=" << p.gameParticles
           << "\ngame_world_detail=" << p.gameWorldDetail << "\ngame_car_reflections=" << p.gameCarReflections
           << "\ngame_car_reflections_console=" << p.gameCarReflectionsConsole << "\ncar_reflections_console_applied=" << p.carReflectionsConsoleApplied

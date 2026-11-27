@@ -95,6 +95,10 @@ namespace port
         float ps1Scan = 0.3f;       // scanlines
         bool ps1Wobble = false;     // vertices snapped to the grid (the renderer's part: with the game)
         bool ps1Affine = false;     // textures without perspective correction (with the game)
+        // The driving cameras' field of view (bumper, hood, chase near and far), a % of the game's: 75..130 in steps
+        // of 5, over the field the screen's shape already gives (game/carbon/field_of_view.cpp, at once). 100: the
+        // game's own. The movies, the race's start and end, the garage, the menus and the HUD keep theirs.
+        int fov = 100;
         // The game's own options: indexes into the menu's lists. Connected with the game's code
         // (game/carbon/graphics_options.cpp, applied at once): the motion blur, the world's detail (the smallest
         // object the main view still draws), the cars' reflection cube (faces drawn a frame), the road's

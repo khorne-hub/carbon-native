@@ -56,6 +56,7 @@
 #include <stdafx.h>
 #include <game/ultrawide.h>
 #include <game/front_end_matrix.h>
+#include "field_of_view.h"
 
 #include <kernel/function.h>
 
@@ -190,6 +191,8 @@ void UltrawideProjection(PPCRegister& r7, PPCRegister& f5, PPCRegister& f11)
         s_hooksSeen.store(true, std::memory_order_relaxed);
     const Scales scale = s_scales.load(std::memory_order_relaxed);
     const uint32_t id = ByteSwap(*static_cast<const uint32_t*>(g_memory.Translate(r7.u32 + 8)));
+    // The driving cameras' field of view (game/carbon/field_of_view.cpp), before the screen's widening below.
+    game::fov::Apply(r7.u32, id, f5.f64, f11.f64);
     const bool widen = WidenedViewId(id);
     LogView(id, widen);
     if (!widen || (scale.x == 1.0f && scale.y == 1.0f))
