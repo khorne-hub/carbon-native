@@ -191,6 +191,7 @@ namespace video
             void* stagingMapped = nullptr;
             VkDeviceSize stagingSize = 0;
             VkImageView sourceView = VK_NULL_HANDLE;  // this frame's view of the presented image
+            VkImageView aaOnceView = VK_NULL_HANDLE;  // this frame's view of the game's picture for the AA once (NFSC_FRAMEGEN_AA_ONCE)
             bool timed = false;                       // wrote its post-processing timestamps
             upscale::Pass pass = upscale::Pass::Bicubic;  // the pass it drew with (NFSMW_UPSCALE_AB)
             // Region captures (CaptureRegion) recorded into this slot's commands: read back at the slot's next
@@ -2822,6 +2823,16 @@ void main()
         } s_post;
         // This picture's anti-aliasing runs in the scale pass (bicubic 2 there: see aaAt in kScaleFs).
         bool s_aaFusedNow = false;
+        // NFSC_FRAMEGEN_AA_ONCE (nfsc-fps): the game's picture anti-aliased once, into this image, before the frame
+        // generator takes it: its history and made pictures are then anti-aliased already and are drawn without it.
+        struct AaOnceImage
+        {
+            VkImage image = VK_NULL_HANDLE;
+            VkDeviceMemory memory = VK_NULL_HANDLE;
+            VkImageView view = VK_NULL_HANDLE;
+            uint32_t width = 0, height = 0;
+        } s_aaOnce;
+        bool s_fgHistoryAa = false;  // the frame generator's pictures are anti-aliased (drawn without it)
 
         // HDR Output's offscreen targets: the game's picture (SDR, 8-bit,
         // sRGB-encoded) and the UI over it, composited into the HDR
@@ -3451,6 +3462,51 @@ void main()
             vkCreateImageView(s_device, &vci, nullptr, &s_post.aaView);
             s_post.aaWidth = width;
             s_post.aaHeight = height;
+        }
+
+        bool EnsureAaOnceImage(uint32_t width, uint32_t height)
+        {
+            if (s_aaOnce.image && s_aaOnce.width == width && s_aaOnce.height == height)
+                return true;
+            WaitIdle();
+            if (s_aaOnce.image)
+            {
+                vkDestroyImageView(s_device, s_aaOnce.view, nullptr);
+                vkDestroyImage(s_device, s_aaOnce.image, nullptr);
+                vkFreeMemory(s_device, s_aaOnce.memory, nullptr);
+                s_aaOnce = {};
+            }
+            VkImageCreateInfo ii{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+            ii.imageType = VK_IMAGE_TYPE_2D;
+            ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ii.extent = { width, height, 1 };
+            ii.mipLevels = 1;
+            ii.arrayLayers = 1;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ii.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            if (vkCreateImage(s_device, &ii, nullptr, &s_aaOnce.image) != VK_SUCCESS)
+                return s_aaOnce = {}, false;
+            VkMemoryRequirements req;
+            vkGetImageMemoryRequirements(s_device, s_aaOnce.image, &req);
+            VkMemoryAllocateInfo ai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+            ai.allocationSize = req.size;
+            ai.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (vkAllocateMemory(s_device, &ai, nullptr, &s_aaOnce.memory) != VK_SUCCESS)
+            {
+                vkDestroyImage(s_device, s_aaOnce.image, nullptr);
+                return s_aaOnce = {}, false;
+            }
+            vkBindImageMemory(s_device, s_aaOnce.image, s_aaOnce.memory, 0);
+            VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+            vci.image = s_aaOnce.image;
+            vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vci.format = VK_FORMAT_R8G8B8A8_UNORM;
+            vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            vkCreateImageView(s_device, &vci, nullptr, &s_aaOnce.view);
+            s_aaOnce.width = width;
+            s_aaOnce.height = height;
+            return true;
         }
 
         // The tone pipeline's pieces, made the first time Brightness or the
@@ -6117,6 +6173,26 @@ void main()
             return now;
         }
 
+        // NFSC_FRAMEGEN_AA_ONCE=0|1|alt (nfsc-fps): the anti-aliasing once on the game's picture, before the frame
+        // generator (its history and made pictures are then anti-aliased and drawn without it), instead of on every
+        // picture shown; alt: 20 s turns, said in the log.
+        constexpr int kAaOnceDefault = 1;
+        bool FrameGenAaOnce()
+        {
+            static const int mode = [] {
+                const char* v = std::getenv("NFSC_FRAMEGEN_AA_ONCE");
+                return !v ? kAaOnceDefault : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+            }();
+            if (mode != 2)
+                return mode == 1;
+            static const int64_t start = NowNs();
+            static int last = -1;
+            const int on = int((NowNs() - start) / 20'000'000'000LL % 2);
+            if (on != last)
+                fprintf(stderr, "[framegen] anti-aliasing once on the game's picture: %s (NFSC_FRAMEGEN_AA_ONCE alt)\n", on ? "on" : "off"), last = on;
+            return on != 0;
+        }
+
         void FrameGen30Count(bool making)
         {
             static const bool never = [] { const char* v = std::getenv("NFSC_FRAMEGEN30_PAUSE"); return v && v[0] == '0'; }();
@@ -6725,6 +6801,11 @@ void main()
             vkDestroyImageView(s_device, f.sourceView, nullptr);  // the last use of this frame slot has finished
             f.sourceView = VK_NULL_HANDLE;
         }
+        if (f.aaOnceView)
+        {
+            vkDestroyImageView(s_device, f.aaOnceView, nullptr);
+            f.aaOnceView = VK_NULL_HANDLE;
+        }
         uint32_t imageIndex;
 #ifdef __ANDROID__
         if (f.acquiredPending)  // (a frame that returned between its acquire and its submit)
@@ -6821,9 +6902,70 @@ void main()
                 for (uint32_t i = 0; i < FRAMES_IN_FLIGHT; i++)  // (the old images' last uses; this slot's fence is reset)
                     if (i != s_frameIndex)
                         vkWaitForFences(s_device, 1, &s_frames[i].inFlight, VK_TRUE, UINT64_MAX);
+            // NFSC_FRAMEGEN_AA_ONCE: the game's picture anti-aliased once (the presenter's AA pass, kAaCs, at 1:1) into
+            // s_aaOnce, and the frame generator takes that one: its pictures are drawn without the AA.
+            VkImage fgReal = gpuImage;
+            uint32_t fgComponents = s_frameComponents;
+            const bool aaOnce = FrameGenAaOnce() && AaEnabled() && !port::look::Current().active && EnsurePostProcessing() &&
+                EnsureAaOnceImage(w, h);
+            if (aaOnce != s_fgHistoryAa)
+            {
+                framegen::Restart();  // (the history's pictures were made the other way)
+                s_fgHistoryAa = aaOnce;
+            }
+            if (aaOnce)
+            {
+                VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+                vci.image = gpuImage;
+                vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                vci.format = VK_FORMAT_R8G8B8A8_UNORM;
+                vci.components.a = VK_COMPONENT_SWIZZLE_ONE;
+                VkImageViewUsageCreateInfo viewUsage{ VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO };
+                if (s_frameComponents)
+                {
+                    vci.components = { VkComponentSwizzle(s_frameComponents & 0xFF), VkComponentSwizzle((s_frameComponents >> 8) & 0xFF),
+                        VkComponentSwizzle((s_frameComponents >> 16) & 0xFF), VkComponentSwizzle((s_frameComponents >> 24) & 0xFF) };
+                    viewUsage.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+                    vci.pNext = &viewUsage;
+                }
+                vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+                vkCreateImageView(s_device, &vci, nullptr, &f.aaOnceView);
+                VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+                mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+                mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+                Barrier(cmd, s_aaOnce.image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                // The band as the post-processing keeps it (the last picture's view scales: the same between pictures).
+                const char* bf = std::getenv("NFSMW_BAND_FILTER");
+                const video::FrameBand band = video::BandOf(w, h, s_lastScaleX, s_lastScaleY);
+                const bool bandOn = !(bf && bf[0] == '0') && (band.x0 > 0 || band.x1 < int32_t(w) || band.y0 > 0 || band.y1 < int32_t(h));
+                VkDescriptorImageInfo in{ s_post.sampler, f.aaOnceView, VK_IMAGE_LAYOUT_GENERAL };
+                VkDescriptorImageInfo outImg{ VK_NULL_HANDLE, s_aaOnce.view, VK_IMAGE_LAYOUT_GENERAL };
+                VkWriteDescriptorSet writes[2] = {
+                    { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &in, nullptr, nullptr },
+                    { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outImg, nullptr, nullptr },
+                };
+                struct
+                {
+                    int32_t width, height;
+                    float subpixel;
+                    uint32_t bandOn;
+                    int32_t band[4];
+                } pc = { int32_t(w), int32_t(h), 0.5f, bandOn ? 1u : 0u, { band.x0, band.x1, band.y0, band.y1 } };
+                static_assert(sizeof(pc) == 32);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_post.aa);
+                s_post.pushDescriptorSet(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_post.aaLayout, 0, 2, writes);
+                vkCmdPushConstants(cmd, s_post.aaLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                vkCmdDispatch(cmd, (w + 7) / 8, (h + 7) / 8, 1);
+                Barrier(cmd, s_aaOnce.image, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                fgReal = s_aaOnce.image;
+                fgComponents = 0;
+            }
             const framegen::Gpu g{ s_device, s_physical, s_queueFamily, FindMemoryType, pushfb::Push() };
             framegen::Out out;
-            if (!framegen::Record(g, cmd, s_frameIndex, gpuImage, w, h, fgMake, fgT, fgHud, out, s_frameComponents, s_fgMoreT,
+            if (!framegen::Record(g, cmd, s_frameIndex, fgReal, w, h, fgMake, fgT, fgHud, out, fgComponents, s_fgMoreT,
                     fgMake ? s_fgMore : 0))
                 framegen::Restart();
             else if (out.made && out.kept)
@@ -7041,14 +7183,20 @@ void main()
 #endif
                 }();
                 static uint64_t aaPictures = 0;
-                s_aaFusedNow = AaEnabled() && dw == int32_t(w) && dh == int32_t(h) &&
+                // (A frame generator's picture made from anti-aliased ones, NFSC_FRAMEGEN_AA_ONCE: none again.)
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+                const bool aaDone = s_fgHistoryAa && framegen::Owns(source);
+#else
+                const bool aaDone = false;
+#endif
+                s_aaFusedNow = AaEnabled() && !aaDone && dw == int32_t(w) && dh == int32_t(h) &&
                     (aaFusedMode == 1 || (aaFusedMode == 2 && aaPictures / 120 % 2 == 1))
 #ifdef __ANDROID__
                     && !port::look::Current().active
 #endif
                     ;
                 aaPictures++;
-                if (AaEnabled() && !s_aaFusedNow)
+                if (AaEnabled() && !aaDone && !s_aaFusedNow)
                 {
                     EnsureAaImage(w, h);
                     Barrier(cmd, s_post.aaImage, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_ACCESS_SHADER_READ_BIT,
