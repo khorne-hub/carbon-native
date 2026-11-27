@@ -6805,8 +6805,8 @@ void main()
                         if (!hoist)
                             SubmitIfStarving();
                     }
-                    // Mip levels 1..maxLevel, each face from its storage.
-                    for (uint32_t level = 1; level <= maxLevel; level++)
+                    // Mip levels 1..maxLevel, each face from its storage (those not dropped: Brick drops two).
+                    for (uint32_t level = std::max(1u, t.dropped); level <= maxLevel; level++)
                     {
                         uint32_t lw = std::max(width >> level, 1u), lh = std::max(height >> level, 1u);
                         uint32_t lbw = (lw + fi.block - 1) / fi.block, lbh = (lh + fi.block - 1) / fi.block;
