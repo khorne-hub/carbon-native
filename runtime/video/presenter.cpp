@@ -8126,7 +8126,12 @@ void main()
         {
             const auto t0 = std::chrono::steady_clock::now();
             std::unique_lock lock(s_frontWaitMutex);
-            const bool met = s_frontWaitCv.wait_for(lock, std::chrono::microseconds(16'667), [mySeq] { return s_frontSubmittedSeq >= mySeq; });
+            // NFSC_FRONT_WAIT_MS: the longest wait (16.7 by default, a vblank; 1-50).
+            static const auto most = std::chrono::microseconds([] {
+                const char* v = std::getenv("NFSC_FRONT_WAIT_MS");
+                return v ? int64_t(std::clamp(std::atof(v), 1.0, 50.0) * 1000.0) : int64_t(16'667);
+            }());
+            const bool met = s_frontWaitCv.wait_for(lock, most, [mySeq] { return s_frontSubmittedSeq >= mySeq; });
             s_frontWaitNs.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
                 std::memory_order_relaxed);
             s_frontWaits.fetch_add(1, std::memory_order_relaxed);
