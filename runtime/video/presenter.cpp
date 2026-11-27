@@ -1038,9 +1038,11 @@ namespace video
                 if (!found || !e.actualPresentTime || t.swapchain != s_swapchainGeneration)
                     continue;
                 const int64_t onScreen = int64_t(e.actualPresentTime);
-                // (The driver's present margin for AdaptHold; NFSC_HOLD_MARGIN=0: not used, as before. 0 from a driver
-                // that doesn't report it: unknown.)
-                static const bool useMargin = [] { const char* v = std::getenv("NFSC_HOLD_MARGIN"); return !(v && v[0] == '0'); }();
+                // (The driver's present margin for AdaptHold: held at Frame Rate 30 (measured on the Mali phones);
+                // NFSC_HOLD_MARGIN=1 at 120 Hz too (the Galaxy: to measure), 0 never, as before. 0 from a driver that
+                // doesn't report it: unknown.)
+                static const int marginMode = [] { const char* v = std::getenv("NFSC_HOLD_MARGIN"); return v ? std::atoi(v) : -1; }();
+                const bool useMargin = marginMode == 1 || (marginMode < 0 && GuestVblankDivider() >= 2);
                 // (Measured on the Moto g06: now and then 0x5555555555555555, a value never written: over 0.5 s is unknown.)
                 const bool marginKnown = e.presentMargin && e.presentMargin < 500'000'000ull;
                 OnScreen(t, onScreen, true, useMargin && marginKnown ? int64_t(e.presentMargin) : -1);
@@ -1505,12 +1507,13 @@ namespace video
             // screen; with 3 the acquire blocked the main thread a refresh.
             info.minImageCount = std::max(caps.minImageCount, s_androidTiming ? 4u : 2u);
 #ifdef SB_GAME_CARBON
-            // Made pictures (90/120, or 30 with frame generation; the hold of Frame Rate 30) put a picture a refresh
+            // Made pictures (30 with frame generation; the hold of Frame Rate 30) put a picture a refresh
             // in the compositor's queue up to ~80 ms ahead: 6. Measured on the Anbernic at 30 with frame generation:
             // with 4 the main thread waited 11.4 ms a frame for an image and 97 % of the game's pictures found a newer
             // one already waiting; with 6, 0.4 ms and 1 %. (60 and no cap: 4, as before.)
+            // (90/120: not measured on the Galaxy yet: NFSC_SWAP_IMAGES=6 there.)
             if (s_androidTiming)
-                if (const int target = port::PeekTargetFps(); target > 60 || target == 30 || target < 0)
+                if (const int target = port::PeekTargetFps(); target == 30 || target < 0)
                     info.minImageCount = std::max(info.minImageCount, 6u);
 #endif
             // NFSC_SWAP_IMAGES=<n> (measurements): that many (the main thread's wait for one: the [ritmo] line).
