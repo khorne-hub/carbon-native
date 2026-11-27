@@ -485,8 +485,17 @@ namespace port::mods
             return pf;
         }
 
+        void SetPatch(Patch& p, bool on);
+
+        // The patch files read again (the menu opened, one added or removed): a patch that's applied keeps its state and
+        // what it wrote over (to put it back when it's switched off); one whose file changed under it is put back first.
         void ReadPatchFiles()
         {
+            std::map<std::string, Patch> before;
+            for (PatchFile& f : s_patchFiles)
+                for (Patch& p : f.patches)
+                    if (p.applied)
+                        before.emplace(f.file + "|" + p.name, std::move(p));
             s_patchFiles.clear();
             std::error_code ec;
             fs::create_directories(PatchesDir(), ec);
@@ -500,8 +509,29 @@ namespace port::mods
                 PatchFile pf = ReadPatchFile(f);
                 fprintf(stderr, "[mods] patch file %s: %s%zu patches%s\n", pf.file.c_str(), pf.error.empty() ? "" : (pf.error + ", ").c_str(),
                     pf.patches.size(), !pf.titleId.empty() && Lower(pf.titleId) != "454107ec" ? (", for another game (" + pf.titleId + ")").c_str() : "");
+                for (Patch& p : pf.patches)
+                {
+                    auto it = before.find(pf.file + "|" + p.name);
+                    if (it == before.end())
+                        continue;
+                    Patch& old = it->second;
+                    bool same = old.writes.size() == p.writes.size();
+                    for (size_t i = 0; same && i < p.writes.size(); i++)
+                        same = old.writes[i].address == p.writes[i].address && old.writes[i].bytes == p.writes[i].bytes;
+                    if (same)
+                    {
+                        p.applied = true;
+                        for (size_t i = 0; i < p.writes.size(); i++)
+                            p.writes[i].before = old.writes[i].before;
+                    }
+                    else
+                        SetPatch(old, false);
+                    before.erase(it);
+                }
                 s_patchFiles.push_back(std::move(pf));
             }
+            for (auto& [key, old] : before)  // (their files gone: what they wrote put back)
+                SetPatch(old, false);
         }
 
         std::string PatchKey(const std::string& file, const std::string& name) { return file + "|" + name; }
