@@ -14,7 +14,10 @@ namespace port::jni
     // buttons in the game (port_pics.cpp: never both, the missing-game screen has no game).
     // Driver: a GPU driver's .zip, unpacked by the app into files/gpu_drivers (DriverImport.java): `path` its folder,
     // `name` its name, `error` "<code>:<detail>" when it wasn't installed (both empty: nothing picked).
-    enum class Pick : int { Iso = 1, Folder = 2, Layout = 3, Driver = 4 };
+    // Mod: a folder copied into files/mods/<its name>/; ModZip: a .zip unpacked into files/mods/<its name>/;
+    // Patches: a file copied into files/patches/; Textures: a folder copied into files/textures/<its name>/
+    // (Picked::path: where it went; Settings > Mods and cheats, port_mods.cpp).
+    enum class Pick : int { Iso = 1, Folder = 2, Layout = 3, Driver = 4, Mod = 5, ModZip = 6, Patches = 7, Textures = 8 };
 
     void Vibrate(int ms);
     void ShareText(const std::string& subject, const std::string& text);
@@ -24,6 +27,8 @@ namespace port::jni
     void OpenUrl(const std::string& url);
     // The app again, on its import page (to bring a new libspeedbreaker.so or the game's files): it restarts.
     void OpenImportPage();
+    // The game closed and opened again (the app restarts straight into it): the mods saved load.
+    void RestartGame();
     // Iso: fd >= 0 open on the picked image (path "/proc/self/fd/N"); Folder:
     // `path` is the folder it was copied to (the app copies a SAF tree into the
     // game folder), `error` empty when the copy finished. Layout: `text`.

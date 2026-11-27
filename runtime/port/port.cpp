@@ -7,6 +7,7 @@
 #include "port_jni.h"
 #include "port_menu.h"
 #include "port_padmap.h"
+#include "port_mods.h"
 #include "port_settings.h"
 #include "port_touch.h"
 
@@ -63,6 +64,7 @@ namespace port
             fprintf(stderr, "[port] safe mode: the last start ended early; 60 FPS at most, the low-end mode, no Smooth Motion\n");
         touch::Init();
         padmap::Init();
+        mods::Init();  // (before the game starts: its files over the disc)
         fps::Apply();
         fprintf(stderr, "[port] ready: language %s, touch %s, frame rate %d\n", P().lang == Lang::Es ? "es" : "en",
             P().touch ? "on" : "off", P().fps);
@@ -164,6 +166,7 @@ namespace port
         menu::Watch();
         padmap::Poll();
         FreezeUnderOurScreens();
+        mods::Update();
         const auto now = std::chrono::steady_clock::now();
         const double dt = std::min(std::chrono::duration<double>(now - s_last).count(), 0.1);
         s_last = now;

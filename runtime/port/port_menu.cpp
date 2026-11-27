@@ -15,6 +15,7 @@
 #include "port_menu.h"
 #include "port_padmap.h"
 #include "port_pics.h"
+#include "port_mods.h"
 #include "port_settings.h"
 #include "port_theme.h"
 #include "port_touch.h"
@@ -50,7 +51,9 @@ namespace port
         using namespace port::theme;
         using settings::Id;
 
-        enum TabId { kGraphics, kPerformance, kTouch, kController, kSound, kSystem, kAbout, kTabs };
+        // (kMods last in the enum, so menu::OpenAt's numbers stay; shown before SYSTEM, as in the MH ports: kTabOrder.)
+        enum TabId { kGraphics, kPerformance, kTouch, kController, kSound, kSystem, kAbout, kMods, kTabs };
+        constexpr int kTabOrder[kTabs] = { kGraphics, kPerformance, kTouch, kController, kSound, kMods, kSystem, kAbout };
         int s_tab = kGraphics;
         bool s_licenses = false;
         std::string s_licenseText;
@@ -101,11 +104,12 @@ namespace port
                 t = false;
         }
 
-        bool Pending() { return s_saved.valid && (!(P() == s_saved.prefs) || StoredValues() != s_saved.stored); }
+        bool Pending() { return s_saved.valid && (!(P() == s_saved.prefs) || StoredValues() != s_saved.stored || mods::Pending()); }
 
         void SaveChanges()
         {
             SavePrefs();
+            mods::Save();
             if (settings::Dirty() && !settings::Save())
                 ui::Toast(settings::LastError());
             TakeSnapshot();
@@ -122,6 +126,7 @@ namespace port
                     settings::Set(settings::Id(i), s_saved.stored[i]);
             P() = s_saved.prefs;
             fps::Apply();
+            mods::Discard();
             TakeSnapshot();
         }
 
@@ -181,6 +186,7 @@ namespace port
             case kController: return L("MANDO", "CONTROLLER");
             case kSound: return L("SONIDO", "SOUND");
             case kSystem: return L("SISTEMA", "SYSTEM");
+            case kMods: return L("MODS Y TRUCOS", "MODS & CHEATS");
             default: return L("CRÉDITOS", "CREDITS");
             }
         }
@@ -250,16 +256,36 @@ namespace port
             d->AddCircleFilled(ImVec2(c.x, c.y - r * 0.45f), 1.8f * s, col);
             NeonLine(d, ImVec2(c.x, c.y - r * 0.12f), ImVec2(c.x, c.y + r * 0.55f), col, 1.8f * s);
         }
+        // A wrench across the circle: its open jaw at the top right, the handle down to the left with its hole.
+        void IconMods(ImDrawList* d, ImVec2 c, float r, ImU32 col)
+        {
+            const float s = S();
+            const ImVec2 h(c.x + r * 0.36f, c.y - r * 0.36f);
+            const float jaw = -IM_PI * 0.25f, open = 0.62f, hr = r * 0.5f;
+            NeonArc(d, h, hr, jaw + open, jaw + 2.0f * IM_PI - open, col, 1.5f * s);
+            for (float a : { jaw + open, jaw - open })
+            {
+                const ImVec2 e(h.x + std::cos(a) * hr, h.y + std::sin(a) * hr);
+                NeonLine(d, e, ImVec2(e.x + (h.x - e.x) * 0.45f, e.y + (h.y - e.y) * 0.45f), col, 1.5f * s);
+            }
+            const float dx = r * 0.1f;  // the handle: two rails to its end
+            const ImVec2 a0(h.x - hr * 0.62f, h.y + hr * 0.62f), a1(c.x - r * 0.78f, c.y + r * 0.78f);
+            NeonLine(d, ImVec2(a0.x - dx, a0.y - dx), ImVec2(a1.x - dx, a1.y - dx), col, 1.4f * s);
+            NeonLine(d, ImVec2(a0.x + dx, a0.y + dx), ImVec2(a1.x + dx, a1.y + dx), col, 1.4f * s);
+            NeonLine(d, ImVec2(a1.x - dx, a1.y - dx), ImVec2(a1.x + dx, a1.y + dx), col, 1.4f * s);
+            d->AddCircleFilled(ImVec2(c.x - r * 0.6f, c.y + r * 0.6f), 1.6f * s, col);
+        }
         theme::TabIcon IconOfTab(int t)
         {
             switch (t)
             {
-            case 0: return IconGraphics;
-            case 1: return IconPerformance;
-            case 2: return IconTouch;
-            case 3: return IconController;
-            case 4: return IconSound;
-            case 5: return IconSystem;
+            case kGraphics: return IconGraphics;
+            case kPerformance: return IconPerformance;
+            case kTouch: return IconTouch;
+            case kController: return IconController;
+            case kSound: return IconSound;
+            case kSystem: return IconSystem;
+            case kMods: return IconMods;
             default: return IconCredits;
             }
         }
@@ -1442,6 +1468,7 @@ namespace port
         theme::StopGlide();
         touch::ReleaseAll();
         ResetFocusHelp();
+        mods::MenuOpened();
         TakeSnapshot();
     }
 
@@ -1578,9 +1605,11 @@ namespace port
 
         // Tabs.
         const float top = wa.y + 88 * s, tabW = std::clamp((wb.x - wa.x) * 0.22f, 150 * s, 250 * s), tabH = 50 * s;
-        for (int t = 0; t < kTabs; t++)
+        s_tabDirty[kMods] = mods::Pending();
+        for (int slot = 0; slot < kTabs; slot++)
         {
-            ImGui::SetCursorScreenPos(ImVec2(wa.x, top + float(t) * (tabH + 8 * s)));
+            const int t = kTabOrder[slot];
+            ImGui::SetCursorScreenPos(ImVec2(wa.x, top + float(slot) * (tabH + 8 * s)));
             ImGui::BeginDisabled(s_ask || s_capture >= 0);
             if (theme::Tab(TabName(t), s_tab == t, ImVec2(tabW, tabH), IconOfTab(t)) && s_tab != t)
             {
@@ -1595,7 +1624,7 @@ namespace port
             if (s_tabDirty[t])
             {
                 // A changed tab's dot: something there waits for SAVE.
-                const ImVec2 c(wa.x + tabW - 16 * s, top + float(t) * (tabH + 8 * s) + 12 * s);
+                const ImVec2 c(wa.x + tabW - 16 * s, top + float(slot) * (tabH + 8 * s) + 12 * s);
                 d->AddCircleFilled(c, 7 * s, Alpha(pal::NEON, 0.25f), 16);
                 d->AddCircleFilled(c, 4 * s, pal::NEON_CORE, 16);
             }
@@ -1641,6 +1670,7 @@ namespace port
             case kController: TabController(); break;
             case kSound: TabSound(); break;
             case kSystem: TabSystem(); break;
+            case kMods: mods::TabRows(); break;
             default: TabAbout(); break;
             }
         ImGui::Dummy(ImVec2(1, 20 * s));

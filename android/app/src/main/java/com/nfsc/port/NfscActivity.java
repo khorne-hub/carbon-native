@@ -591,6 +591,8 @@ public class NfscActivity extends SDLActivity {
     }
 
     static final int PICK_ISO = 1, PICK_FOLDER = 2, PICK_LAYOUT = 3, PICK_DRIVER = 4;
+    // Settings > Mods and cheats (port_jni.h Pick): a mod's folder, a mod's .zip, a Xenia patch file, a texture pack's folder.
+    static final int PICK_MOD = 5, PICK_MOD_ZIP = 6, PICK_PATCHES = 7, PICK_TEXTURES = 8;
     volatile boolean cancelCopy;
 
     public void vibrate(int ms) {
@@ -672,7 +674,7 @@ public class NfscActivity extends SDLActivity {
     public void pickFile(int kind) {
         runOnUiThread(() -> {
             Intent i;
-            if (kind == PICK_FOLDER)
+            if (kind == PICK_FOLDER || kind == PICK_MOD || kind == PICK_TEXTURES)
                 i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
             else {
                 i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
@@ -1073,6 +1075,10 @@ public class NfscActivity extends SDLActivity {
             return;
         }
         int kind = request - 0x4E00;
+        if (kind >= PICK_MOD && kind <= PICK_TEXTURES) {
+            modPicked(kind, result == RESULT_OK && data != null ? data.getData() : null);
+            return;
+        }
         if (kind < PICK_ISO || kind > PICK_DRIVER)
             return;
         Uri uri = data != null ? data.getData() : null;
@@ -1156,6 +1162,146 @@ public class NfscActivity extends SDLActivity {
 
     void list(Uri tree, String parent, String rel, List<String[]> out, int depth) {
         GameInstaller.listTree(getContentResolver(), tree, parent, rel, out, depth);
+    }
+
+    // ---- Settings > Mods and cheats (port/port_mods.cpp): what the player picked, copied into the app's files folder
+    // (files/mods/<name>/, files/patches/<file>, files/textures/<name>/) on a thread, the outcome back as picked(kind,
+    // -1, name, where it went, "", error). Nothing of it leaves the phone.
+
+    /** A name safe as one folder or file name (no separators, not "." or ".."). */
+    static String safeName(String name, String fallback) {
+        String s = name == null ? "" : name.replaceAll("[\\\\/:*?\"<>|\\x00-\\x1F]", "_").trim();
+        return s.isEmpty() || s.equals(".") || s.equals("..") ? fallback : s;
+    }
+
+    void modPicked(int kind, Uri uri) {
+        if (uri == null) {
+            picked(kind, -1, "", "", "", "");  // (cancelled)
+            return;
+        }
+        String name = kind == PICK_MOD || kind == PICK_TEXTURES ? treeName(uri) : displayName(uri);
+        jlog("picked (kind " + kind + "): " + name + " " + uri);
+        File ext = getExternalFilesDir(null);
+        cancelCopy = false;
+        new Thread(() -> {
+            String error = "", where = "";
+            try {
+                if (kind == PICK_MOD || kind == PICK_TEXTURES) {
+                    File dst = new File(ext, (kind == PICK_MOD ? "mods/" : "textures/") + safeName(name, "mod"));
+                    where = dst.getAbsolutePath();
+                    copyTreeTo(uri, dst);
+                } else if (kind == PICK_MOD_ZIP) {
+                    String stem = safeName(name, "mod.zip");
+                    if (!stem.toLowerCase(Locale.ROOT).endsWith(".zip"))
+                        throw new Exception(Look.L("no es un .zip", "it isn't a .zip"));
+                    File dst = new File(ext, "mods/" + stem.substring(0, stem.length() - 4));
+                    where = dst.getAbsolutePath();
+                    unzipTo(uri, dst);
+                } else {
+                    String file = safeName(name, "cheats.patch.toml");
+                    if (!file.toLowerCase(Locale.ROOT).endsWith(".toml"))
+                        throw new Exception(Look.L("no es un .patch.toml de Xenia", "it isn't a Xenia .patch.toml"));
+                    File dst = new File(ext, "patches/" + file);
+                    dst.getParentFile().mkdirs();
+                    where = dst.getAbsolutePath();
+                    try (InputStream in = getContentResolver().openInputStream(uri); OutputStream o = new FileOutputStream(dst)) {
+                        byte[] buf = new byte[8192];
+                        long n = 0;
+                        for (int k; (k = in.read(buf)) > 0; ) {
+                            if ((n += k) > (4 << 20))
+                                throw new Exception(Look.L("el archivo es demasiado grande para ser de trucos", "the file is too large for a cheats file"));
+                            o.write(buf, 0, k);
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                error = e.getMessage() != null ? e.getMessage() : e.toString();
+                jlog("mods import: " + error);
+            }
+            copyProgress(false, 0, 0, "");
+            picked(kind, -1, name, where, "", error);
+        }, "nfsc-mods").start();
+    }
+
+    /** A picked folder's own name (the tree's root document). */
+    String treeName(Uri tree) {
+        try {
+            Uri doc = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
+            try (Cursor c = getContentResolver().query(doc, new String[] {DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
+                if (c != null && c.moveToFirst())
+                    return c.getString(0);
+            }
+        } catch (Exception ignored) {
+        }
+        String id = DocumentsContract.getTreeDocumentId(tree);
+        return id.substring(id.lastIndexOf('/') + 1).replace(':', '_');
+    }
+
+    void copyTreeTo(Uri tree, File dst) throws Exception {
+        List<String[]> files = new ArrayList<>();  // {document id, relative path, size}
+        list(tree, DocumentsContract.getTreeDocumentId(tree), "", files, 0);
+        if (files.isEmpty())
+            throw new Exception(Look.L("la carpeta está vacía", "the folder is empty"));
+        long total = 0, done = 0;
+        for (String[] f : files)
+            total += Long.parseLong(f[2]);
+        byte[] buf = new byte[1 << 20];
+        for (String[] f : files) {
+            File out = new File(dst, f[1]);
+            if (!out.getCanonicalPath().startsWith(dst.getCanonicalPath() + File.separator))
+                continue;
+            out.getParentFile().mkdirs();
+            Uri doc = DocumentsContract.buildDocumentUriUsingTree(tree, f[0]);
+            try (InputStream in = getContentResolver().openInputStream(doc); OutputStream o = new FileOutputStream(out)) {
+                for (int n; (n = in.read(buf)) > 0; ) {
+                    o.write(buf, 0, n);
+                    done += n;
+                    copyProgress(true, done, total, f[1]);
+                    if (cancelCopy)
+                        throw new Exception("Cancelled");
+                }
+            }
+        }
+    }
+
+    void unzipTo(Uri zip, File dst) throws Exception {
+        int count = 0;
+        long done = 0;
+        byte[] buf = new byte[1 << 20];
+        try (InputStream raw = getContentResolver().openInputStream(zip);
+             java.util.zip.ZipInputStream in = new java.util.zip.ZipInputStream(new java.io.BufferedInputStream(raw))) {
+            for (java.util.zip.ZipEntry e; (e = in.getNextEntry()) != null; ) {
+                File out = new File(dst, e.getName());
+                // (a name that leaves the folder, "../x", is skipped)
+                if (!out.getCanonicalPath().startsWith(dst.getCanonicalPath() + File.separator))
+                    continue;
+                if (e.isDirectory()) {
+                    out.mkdirs();
+                    continue;
+                }
+                out.getParentFile().mkdirs();
+                try (OutputStream o = new FileOutputStream(out)) {
+                    for (int n; (n = in.read(buf)) > 0; ) {
+                        o.write(buf, 0, n);
+                        done += n;
+                        copyProgress(true, done, 0, e.getName());
+                        if (cancelCopy)
+                            throw new Exception("Cancelled");
+                    }
+                }
+                count++;
+            }
+        } catch (java.util.zip.ZipException e) {
+            throw new Exception(Look.L("el .zip está dañado o no es un .zip", "the .zip is damaged or isn't a .zip"));
+        }
+        if (count == 0)
+            throw new Exception(Look.L("el .zip no trae archivos", "the .zip has no files"));
+    }
+
+    /** From the native menu (Settings > Mods and cheats > Restart the game): the app again, straight into the game. */
+    public void restartGame() {
+        jlog("restart asked from the settings (the mods load)");
+        runOnUiThread(this::restartApp);
     }
 
     /** The display's refresh rate for this window: the mode closest to `hz` at the current size (0: the system's). */
