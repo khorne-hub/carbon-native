@@ -322,6 +322,42 @@ namespace port
         return P().frameGen30;
     }
 
+    // NFSC_FRAMEGEN60=0|1|alt:<s> (env.txt, measurements only): frame generation at Target FPS 60 for this start, or
+    // in turns (on first). Else the same choice as at 30 (Prefs::frameGen30: one "Frame generation" row), at Target
+    // FPS 60 or Auto.
+    bool FrameGen60Wanted()
+    {
+        static double alt = 0.0;
+        static const int env = [] {
+            const char* v = std::getenv("NFSC_FRAMEGEN60");
+            if (!v)
+                return -1;
+            if (std::strncmp(v, "alt:", 4) == 0)
+            {
+                alt = std::max(2.0, std::atof(v + 4));
+                return 1;
+            }
+            return v[0] == '1' ? 1 : 0;
+        }();
+        if (alt > 0.0)
+        {
+            static const auto start = std::chrono::steady_clock::now();
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            static int last = -1;
+            const int now = int64_t(s / alt) % 2 == 0 ? 1 : 0;
+            if (now != last)
+            {
+                last = now;
+                fprintf(stderr, "[framegen] at 60: %s (NFSC_FRAMEGEN60 alt)\n", now ? "on" : "off");
+            }
+            return now == 1;
+        }
+        if (env >= 0)
+            return env == 1;
+        const int fps = P().fps;
+        return (fps == 60 || fps < 0) && P().frameGen30;
+    }
+
     bool SteadyWanted()
     {
         static const int env = [] { const char* v = std::getenv("NFSC_STEADY"); return v && (v[0] == '0' || v[0] == '1') ? v[0] - '0' : -1; }();

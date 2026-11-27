@@ -186,6 +186,10 @@ namespace port
     // Any thread: frame generation at 30 (Prefs::frameGen30); NFSC_FRAMEGEN30=0|1|alt:<s> (env.txt, measurements)
     // decides for a start (alt: on and off in turns of s seconds), the saved choice untouched.
     bool FrameGen30Wanted();
+    // Any thread: frame generation at Target FPS 60 or Auto (the same row as at 30, Prefs::frameGen30: with the game
+    // between 30 and 60 on a 60 Hz display, a picture made where the game's next one isn't ready, at most one between
+    // two of the game's); NFSC_FRAMEGEN60=0|1|alt:<s> (env.txt, measurements) decides for a start.
+    bool FrameGen60Wanted();
     // Any thread: Prefs::steady; NFSC_STEADY=0|1 (env.txt, measurements) decides for a start.
     bool SteadyWanted();
     bool SavePrefs();

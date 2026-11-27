@@ -1029,9 +1029,29 @@ namespace port
                                 "step don't fit. Now and then it tries the full rate again and keeps it when the phone holds it. Smoother "
                                 "to the eye, fewer of the game's frames. Off by default.")))
                         fps::Apply();
-                // 30 (or Auto, at 30 when it drops): a picture made between each two of the game's, 60 shown (the MH
-                // ports' "Frame generation"; video/frame_gen.h). Live.
-                if (P().fps == 30 || P().fps < 0)
+                // 60 (or Auto at 60): a picture made only where the game's own one doesn't come in time, at most one
+                // between two of the game's (video/presenter.cpp FrameGen60Now; the same choice as at 30). Live.
+                if (P().fps == 60 || P().fps < 0)
+                    Toggle(L("Generación de cuadros", "Frame generation"), &P().frameGen30,
+                        L("Para ver 60 parejos cuando el juego no llega a 60 (va entre 30 y 60): donde el cuadro del juego no "
+                          "llega a tiempo para el refresco de la pantalla se arma uno siguiendo el movimiento, como mucho uno "
+                          "entre cada dos del juego. Nunca reemplaza un cuadro del juego: el juego dibuja los mismos que sin ella. "
+                          "Mientras arma cuadros suma un refresco de retraso (16 ms); en lo que pasa muy rápido se ve un breve "
+                          "doble contorno en vez de objetos rotos; cada cuadro armado cuesta algo de GPU. Con Ritmo parejo y el "
+                          "juego en 30 parejos (o Auto cuando baja a 30), arma uno entre cada dos: 30 se ven como 60. Solo en "
+                          "pantallas de 60 Hz y con el HUD de la carrera a la vista (no en menús, películas ni la pausa). El HUD, "
+                          "los controles y los menús nunca se deforman. Apagada de fábrica.",
+                            "For an even 60 when the game can't hold 60 (it runs between 30 and 60): where the game's picture "
+                            "isn't ready for the screen's refresh, one is made following the motion, at most one between two of "
+                            "the game's. It never replaces a picture of the game's: the game draws the same ones as without it. "
+                            "While it makes pictures it adds a refresh of delay (16 ms); very fast movement shows a brief double "
+                            "outline instead of broken objects; each made picture costs some GPU work. With Steady frame rate and "
+                            "the game at an even 30 (or Auto when it drops to 30), one is made between each two: 30 looks like 60. "
+                            "60 Hz screens only, with the race HUD up (not in menus, movies or the pause). The HUD, the controls "
+                            "and the menus are never warped. Off by default."));
+                // 30: a picture made between each two of the game's, 60 shown (the MH ports' "Frame generation";
+                // video/frame_gen.h). Live.
+                if (P().fps == 30)
                     Toggle(L("Generación de cuadros", "Frame generation"), &P().frameGen30,
                         L("Duplica los cuadros que ves cuando el juego va a 30: entre cada dos del juego se arma uno siguiendo el "
                           "movimiento, así 30 se ven como 60. Solo con el juego a 30 en una pantalla de 60 Hz (FPS objetivo 30, o "
