@@ -113,7 +113,13 @@ namespace video
         // `presented` and seen on screen at `onScreen` (ns, steady clock);
         // `ready`: when it was ready to present, if it was held for its
         // refresh before that (PresentAt; 0: = presented).
-        void Observe(int64_t vblank, int64_t presented, int64_t onScreen, int64_t ready = 0);
+        // `spareNs` (Android, VK_GOOGLE_display_timing's presentMargin; -1:
+        // unknown): how long before the compositor's latch its GPU work was
+        // done. Known, AdaptHold moves a refresh earlier once kEarlyByMargin
+        // frames in a row had a refresh of it to spare (they would have made
+        // the earlier one), instead of trying after 10 s of frames presented
+        // in time (the CPU's side only: a try that missed came back later).
+        void Observe(int64_t vblank, int64_t presented, int64_t onScreen, int64_t ready = 0, int64_t spareNs = -1);
         Status GetStatus() const;
         bool Locked() const;
         // Refreshes a vblank is while locked at a multiple of 60 Hz with new
@@ -167,6 +173,7 @@ namespace video
         static constexpr uint32_t kMissedToHoldLonger = 2;
         static constexpr int32_t kMaxExtraVblanks = 2;
         static constexpr uint32_t kEarlyToHoldShorter = 600;  // 10 s
+        static constexpr uint32_t kEarlyByMargin = 120;       // 2 s (4 s at Frame Rate 30)
         static constexpr uint32_t kEarlyExceptions = 0;
         static constexpr uint32_t kMaxEarlierBackoff = 4;  // 160 s
         static constexpr int64_t kHoldMarginNs = 500'000;
@@ -174,7 +181,7 @@ namespace video
         static constexpr uint32_t kSteadyToForget = 600;  // vblanks at the grid that forget the steps' sum
 
     private:
-        void AdaptHold(int64_t vblank, int64_t ready, int64_t presented, int64_t onScreen);
+        void AdaptHold(int64_t vblank, int64_t ready, int64_t presented, int64_t onScreen, int64_t spareNs);
 
         mutable std::mutex m_mutex;
         const int64_t m_fallbackNs;

@@ -800,7 +800,7 @@ namespace video
 
         // Waiter thread: a present was on screen at `onScreen`. `timed`: the
         // wait was under way when it happened (not caught up on afterwards).
-        void OnScreen(const PresentTiming& t, int64_t onScreen, bool timed)
+        void OnScreen(const PresentTiming& t, int64_t onScreen, bool timed, int64_t spareNs = -1)
         {
             static RefreshFit& refresh = *new RefreshFit;  // never destroyed either (the waiter may be in it at exit)
             static int64_t lastOnScreen = 0, lastVblank = 0;
@@ -966,7 +966,7 @@ namespace video
             }
             lastOnScreen = onScreen;
             lastVblank = t.vblank;
-            vblank.Observe(t.vblank, t.presented, onScreen, t.ready);
+            vblank.Observe(t.vblank, t.presented, onScreen, t.ready, spareNs);
         }
 
         void PresentWaiter()
@@ -1038,7 +1038,10 @@ namespace video
                 if (!found || !e.actualPresentTime || t.swapchain != s_swapchainGeneration)
                     continue;
                 const int64_t onScreen = int64_t(e.actualPresentTime);
-                OnScreen(t, onScreen, true);
+                // (The driver's present margin for AdaptHold; NFSC_HOLD_MARGIN=0: not used, as before. 0 from a driver
+                // that doesn't report it: unknown.)
+                static const bool useMargin = [] { const char* v = std::getenv("NFSC_HOLD_MARGIN"); return !(v && v[0] == '0'); }();
+                OnScreen(t, onScreen, true, useMargin && e.presentMargin ? int64_t(e.presentMargin) : -1);
                 {
                     Ritmo& r = s_ritmo;
                     const double rf = s_androidHz > 0 ? 1e9 / s_androidHz : 1e9 / 60.0;

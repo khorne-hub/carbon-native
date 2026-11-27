@@ -129,7 +129,7 @@ namespace video
         m_display = estimate;
     }
 
-    void VblankLock::Observe(int64_t vblank, int64_t presented, int64_t onScreen, int64_t ready)
+    void VblankLock::Observe(int64_t vblank, int64_t presented, int64_t onScreen, int64_t ready, int64_t spareNs)
     {
         std::lock_guard lock(m_mutex);
         if (!ready)
@@ -159,7 +159,7 @@ namespace video
             }
             m_lastOnScreen = onScreen;
             m_lastVblank = vblank;
-            AdaptHold(vblank, ready, presented, onScreen);
+            AdaptHold(vblank, ready, presented, onScreen, spareNs);
             return;  // nothing queues here (the display has spare refreshes): no slips
         }
         // Every frame of the last 2 s showed at least a refresh after its
@@ -190,7 +190,7 @@ namespace video
     // when too many miss theirs, and for earlier ones again when every frame
     // for a while was ready in time for them; and a display that shows held
     // frames at once (variable refresh) let go of. As Observe's arguments.
-    void VblankLock::AdaptHold(int64_t vblank, int64_t ready, int64_t presented, int64_t onScreen)
+    void VblankLock::AdaptHold(int64_t vblank, int64_t ready, int64_t presented, int64_t onScreen, int64_t spareNs)
     {
         const double period = m_display.periodNs;
         if (presented > ready)  // held (PresentAt)
@@ -220,7 +220,8 @@ namespace video
         const double fewerAt = target + double(m_extra - 1) * period - period / 2 - double(kHoldMarginNs);
         if (m_extra > 1 - Multiple())
         {
-            m_earlyLate += double(ready) > fewerAt;
+            // (With the driver's margin: a refresh of it to spare, and kHoldMarginNs.)
+            m_earlyLate += spareNs >= 0 ? double(spareNs) < period + double(kHoldMarginNs) : double(ready) > fewerAt;
             m_earlyRun++;
             if (m_earlyLate > kEarlyExceptions)
                 m_earlyRun = m_earlyLate = 0;
@@ -229,7 +230,11 @@ namespace video
         if (m_sinceExtra < kHistory || m_steadyVblanks < kHistory || m_count < kHistory)
             return;
         const uint32_t missed = uint32_t(std::count(m_missed, m_missed + kHistory, true));
-        if (missed >= kMissedToHoldLonger && m_extra < kMaxExtraVblanks * Multiple())
+        // At most kMaxExtraVblanks vblanks past the 60 Hz one; held at a divider (Frame Rate 30), one vblank (on the
+        // Anbernic at 30 with frame generation two vblanks were reached, 99 ms from vblank to screen, with the frames
+        // ready 26 ms before the compositor's latch).
+        const int32_t maxExtra = m_divHold ? Multiple() : kMaxExtraVblanks * Multiple();
+        if (missed >= kMissedToHoldLonger && m_extra < maxExtra)
         {
             // An earlier target that didn't last (missed within 6 s): wait
             // twice as long before the next try.
@@ -243,7 +248,7 @@ namespace video
             m_earlyRun = m_earlyLate = 0;
             std::fill(m_missed, m_missed + kHistory, false);
         }
-        else if (m_earlyRun >= kEarlyToHoldShorter << m_earlierBackoff)
+        else if (m_earlyRun >= (spareNs >= 0 ? kEarlyByMargin : kEarlyToHoldShorter) << m_earlierBackoff)
         {
             m_lastEarlier = true;
             m_extra--;
