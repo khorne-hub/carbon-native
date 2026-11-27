@@ -54,7 +54,9 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
   textures down to a quarter of their size).
 - At 30 on a 60 Hz screen every frame now lasts exactly two refreshes. **Steady frame rate** (an even 60 or an even 30;
   at 120 with Generated, an even 30 with three made pictures between each two) and **Frame generation** at 30 (a
-  picture made between each two: 60 shown), both off by default (Graphics, Presentation).
+  picture made between each two: 60 shown) and at 60 (one made only where the game's next picture doesn't reach its
+  refresh, at most one between two, and only while the GPU has room: it never takes pictures from the game), both off by
+  default (Graphics, Presentation).
 - **GPU driver** (Graphics, GPU driver): a driver of your own, imported as the emulators' packages are (Turnip and the
   like). If it doesn't start, the app goes back to the system's by itself.
 - Every tab has **Reset this page**, and each section **Reset this section**.
@@ -110,8 +112,8 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
 
 ### Known issues
 
-- Generated in-between pictures: a thin thing passing very fast across a background that moves another way (a palm's
-  trunk across the sky) can show a brief smear, and the city's animated green glows a block's edge, for one in-between
+- Generated in-between pictures: where the motion can't be followed (something thin passing very fast, a light strip
+  coming into view, a sign rushing past) the made picture shows a brief double outline instead, for one in-between
   picture (8 ms); they add one refresh of delay (about 8 ms). If it bothers you: In-between pictures, **Redrawn**.
 - On a moto g06 power some wide views over the city (thousands of objects at once) still drop to about 25 a second.
 - Building the code takes 30 to 40 minutes on a 4 GB phone, and needs about 1 GB free besides the game.
@@ -176,7 +178,9 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
   (lo más bajo de todo; Ladrillo además baja las texturas a un cuarto de su tamaño).
 - A 30 en una pantalla de 60 Hz cada cuadro dura ahora exactamente dos refrescos. **Ritmo parejo** (60 o 30 parejos;
   a 120 con Generados, 30 parejos con tres imágenes armadas entre cada dos) y **Generación de cuadros** a 30 (una imagen
-  armada entre cada dos: se ven 60), las dos apagadas de fábrica (Gráficos, Presentación).
+  armada entre cada dos: se ven 60) y a 60 (una armada solo donde la siguiente del juego no llega a su refresco, como
+  mucho una entre dos, y solo si la GPU tiene lugar: nunca le saca cuadros al juego), las dos apagadas de fábrica
+  (Gráficos, Presentación).
 - **Driver de la GPU** (Gráficos, Driver de la GPU): un driver propio, importado como los paquetes de los emuladores
   (Turnip y parecidos). Si no arranca, la app vuelve sola al del sistema.
 - Cada pestaña tiene **Restablecer esta página**, y cada sección **Restablecer esta sección**.
@@ -236,10 +240,9 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
 
 ### Problemas conocidos
 
-- Cuadros intermedios generados: algo fino que pasa muy rápido sobre un fondo que se mueve para otro lado (el tronco de
-  una palmera contra el cielo) puede dejar una mancha breve, y los brillos verdes animados de la ciudad el borde de un
-  bloque, durante un intermedio (8 ms); suman un refresco de retraso (unos 8 ms). Si te molesta: Cuadros intermedios,
-  **Recalculados**.
+- Cuadros intermedios generados: donde no se puede seguir el movimiento (algo fino que pasa muy rápido, una cinta de luz
+  que aparece, un cartel que pasa al lado) la imagen armada muestra un doble contorno breve, durante un intermedio (8 ms);
+  suman un refresco de retraso (unos 8 ms). Si te molesta: Cuadros intermedios, **Recalculados**.
 - En un moto g06 power algunas vistas abiertas sobre la ciudad (miles de objetos a la vez) todavía bajan a unos 25 por
   segundo.
 - Crear el código tarda de 30 a 40 minutos en un teléfono de 4 GB, y pide cerca de 1 GB libre además del juego.

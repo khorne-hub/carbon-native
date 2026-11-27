@@ -82,6 +82,9 @@ namespace video::framegen
         uint32_t gpuN = 0, moreN = 0;
     };
     Stats TakeStats();
+    // The GPU time of the last made pictures (ms; their passes, from the timestamps), a running average; 0 not yet
+    // measured.
+    double RecentGpuMs();
 
     // Tests: quality samples (NFSC_FRAMEGEN_EVAL=<n>: the picture between two
     // pictures two apart against the real one between them) are due now:

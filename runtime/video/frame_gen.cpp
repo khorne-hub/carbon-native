@@ -47,6 +47,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -236,12 +237,18 @@ void main()
             "    imageStore(vo, p, vec4((bv + sub) * pc.b.x, s3[bi], 0.0));\n"
             "}\n";
 
-        // The last field's 3x3 median, each component on its own.
+        // The last field's 3x3 median, each component on its own, and in w its confidence (nfsc-fg60): a vector of
+        // more than a few pixels that few of its 5x5 neighbours in the field move with (a cluster of stray vectors:
+        // an animated light strip matched to the road somewhere else, a palm's trunk across a flat sky), or one far
+        // from the picture's own motion (more than a.z-a.w pixels from the median of a 5x3 grid of the field: a sign
+        // torn into pieces by vectors of 150-200 pixels where everything round it moved 16; a camera turn moves
+        // everything alike and stays trusted), is trusted less; the made picture is A and B's blend there
+        // (kCompose). a.w 0: all trusted.
         const char* kClean = R"(#version 460
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D vi;
 layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D vo;
-layout(push_constant) uniform P { vec4 a; } pc;  // a.xy: the field's size
+layout(push_constant) uniform P { vec4 a; } pc;  // a.xy: the field's size; a.zw: the motion (pixels) trusted less from, not at all from
 #define S(i, j) { vec4 lo = min(v[i], v[j]); v[j] = max(v[i], v[j]); v[i] = lo; }
 void main()
 {
@@ -255,7 +262,38 @@ void main()
             v[(y + 1) * 3 + x + 1] = texelFetch(vi, clamp(p + ivec2(x, y), ivec2(0), hi), 0);
     S(1, 2) S(4, 5) S(7, 8) S(0, 1) S(3, 4) S(6, 7) S(1, 2) S(4, 5) S(7, 8) S(0, 3) S(5, 8) S(4, 7) S(3, 6)
     S(1, 4) S(2, 5) S(4, 7) S(4, 2) S(6, 4) S(4, 2)
-    imageStore(vo, p, v[4]);
+    vec4 m = v[4];
+    float c = 1.0;
+    if (pc.a.w > 0.0)
+    {
+        float mag = length(m.xy), tol = 4.0 + 0.25 * mag, n = 0.0;
+        for (int y = -2; y <= 2; y++)
+            for (int x = -2; x <= 2; x++)
+                n += distance(texelFetch(vi, clamp(p + ivec2(x, y), ivec2(0), hi), 0).xy, m.xy) < tol ? 1.0 : 0.0;
+        c = 1.0 - smoothstep(6.0, 12.0, mag) * (1.0 - smoothstep(0.24, 0.44, n / 25.0));
+        vec2 g[15];
+        for (int j = 0; j < 3; j++)
+            for (int i = 0; i < 5; i++)
+                g[j * 5 + i] = texelFetch(vi, ivec2((i + 1) * (hi.x + 1) / 6, (j + 1) * (hi.y + 1) / 4), 0).xy;
+        vec2 med = vec2(0.0);
+        for (int k = 0; k < 15; k++)
+        {
+            int lx = 0, ly = 0, ex = 0, ey = 0;
+            for (int q = 0; q < 15; q++)
+            {
+                lx += g[q].x < g[k].x ? 1 : 0;
+                ex += g[q].x == g[k].x ? 1 : 0;
+                ly += g[q].y < g[k].y ? 1 : 0;
+                ey += g[q].y == g[k].y ? 1 : 0;
+            }
+            if (lx <= 7 && lx + ex > 7)
+                med.x = g[k].x;
+            if (ly <= 7 && ly + ey > 7)
+                med.y = g[k].y;
+        }
+        c *= 1.0 - smoothstep(pc.a.z, pc.a.w, distance(m.xy, med));
+    }
+    imageStore(vo, p, vec4(m.xyz, c));
 }
 )";
 
@@ -272,10 +310,12 @@ layout(set = 0, binding = 2) uniform sampler2D vf;
 layout(set = 0, binding = 3, rgba8) uniform writeonly image2D gen;
 layout(set = 0, binding = 4, rgba8) uniform writeonly image2D hist;
 layout(set = 0, binding = 5) uniform sampler2D hm;  // B's 1/4 level: its green, the HUD's mask
-layout(push_constant) uniform P { vec4 a; vec4 b; vec4 c; } u;
+layout(push_constant) uniform P { vec4 a; vec4 b; vec4 c; vec4 d; } u;
 // a: size, 1 / size; b: t, 1 = make the picture (0: B into the history only), the same-pixel threshold, 1 = B not
 // into the history (a second picture of the pair: it is there);
-// c: 1 / the field's size in pixels, the poor-match cost range
+// c: 1 / the field's size in pixels, the poor-match cost range; d.x: what a candidate pays a pixel of its vector's
+// distance from the field's own there (nfsc-fg60: a stray vector two blocks away that happens to match road with road
+// hid a light strip just coming into view)
 bool in_hud(vec2 x) { return texelFetch(hm, ivec2(x * 0.25), 0).g > 0.5; }
 float maxc(vec4 d) { return max(max(d.r, d.g), d.b); }
 vec4 med3(vec4 a, vec4 b, vec4 c) { return max(min(a, b), min(max(a, b), c)); }
@@ -318,7 +358,7 @@ void main()
                 vec2 v = k < 4 ? texelFetch(vf, clamp(q0 + ivec2(k & 1, k >> 1), ivec2(0), hi), 0).xy : vec2(0.0);
                 vec4 ak, bk;
                 bool oak, obk;
-                float ek = pair(x, v, t, ak, bk, oak, obk) + (k < 4 ? 0.005 : 0.02);
+                float ek = pair(x, v, t, ak, bk, oak, obk) + (k < 4 ? 0.005 : 0.02) + u.d.x * distance(v, m.xy);
                 if (ek < e)
                 {
                     e = ek;
@@ -333,6 +373,9 @@ void main()
             g = a;
         else if (ob)
             g = b;
+        // A field vector trusted less (kClean's w, bilinear: soft edges): A and B's blend, a brief double image,
+        // instead of broken pieces.
+        g = mix(mix(c0, c1, t), g, m.w);
         o = mix(g, c1, smoothstep(u.c.z, u.c.w, m.z));
     }
     imageStore(gen, p, vec4(o.rgb, 1.0));
@@ -384,6 +427,12 @@ void main()
             int pendingKind = 0;   // 1 a quality sample (a, truth, b, made), 2 a shot (a, made, b)
             float pendingT = 0.5f;
             float conf[2] = { 0.10f, 0.25f };
+            // NFSC_FRAMEGEN_SAFE (nfsc-fg60): the field's confidence and the candidates' distance cost; 0 off, 1 on,
+            // 2 in turns of safeAlt seconds (on first); safeNow: this pair's.
+            int safeMode = 1;
+            double safeAlt = 20.0;
+            bool safeNow = true;
+            double gpuEma = 0.0;  // RecentGpuMs
         };
         State s;
         Gpu s_gpu;
@@ -436,7 +485,7 @@ void main()
                                           cleanT[] = { T, O }, composeT[] = { T, T, T, O, O, T };
             if (!MakePass(kLevels, "the luma levels", levelsT, 5, 128, s.levels) || !MakePass(kSearch, "the search", searchT, 3, 32, s.search) ||
                 !MakePass(kRefine, "the refinement", refineT, 4, 48, s.refine) || !MakePass(kClean, "the median", cleanT, 2, 16, s.clean) ||
-                !MakePass(kCompose, "the made picture", composeT, 6, 48, s.compose))
+                !MakePass(kCompose, "the made picture", composeT, 6, 64, s.compose))
             {
                 fprintf(stderr, "[framegen] its shaders could not be made: no pictures made this session\n");
                 return false;
@@ -480,6 +529,17 @@ void main()
                 float lo = 0, hi = 0;
                 if (sscanf(c, "%f,%f", &lo, &hi) == 2 && hi > lo)
                     s.conf[0] = lo, s.conf[1] = hi;
+            }
+            if (const char* v = std::getenv("NFSC_FRAMEGEN_SAFE"))
+            {
+                if (std::strncmp(v, "alt", 3) == 0)
+                {
+                    s.safeMode = 2;
+                    if (v[3] == ':')
+                        s.safeAlt = std::max(2.0, std::atof(v + 4));
+                }
+                else
+                    s.safeMode = v[0] == '0' ? 0 : 1;
             }
             s.tried = 1;
             fprintf(stderr, "[framegen] ready (GPU time %s)%s\n", s.queries ? "measured" : "not measurable on this queue",
@@ -706,7 +766,10 @@ void main()
                 const Bind br[] = { Tex(s.lv[a][k].view, false), Tex(s.lv[b][k].view, false), Tex(s.fd[k + 1].view, false), Store(s.fd[k].view) };
                 Dispatch(cmd, s.refine, br, 4, pr, sizeof(pr), s.fw[k], s.fh[k]);
             }
-            const float pm[4] = { float(s.fw[1]), float(s.fh[1]), 0, 0 };
+            // (A motion trusted less from 64 pixels off the picture's own between the two pictures, and not at all from
+            // 128, at 720 lines.)
+            const float lines = float(s.h) / 720.0f;
+            const float pm[4] = { float(s.fw[1]), float(s.fh[1]), s.safeNow ? 64.0f * lines : 0.0f, s.safeNow ? 128.0f * lines : 0.0f };
             const Bind bm[] = { Tex(s.fd[1].view, false), Store(s.vm.view) };
             Dispatch(cmd, s.clean, bm, 2, pm, sizeof(pm), s.fw[1], s.fh[1]);
         }
@@ -715,8 +778,9 @@ void main()
         // second picture of the pair (B is in the history already)
         void RecordCompose(VkCommandBuffer cmd, VkImageView pb, int a, int b, float t, bool make, int k = 0, bool again = false)
         {
-            const float pc[12] = { float(s.w), float(s.h), 1.0f / float(s.w), 1.0f / float(s.h), t, make ? 1.0f : 0.0f, 1.5f / 255.0f,
-                again ? 1.0f : 0.0f, 1.0f / (16.0f * float(s.fw[1])), 1.0f / (16.0f * float(s.fh[1])), s.conf[0], s.conf[1] };
+            const float pc[16] = { float(s.w), float(s.h), 1.0f / float(s.w), 1.0f / float(s.h), t, make ? 1.0f : 0.0f, 1.5f / 255.0f,
+                again ? 1.0f : 0.0f, 1.0f / (16.0f * float(s.fw[1])), 1.0f / (16.0f * float(s.fh[1])), s.conf[0], s.conf[1],
+                s.safeNow ? 0.001f * 720.0f / float(s.h) : 0.0f, 0, 0, 0 };
             const Bind bc[] = { Tex(s.hist[a].view, true), Tex(pb, true), Tex(s.vm.view, true), Store(s.gen[k].view), Store(s.hist[b].view),
                 Tex(s.lv[b][1].view, false) };
             Dispatch(cmd, s.compose, bc, 6, pc, sizeof(pc), s.w, s.h);
@@ -872,6 +936,17 @@ void main()
             mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
         }
+        if (s.safeMode == 2)
+        {
+            static const auto start = std::chrono::steady_clock::now();
+            const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            const bool now = int64_t(sec / s.safeAlt) % 2 == 0;
+            if (now != s.safeNow)
+                fprintf(stderr, "[framegen] the field's confidence: %s (NFSC_FRAMEGEN_SAFE alt)\n", now ? "on" : "off");
+            s.safeNow = now;
+        }
+        else
+            s.safeNow = s.safeMode == 1;
         const int b = (s.ring + 1) % 3;
         const bool eval = EvalDue();
         const int gap = eval ? 2 : 1;
@@ -968,6 +1043,7 @@ void main()
                 const double ms = double(ts[1] - ts[0]) * double(s.tsPeriod) / 1e6, moreMs = double(ts[2] - ts[1]) * double(s.tsPeriod) / 1e6;
                 if (ms < 100.0)
                 {
+                    s.gpuEma = s.gpuEma > 0.0 ? 0.9 * s.gpuEma + 0.1 * ms : ms;
                     s.stats.gpuMs += ms;
                     s.stats.gpuMaxMs = std::max(s.stats.gpuMaxMs, ms);
                     s.stats.gpuN++;
@@ -1028,6 +1104,11 @@ void main()
         if (s.queries)
             vkDestroyQueryPool(s.device, s.queries, nullptr);
         s = State{};
+    }
+
+    double RecentGpuMs()
+    {
+        return s.tried > 0 ? s.gpuEma : 0.0;
     }
 
     Stats TakeStats()

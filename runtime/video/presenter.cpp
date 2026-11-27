@@ -324,6 +324,15 @@ namespace video
             float shift = 0.0f;
         } s_follow;
         int64_t s_fgMadeAt = 0, s_fgRealAt = 0;
+        // Frame generation at 60 (FrameGen60Now): the game picture's present time when none is made before it
+        // (FrameGenDecide; taken by its present), and whether the last made picture and the game's after it are
+        // placed that way (on a 60 Hz display the lock gives no present time of its own).
+        int64_t s_fg60RealAt = 0;
+        bool s_fg60Pair = false;
+        bool s_fg60Planned = false;  // FrameGenDecide: this picture's made one placed that way
+        bool s_fg60Delayed = false;  // the last game picture shown a refresh or more after its earliest
+        int64_t s_fg60MadeNs = 0;    // when the last made picture at 60 was presented
+        int64_t s_fg60HoleNs = 0;    // when the game last left a refresh at 60 (FrameGenDecide)
         // Fill (NFSC_FRAMEGEN_FILL): more made pictures of a pair on the refreshes the last game picture would have
         // stayed on screen (a game picture 2 vblanks after the last: 3 refreshes with one made picture), presented
         // before the pair's own made picture, each at its refresh (under s_pendingMutex, before s_follow).
@@ -345,6 +354,7 @@ namespace video
         struct FrameGenCounts
         {
             uint64_t pictures = 0, made = 0, followed = 0, replaced = 0, warm = 0, chosen = 0, menu = 0, settings = 0, format = 0, gap = 0;
+            uint64_t inTime = 0, noRoom = 0;  // at 60: the game's picture on the refresh after the last one's (none needed); no room on the GPU
             uint64_t more = 0, moreAsked = 0, moreDeadline = 0;  // fill pictures made, asked for, left out for the display's deadline
             double tSum = 0.0;
         } s_fgCounts;
@@ -1812,8 +1822,8 @@ namespace video
             // one already waiting; with 6, 0.4 ms and 1 %. (60 and no cap: 4, as before.)
             // (90/120: not measured on the Galaxy yet: NFSC_SWAP_IMAGES=6 there.)
             if (s_androidTiming)
-                if (const int target = port::PeekTargetFps(); target == 30 || target < 0)
-                    info.minImageCount = std::max(info.minImageCount, 6u);
+                if (const int target = port::PeekTargetFps(); target == 30 || target < 0 || (target == 60 && port::FrameGen60Wanted()))
+                    info.minImageCount = std::max(info.minImageCount, 6u);  // (60 with frame generation: the same, nfsc-fg60)
 #endif
             // NFSC_SWAP_IMAGES=<n> (measurements): that many (the main thread's wait for one: the [ritmo] line).
             if (const char* v = std::getenv("NFSC_SWAP_IMAGES"); v && std::atoi(v) >= 2)
@@ -6130,8 +6140,79 @@ void main()
             int pictures = 0, low = 0, backoff = 0;
         } s_fg30;
 
+        // Frame generation at 60 (port::FrameGen60Wanted: Target FPS 60 or Auto, the game at 60 a vblank of one refresh
+        // on a 60 Hz display, the lock on its grid): the game runs as it would, each of its pictures is placed on a
+        // refresh of its own (its earliest one, never with or before the last picture shown), and where the game's next
+        // picture comes a refresh or more after the last one's (the game between 30 and 60 leaves the last picture on
+        // screen twice there) one picture is made between the two and shown on that refresh, the game's own a refresh
+        // later: at most one made picture between two of the game's, never in place of one. Each made picture keeps the
+        // game's pictures after it a refresh (16.7 ms) later until a refresh the game leaves takes it back (or the lock's
+        // slip, after 2 s with none made).
+        bool FrameGen60Now()
+        {
+            if (GuestVblankDivider() != 1 || GuestVblank().HoldMultiple() != 1 || !GuestVblank().Locked())
+                return false;
+            const double refresh = GuestVblank().RefreshNs();
+            return refresh > 15'000'000.0 && refresh < 18'500'000.0 && port::FrameGen60Wanted();
+        }
+
+        // The GPU's room at 60 (nfsc-fg60): on the Anbernic, GPU-bound at 45 a second, a made picture took 6 ms of its
+        // Mali-G57 and with them the game fell from 45 to 37 a second (43 shown instead of 45: a loss). So pictures are
+        // made only while the GPU has room: its busy share over each 2 s (the renderer's submissions, with the presenter's
+        // work between them) under 80 % to start, up to 90 % while making them; over that while making them, none for 10 s
+        // (20, 40, 80 s if it trips again within a minute). NFSC_FRAMEGEN60_ROOM=0: no such check (measurements).
+        struct Fg60Room
+        {
+            int64_t at = 0, until = 0, lastTrip = 0;
+            uint64_t busy = 0;
+            double frac = 1.0;
+            int backoff = 0, state = -1;
+            bool measured = false;
+        } s_fg60Room;
+
+        bool Fg60GpuRoom()
+        {
+            static const bool check = [] { const char* v = std::getenv("NFSC_FRAMEGEN60_ROOM"); return !(v && v[0] == '0'); }();
+            if (!check)
+                return true;
+            Fg60Room& r = s_fg60Room;
+            const int64_t now = NowNs();
+            const bool making = s_fg60MadeNs && now - s_fg60MadeNs < 2'000'000'000;
+            if (!r.at || now - r.at > 10'000'000'000)
+            {
+                r.at = now, r.busy = gpu::renderer::GpuBusyUs(), r.measured = false;  // (a start, or back after a while)
+                return false;
+            }
+            if (now - r.at >= 2'000'000'000)
+            {
+                const uint64_t b = gpu::renderer::GpuBusyUs();
+                r.frac = double(b - r.busy) * 1000.0 / double(now - r.at);
+                r.at = now, r.busy = b, r.measured = true;
+                if (making && r.frac > 0.90 && now >= r.until)
+                {
+                    r.backoff = r.lastTrip && now - r.lastTrip < 60'000'000'000 ? std::min(r.backoff + 1, 3) : 0;
+                    r.until = now + (int64_t(10'000'000'000) << r.backoff);
+                    r.lastTrip = now;
+                    fprintf(stderr, "[framegen] at 60: the GPU %.0f %% busy with made pictures: none for %d s\n", r.frac * 100.0,
+                        10 << r.backoff);
+                }
+            }
+            const bool room = r.measured && now >= r.until && (r.frac < 0.80 || (making && r.frac <= 0.90));
+            if (int(room) != r.state)
+            {
+                static int lines = 0;
+                if (lines++ < 40)
+                    fprintf(stderr, "[framegen] at 60: %s (the GPU %.0f %% busy)\n", room ? "room for made pictures" : "no room for made pictures",
+                        r.frac * 100.0);
+                r.state = int(room);
+            }
+            return room;
+        }
+
         int FrameGenFill()
         {
+            if (FrameGen60Now())
+                return 0;  // (at 60: one made picture at most between two of the game's)
             if (GuestVblankDivider() == 2 && GuestVblank().HoldMultiple() == 4)
                 return 2;  // (steady at 120: the game at 30, three made pictures a pair)
             // At 120 with generated pictures (a guest vblank every 2nd refresh) the refreshes a late game picture leaves
@@ -6259,6 +6340,7 @@ void main()
             {
                 framegen::Restart();
                 s_fgLastHud.count = 0;
+                s_fg60Delayed = false;
                 if (state != 0 && *why && lines < 40)
                     fprintf(stderr, "[framegen] not making pictures: %s\n", why), lines++;
                 state = *why ? 0 : state;
@@ -6303,6 +6385,49 @@ void main()
                     text += std::format(" [{:.0f} {:.0f} {:.0f} {:.0f}]", hud.box[i][0], hud.box[i][1], hud.box[i][2], hud.box[i][3]);
                 fprintf(stderr, "[framegen] HUD boxes (pixels of %ux%u, kept unwarped):%s\n", w, h, text.c_str());
             }
+            // At 60 (FrameGen60Now): the lock holds no picture for a refresh, so each is placed here, as a present time
+            // just after the refresh before its own (as VblankLock::PresentAt's). The game's: its earliest refresh (the
+            // display's deadline after now), never with or before the last picture shown. A made one: its earliest
+            // refresh with its GPU work done (the last ones' measured time), the game's a refresh after.
+            const int multiple = GuestVblank().HoldMultiple();
+            const bool at60 = multiple == 1 && FrameGen60Now();
+            const double refresh = GuestVblank().RefreshNs();
+            const int64_t deadline = s_androidDeadlineNs > 0 ? s_androidDeadlineNs : int64_t(refresh) + 1'000'000;
+            int64_t ready = NowNs() + 1'000'000;
+            const int64_t r60 = int64_t(std::llround(refresh)), back60 = r60 - VblankLock::kHoldAfterRefreshNs;
+            int64_t earliest60 = 0, gr60 = 0;
+            bool held60 = false;
+            s_fg60Planned = false;
+            if (at60)
+            {
+                const int64_t real = GuestVblank().RefreshAtOrAfter(ready + deadline + 1'000'000);
+                earliest60 = real > 0 ? real - back60 : 0;
+                s_fg60RealAt = earliest60 > 0 ? std::max(earliest60, s_fgRealAt ? s_fgRealAt + r60 : 0) : 0;
+                // Only where the game leaves a refresh: after one of its pictures held a refresh behind its earliest (a
+                // made one before it, or behind the last), its next a refresh or more after that one's; else two (the
+                // last picture on screen twice: a made one there holds the game's next ones a refresh from then on).
+                // Held, with none made for a second (the game at 60 again), a refresh left is taken back instead.
+                held60 = s_fg60Delayed && NowNs() - s_fg60MadeNs < 1'000'000'000;
+                s_fg60Delayed = s_fg60RealAt > earliest60 + r60 / 2;
+                gr60 = earliest60 > 0 && s_fgRealAt ? std::llround(double(earliest60 - s_fgRealAt) / refresh) : 0;
+                if (gr60 >= (held60 ? 1 : 2))
+                    s_fg60HoleNs = NowNs();
+                // The game at 60 (no refresh left for 2 s), or no room on the GPU (Fg60GpuRoom): nothing kept, no GPU
+                // work at all, until it leaves one.
+                const bool room = Fg60GpuRoom();
+                if (!s_fg60HoleNs || NowNs() - s_fg60HoleNs > 2'000'000'000 || !room)
+                {
+                    keep = false;
+                    framegen::Restart();
+                    (room ? s_fgCounts.inTime : s_fgCounts.noRoom)++;
+                    // Presented as without it (when ready: FIFO), its earliest refresh kept as the last game picture's
+                    // (for the next one's place).
+                    s_fgRealAt = s_fg60RealAt;
+                    s_fg60RealAt = 0;
+                    s_fg60Delayed = false;
+                    return;
+                }
+            }
             if (!framegen::Paired(w, h))
             {
                 s_fgCounts.warm++;
@@ -6310,16 +6435,25 @@ void main()
             }
             // Its place between the last game picture shown and its own (a refresh after the made one): from the
             // made picture's present time, VblankLock::PresentAt moved for the display's deadline as RunFrame does.
-            const int multiple = GuestVblank().HoldMultiple();
-            int64_t at = GuestVblank().PresentAt(vblank, shift);
-            if (multiple < 2 || at <= 0 || !s_fgRealAt)
+            int64_t at = at60 ? 0 : GuestVblank().PresentAt(vblank, shift);
+            if (at60)
+            {
+                ready += int64_t(std::min(8.0, 1.5 * framegen::RecentGpuMs()) * 1e6);
+                const int64_t made = GuestVblank().RefreshAtOrAfter(ready + deadline + 1'000'000);
+                at = made > 0 ? made - back60 : 0;
+                const int64_t gm = at > 0 && s_fgRealAt ? std::llround(double(at - s_fgRealAt) / refresh) : 0;
+                if (!(earliest60 > 0 && at > 0 && s_fgRealAt && gm == gr60 && gm <= 2 && gr60 >= (held60 ? 1 : 2)))
+                {
+                    s_fgCounts.inTime++;
+                    return;
+                }
+                s_fg60Planned = true;
+            }
+            if ((multiple < 2 && !at60) || at <= 0 || !s_fgRealAt)
             {
                 s_fgCounts.gap++;
                 return;
             }
-            const double refresh = GuestVblank().RefreshNs();
-            const int64_t ready = NowNs() + 1'000'000;
-            const int64_t deadline = s_androidDeadlineNs > 0 ? s_androidDeadlineNs : int64_t(refresh) + 1'000'000;
             int64_t target = at - VblankLock::kHoldAfterRefreshNs + int64_t(std::llround(refresh));
             for (int k = 0; k < 4 && target - ready < deadline + 1'000'000; k++)
             {
@@ -6333,6 +6467,11 @@ void main()
                 return;
             }
             const double g = std::round(gap / refresh);
+            if (at60 && g > 2.0)
+            {
+                s_fgCounts.gap++;  // (at 60: the game under 20 a second there; too much motion for one picture between)
+                return;
+            }
             t = float(g / (g + 1.0));
             make = true;
             // Fill: the refreshes between the last game picture's and this made picture's (g - 1 of them) get made
@@ -6372,7 +6511,9 @@ void main()
                 if (chosen != fw.chosen || now - fw.since >= 10'000'000'000)
                 {
                     const double sec = fw.lastOn > fw.firstOn ? double(fw.lastOn - fw.firstOn) / 1e9 : 0.0;
-                    if (sec > 1.0 && fw.shown > 1 && (fw.chosen || s_androidHz > 100.0))  // (a 120 Hz display only)
+                    // (A 120 Hz display only; at 60 too while NFSC_FRAMEGEN60 says, for its A/B.)
+                    static const bool at60Env = std::getenv("NFSC_FRAMEGEN60") != nullptr;
+                    if (sec > 1.0 && fw.shown > 1 && (fw.chosen || s_androidHz > 100.0 || at60Env))
                         fprintf(stderr, "[framegen] window %s, %.1f s: %.1f pictures shown a second (the game's %.1f, made %.1f, redrawn in-between "
                                         "%.1f); gaps of 0/1/2/3/4/5+ refreshes %llu/%llu/%llu/%llu/%llu/%llu\n",
                             fw.chosen ? "generated" : "redrawn", sec, double(fw.shown - 1) / sec, double(fw.game) / sec, double(fw.made) / sec,
@@ -6394,12 +6535,15 @@ void main()
             if (c.pictures && (c.made || FrameGenChosen()))
                 fprintf(stderr, "[framegen] last %.0f s: %llu pictures made between %llu of the game's (%.1f a second; made %.1f a second, %llu "
                                 "game pictures after them, %llu with a newer one already waiting), t %.2f on average; not made: %llu warming up, "
-                                "%llu the HUD not up, %llu a menu of ours, %llu not chosen or not 120 Hz, %llu too far apart, %llu HDR; GPU "
+                                "%llu the HUD not up, %llu a menu of ours, %llu not chosen or not 120 Hz, %llu too far apart, %llu HDR, %llu in time "
+                                "and %llu no room on the GPU (at 60); GPU "
                                 "%.2f ms a made picture (max %.2f, %u measured)%s\n",
                     sec, (unsigned long long)c.made, (unsigned long long)c.pictures, double(c.pictures) / sec, double(c.made) / sec,
                     (unsigned long long)c.followed, (unsigned long long)c.replaced, c.made ? c.tSum / double(c.made) : 0.0,
                     (unsigned long long)c.warm, (unsigned long long)c.menu, (unsigned long long)c.settings, (unsigned long long)c.chosen,
-                    (unsigned long long)c.gap, (unsigned long long)c.format, st.gpuN ? st.gpuMs / st.gpuN : 0.0, st.gpuMaxMs, st.gpuN,
+                    (unsigned long long)c.gap, (unsigned long long)c.format, (unsigned long long)c.inTime, (unsigned long long)c.noRoom,
+                    st.gpuN ? st.gpuMs / st.gpuN : 0.0,
+                    st.gpuMaxMs, st.gpuN,
                     c.moreAsked ? std::format("; fill: {} more made pictures ({} asked for, {} left out for the deadline), GPU {:.2f} ms each "
                                               "({} measured)", c.more, c.moreAsked, c.moreDeadline, st.moreN ? st.moreMs / st.moreN : 0.0, st.moreN).c_str()
                                 : "");
@@ -6975,6 +7119,13 @@ void main()
             if (!framegen::Record(g, cmd, s_frameIndex, fgReal, w, h, fgMake, fgT, fgHud, out, fgComponents, s_fgMoreT,
                     fgMake ? s_fgMore : 0))
                 framegen::Restart();
+            else if (!out.made && out.kept && aaOnce)
+            {
+                // No picture made before it (at 60: none needed; at 120: too far apart): the game's picture from the
+                // history too, anti-aliased already, drawn without the AA (nfsc-fg60: else it paid for the AA twice).
+                gpuImage = out.kept;
+                s_frameComponents = 0;
+            }
             else if (out.made && out.kept)
             {
                 s_frameComponents = s_lastComponents = 0;  // (ours: RGBA8 as it is)
@@ -7002,6 +7153,14 @@ void main()
                     gpuImage = out.made;
                     fgKept = out.kept;
                     frameMade = 1;
+                    // At 60: on the refresh FrameGenDecide found (the game's picture a refresh after it).
+                    s_fg60Pair = s_fg60Planned;
+                    if (s_fg60Planned)
+                    {
+                        frameFixedAt = s_fgPlannedAt;
+                        s_fg60Delayed = true;
+                        s_fg60MadeNs = NowNs();
+                    }
                 }
                 s_lastImage = gpuImage;
             }
@@ -7726,12 +7885,18 @@ void main()
             s_heldLastAt = at;
 #endif
 #ifdef __ANDROID__
+        // Frame generation at 60 (a 60 Hz display, where the lock gives no present time): the game's picture and a made
+        // one where FrameGenDecide placed them, and the game's after a made one a refresh after it (below).
+        const bool fg60 = frameMade == 0 ? s_fg60RealAt > 0 : (frameMade == 1 || frameMade == 2) && s_fg60Pair;
+        if (frameMade == 0 && s_fg60RealAt > 0 && frameBetween == 0.0f && frameVblank)
+            at = s_fg60RealAt;
+        s_fg60RealAt = 0;
         // Fill pictures and a pair's own made picture after them: the times their pair was given (FrameGenDecide).
-        if (frameFixedAt && at > 0)
+        if (frameFixedAt && (at > 0 || fg60))
             at = frameFixedAt;
         // Frame generation: the made picture where the game's would have been (above), the game's own a refresh
         // after it (frame_gen.h: one refresh more of input delay).
-        if (frameMade && at > 0 && GuestVblank().HoldMultiple() >= 2)
+        if (frameMade && ((at > 0 && GuestVblank().HoldMultiple() >= 2) || fg60))
         {
             if (frameMade == 2 && s_fgMadeAt)
                 at = s_fgMadeAt + int64_t(std::llround(GuestVblank().RefreshNs()));
@@ -8327,6 +8492,10 @@ void main()
         // next start; the owner, 2026-11-27): generated ones until then.
         if (GuestVblankDivider() != 1)
             return false;
+        // At 60 (port::FrameGen60Wanted) on a 60 Hz display: a picture made only where the game's next one comes a
+        // refresh late, one at most between two (FrameGenDecide, FrameGen60Now).
+        if (GuestVblank().HoldMultiple() == 1 && FrameGen60Now())
+            return true;
         if (!port::FrameGenWanted())
         {
             if (hfr::Enabled() || port::PeekTargetFps() <= 60)

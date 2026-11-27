@@ -107,6 +107,16 @@ namespace video
         return m_locked ? m_display.periodNs : double(m_fallbackNs);
     }
 
+    int64_t VblankLock::RefreshAtOrAfter(int64_t t) const
+    {
+        std::lock_guard lock(m_mutex);
+        if (!m_locked || !(m_display.periodNs > 0))
+            return 0;
+        const double period = m_display.periodNs;
+        const double k = std::ceil(double(t - m_display.gridNs) / period);
+        return int64_t(std::llround(double(m_display.gridNs) + k * period));
+    }
+
     int64_t VblankLock::PresentAt(int64_t vblank, float between) const
     {
         std::lock_guard lock(m_mutex);

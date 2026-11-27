@@ -107,6 +107,8 @@ namespace gpu::renderer
         uint64_t pipelineBinds, constantBinds, textureBinds, pushes, dynamicCopies;  // per-draw state changes recorded
     };
     Stats GetStats();
+    // Any thread: Stats::gpuBusyUs alone, so far (video/presenter.cpp, frame generation at 60: the GPU's room).
+    uint64_t GpuBusyUs();
     // The scaled data path (internal resolution above 1x), totals so far:
     // scaled texture loads, bytes the scaled untiles wrote (textures and
     // the front buffer), samples scaled resolves wrote, and the scaled

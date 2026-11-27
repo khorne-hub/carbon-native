@@ -155,6 +155,10 @@ namespace video
         void SetDivider(int divider, bool hold);
         // One display refresh (locked; else the fallback vblank).
         double RefreshNs() const;
+        // Locked: the first display refresh at or after `t` (ns, steady clock;
+        // the fitted grid); 0 while not locked. (Frame generation at 60 on a
+        // 60 Hz display: which refresh a picture can still make.)
+        int64_t RefreshAtOrAfter(int64_t t) const;
 
         static constexpr int64_t kMaxStepNs = 50'000;       // phase moved per vblank
         static constexpr int64_t kAfterRefreshNs = 1'000'000; // vblank this long after the refresh

@@ -18520,6 +18520,11 @@ void main()
             s_scaled.fallbacks, s_scaled.hosted };
     }
 
+    uint64_t GpuBusyUs()
+    {
+        return s_gpuBusyUs.load(std::memory_order_relaxed);
+    }
+
     Stats GetStats()
     {
         s_stats.shaderCacheHits = s_shaderCacheHits.load(std::memory_order_relaxed);
