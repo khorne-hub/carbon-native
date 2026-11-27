@@ -209,6 +209,10 @@ namespace gpu::renderer
     // The presenter, before its frame's submit: until the renderer's work for that frame is in the queue (the
     // renderer records on a thread of its own on Mali: NFSMW_DEFER_CMD). Returns at once otherwise.
     void WaitFrontSubmitted();
+    // The command processor's waits for the shared queue's lock and its time in vkQueueSubmit since the last call
+    // (sums and the longest, ms; any thread: the presenter's [ritmo] line).
+    struct SubmitTimes { double lockMs = 0, lockMaxMs = 0, submitMs = 0, submitMaxMs = 0; uint64_t submits = 0; };
+    SubmitTimes TakeSubmitTimes();
 
     struct CpWaitTimer
     {

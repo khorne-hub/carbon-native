@@ -12,7 +12,10 @@
 #include <ui/ui.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <thread>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -1314,17 +1317,29 @@ namespace port::theme
         Hud(d, ImVec2(nx, a.y + 26 * s), 13 * k, TEXT, buf, 0.0f, 0.06f);
         snprintf(buf, sizeof(buf), "%s %.1f", L("PEOR", "WORST"), worstMs);
         Hud(d, ImVec2(a.x + 150 * s, a.y + 10 * s), 12 * k, TEXT_DIM, buf, 0.0f, 0.08f);
-        // The phone's heat, as our MH ports' counter shows it: the battery's temperature (read every 2 s, a JNI call)
-        // and Android's thermal status in a word (port_adpf's, read by its thread every 2 s; nothing when unknown).
-        // Amber from 42 C, light or the headroom at 0.85; warm from 45 C, moderate or the headroom at 1 (the phone
-        // slows itself down).
-        static float tempC = -1.0f;
-        static double tempAt = -10.0;
-        if (ImGui::GetTime() - tempAt > 2.0)
-        {
-            tempAt = ImGui::GetTime();
-            tempC = jni::BatteryTemperature();
-        }
+        // The phone's heat, as our MH ports' counter shows it: the battery's temperature (read every 2 s by a thread
+        // of its own while the counter is up: a JNI call and a binder transaction, 1-3 ms, that was made on the
+        // presenter's thread, in the middle of a frame) and Android's thermal status in a word (port_adpf's, read by
+        // its thread every 2 s; nothing when unknown). Amber from 42 C, light or the headroom at 0.85; warm from 45 C,
+        // moderate or the headroom at 1 (the phone slows itself down).
+        static std::atomic<float> s_tempC{ -1.0f };
+        static std::atomic<int64_t> s_tempWanted{ 0 };  // the counter last drawn (steady ms)
+        const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        s_tempWanted.store(nowMs, std::memory_order_relaxed);
+        static const bool tempThread = [] {
+            std::thread([] {
+                for (;;)
+                {
+                    const int64_t t = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+                    if (t - s_tempWanted.load(std::memory_order_relaxed) < 3000)
+                        s_tempC.store(jni::BatteryTemperature(), std::memory_order_relaxed);
+                    std::this_thread::sleep_for(std::chrono::seconds(2));
+                }
+            }).detach();
+            return true;
+        }();
+        (void)tempThread;
+        const float tempC = s_tempC.load(std::memory_order_relaxed);
         {
             const int st = adpf::ThermalStatus();
             const float room = adpf::ThermalHeadroom();

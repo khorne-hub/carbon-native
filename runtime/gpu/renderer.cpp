@@ -1460,6 +1460,20 @@ namespace gpu::renderer
         uint32_t s_drawsSinceCheck = 0;
         bool s_submitAfterDraw = false;  // mid-batch submit to a starving GPU (eager writes)
         double s_queueLockUs = 0, s_queueSubmitUs = 0;  // waiting for the queue lock, in vkQueueSubmit
+        // The same, always counted, for the presenter's [ritmo] line (TakeSubmitTimes): sums and the longest, in ns.
+        std::atomic<uint64_t> s_cpLockNs{ 0 }, s_cpLockMaxNs{ 0 }, s_cpSubmitNs{ 0 }, s_cpSubmitMaxNs{ 0 }, s_cpSubmits{ 0 };
+        void NoteSubmitTimes(int64_t lockNs, int64_t submitNs)
+        {
+            auto bump = [](std::atomic<uint64_t>& max, uint64_t v) {
+                uint64_t m = max.load(std::memory_order_relaxed);
+                while (v > m && !max.compare_exchange_weak(m, v, std::memory_order_relaxed)) {}
+            };
+            s_cpLockNs.fetch_add(uint64_t(std::max<int64_t>(lockNs, 0)), std::memory_order_relaxed);
+            s_cpSubmitNs.fetch_add(uint64_t(std::max<int64_t>(submitNs, 0)), std::memory_order_relaxed);
+            bump(s_cpLockMaxNs, uint64_t(std::max<int64_t>(lockNs, 0)));
+            bump(s_cpSubmitMaxNs, uint64_t(std::max<int64_t>(submitNs, 0)));
+            s_cpSubmits.fetch_add(1, std::memory_order_relaxed);
+        }
 
         // The shaders each recent submission drew, in order (a pair once per run of draws), for a lost device
         // (VK_ERROR_DEVICE_LOST: the GPU hung on one of the last submissions; Adreno at the menu's 3D scene).
@@ -1633,6 +1647,8 @@ namespace gpu::renderer
                 auto t2 = std::chrono::steady_clock::now();
                 s_queueLockUs += std::chrono::duration<double, std::micro>(tl - t0).count();
                 s_queueSubmitUs += std::chrono::duration<double, std::micro>(t2 - t1).count();
+                NoteSubmitTimes(std::chrono::duration_cast<std::chrono::nanoseconds>(tl - t0).count(),
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(t2 - t1).count());
                 s_hitch.submitMs += std::chrono::duration<double, std::milli>((t2 - t0) - (t1 - tl)).count();
             }
             }
@@ -16975,6 +16991,17 @@ void main()
             s_submitAfterDraw = false;
             SubmitRecorded(8);
         }
+    }
+
+    SubmitTimes TakeSubmitTimes()
+    {
+        SubmitTimes t;
+        t.lockMs = double(s_cpLockNs.exchange(0, std::memory_order_relaxed)) / 1e6;
+        t.lockMaxMs = double(s_cpLockMaxNs.exchange(0, std::memory_order_relaxed)) / 1e6;
+        t.submitMs = double(s_cpSubmitNs.exchange(0, std::memory_order_relaxed)) / 1e6;
+        t.submitMaxMs = double(s_cpSubmitMaxNs.exchange(0, std::memory_order_relaxed)) / 1e6;
+        t.submits = s_cpSubmits.exchange(0, std::memory_order_relaxed);
+        return t;
     }
 
     void WaitFrontSubmitted()
