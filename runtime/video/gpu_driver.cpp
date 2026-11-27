@@ -341,6 +341,12 @@ namespace video::driver
         if (!s_players)
             return false;
         GiveUp(std::string(what) + " failed with it");
+        if (s_env)
+        {
+            // (NFSC_GPU_DRIVER would choose it again at the restart, and again: no restart, the next start is the tester's)
+            fprintf(stderr, "[gpu driver] NFSC_GPU_DRIVER chose it: no restart\n");
+            return true;
+        }
         fprintf(stderr, "[gpu driver] the app starts again with the system's driver\n");
         RestartApp();
         return true;
