@@ -260,9 +260,8 @@ namespace gpu::renderer
         void LogOnce(uint64_t key, const char* fmt, ...)
         {
             static std::unordered_map<uint64_t, bool> seen;
-            if (seen[key])
+            if (!seen.try_emplace(key, true).second)
                 return;
-            seen[key] = true;
             va_list args;
             va_start(args, fmt);
             fprintf(stderr, "[renderer] ");
@@ -14338,6 +14337,7 @@ void main()
             slot->info = TranslateShader(slot->stage, ucode.data(), dwords);
             if (slot->info.ok)
                 gpu::HandWritten(h, slot->stage, slot->info.glsl);  // Android port: hand-written forms by hash (round 2)
+            ShaderKind(h, slot->info.glsl);  // (its label in the lost-device lists: once here, not at every draw)
             if (ShaderAbFrames())
                 slot->ucodeKept = ucode;
             // NFSMW_GLSL_DIR=<dir>: the microcode too (host-order dwords), for the translator offline.
@@ -16875,8 +16875,6 @@ void main()
                     scissor.extent.height, scissor.offset.x, scissor.offset.y);
             }
         }
-        ShaderKind(s_vs->hash, s_vs->info.glsl);
-        ShaderKind(s_ps->hash, s_ps->info.glsl);
         NoteSubmitDraw(s_vs->hash, s_ps->hash, pitch << 8 | (uint32_t(Reg<reg::RB_COLOR_INFO>().color_format) & 0xFF));
         // NFSMW_INDEX_FIRST (nfsc-gpu6): the ring bound once per index type, the draw's indices by its first index.
         uint32_t firstIndex = 0;
