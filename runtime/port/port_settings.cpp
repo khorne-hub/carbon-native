@@ -321,6 +321,7 @@ namespace port
             else if (k == "logs_kept") p.logsKept = i;
             else if (k == "check_updates") p.checkUpdates = i != 0;
             else if (k == "ui_scale") p.uiScale = uint32_t(i);
+            else if (k == "gpu_driver") p.gpuDriver = v;
             else if (k == "look_preset") p.lookPreset = i;
             else if (k == "contrast") p.contrast = f;
             else if (k == "saturation") p.saturation = f;
@@ -399,7 +400,7 @@ namespace port
           << "\nface_buttons=" << p.faceButtons
           << "\nhide_with_pad=" << p.hideWithPad << "\nanalog_pedals=" << p.analogPedals << "\npedal_buttons_applied=" << p.pedalButtonsApplied << "\npad_style=" << p.padStyle
           << "\ndrag_camera=" << p.dragCamera << "\ncamera_speed=" << p.cameraSpeed << "\ncamera_invert=" << p.cameraInvert << "\ncrew_shown_applied=" << p.crewShownApplied << "\nprofile=" << p.profile
-          << "\nlog_cap_mb=" << p.logCapMb << "\nlogs_kept=" << p.logsKept << "\ncheck_updates=" << p.checkUpdates << "\nui_scale=" << p.uiScale
+          << "\nlog_cap_mb=" << p.logCapMb << "\nlogs_kept=" << p.logsKept << "\ncheck_updates=" << p.checkUpdates << "\nui_scale=" << p.uiScale << "\ngpu_driver=" << p.gpuDriver
           << "\nlook_preset=" << p.lookPreset << "\ncontrast=" << p.contrast << "\nsaturation=" << p.saturation << "\ngamma=" << p.gamma
           << "\ntemperature=" << p.temperature << "\nsharp_pixels=" << p.sharpPixels << "\nps1=" << p.ps1 << "\nps1_lines=" << p.ps1Lines
           << "\nps1_bits=" << p.ps1Bits << "\nps1_dither=" << p.ps1Dither << "\nps1_scan=" << p.ps1Scan << "\nps1_wobble=" << p.ps1Wobble

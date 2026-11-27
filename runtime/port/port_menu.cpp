@@ -7,6 +7,7 @@
 // nfsc-port.ini.
 #ifdef __ANDROID__
 #include "port.h"
+#include "port_driver.h"
 #include "port_fps.h"
 #include "port_haptics.h"
 #include "port_jni.h"
@@ -66,7 +67,7 @@ namespace port
 
         // Changes wait for SAVE: the menu applies them at once (to see them: opacity, 3D resolution, brightness),
         // but writes nothing; CLOSE (or Back) with changes asks; Discard puts back what was saved.
-        enum class After { Close, ImportPage, Editor, HudEditor };
+        enum class After { Close, ImportPage, Editor, HudEditor, Restart };
         struct Saved
         {
             bool valid = false;
@@ -150,6 +151,10 @@ namespace port
             case After::HudEditor:
                 CloseNow();
                 touch::BeginEditHud();
+                break;
+            case After::Restart:  // (Graphics > GPU driver: the driver chosen opens at a start)
+                CloseNow();
+                menu::RestartGame();
                 break;
             }
         }
@@ -753,6 +758,10 @@ namespace port
                     L("El desenfoque del propio juego a alta velocidad. Se aplica al instante.",
                       "The game's own blur at speed. Applies at once."));
             }
+
+            // The GPU driver, last (as the MH ports' Graphics > Advanced): port_driver.cpp.
+            if (menu::DriverRows())
+                Leave(After::Restart);
         }
 
         // The preview: the picture alone, a bar along the bottom.
@@ -1378,9 +1387,11 @@ namespace port
                    "uses XenonRecomp (hedge-dev, MIT) and Zig (MIT; with LLVM, Apache-2.0 with LLVM exceptions), which the app "
                    "downloads the first time."));
             Note(L("Usa además FFmpeg (LGPL-2.1), SDL3 (zlib), Dear ImGui (MIT), glslang y SPIRV-Tools (BSD, Apache-2.0), "
-                   "toml++, SIMDe y o1heap (MIT), libmspack (LGPL-2.1), FSR 1 (MIT) y Roboto (Apache-2.0).",
+                   "toml++, SIMDe y o1heap (MIT), libmspack (LGPL-2.1), FSR 1 (MIT), libadrenotools (BSD-2-Clause, para un "
+                   "driver de la GPU propio) y Roboto (Apache-2.0).",
                    "It also uses FFmpeg (LGPL-2.1), SDL3 (zlib), Dear ImGui (MIT), glslang and SPIRV-Tools (BSD, Apache-2.0), "
-                   "toml++, SIMDe and o1heap (MIT), libmspack (LGPL-2.1), FSR 1 (MIT) and Roboto (Apache-2.0)."));
+                   "toml++, SIMDe and o1heap (MIT), libmspack (LGPL-2.1), FSR 1 (MIT), libadrenotools (BSD-2-Clause, for a "
+                   "GPU driver of one's own) and Roboto (Apache-2.0)."));
             if (ActionRow(L("Licencias (GPL-3.0 y terceros)", "Licences (GPL-3.0 and third parties)"), L("Leer", "Read")))
             {
                 s_licenses = true;

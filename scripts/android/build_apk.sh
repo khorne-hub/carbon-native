@@ -1,7 +1,9 @@
 #!/bin/sh
 # nfsc-android. GPL-3.0-or-later (see COPYING).
 # The app's APK: the launcher (android/launcher, libnfsc_launcher.so), SDL3's library and the NDK's libc++, then Gradle.
-# The APK carries no game code. Run scripts/android/build_deps.sh first.
+# The launcher's build also puts libadrenotools.so, libhook_impl.so and libmain_hook.so into jniLibs (a GPU driver of
+# the player's own: android/launcher/CMakeLists.txt). The APK carries no game code. Run scripts/android/build_deps.sh
+# first.
 #
 #   sh scripts/android/build_apk.sh            -> build/android/NFS-Carbon-<version>.apk (release)
 #   KIND=debug sh scripts/android/build_apk.sh -> build/android/NFS-Carbon-<version>-debug.apk (debuggable)
@@ -22,7 +24,7 @@ R=$(native_path "$ROOT")
 # shellcheck disable=SC2086
 "$CMAKE" -S "$R/android/launcher" -B "$(native_path "$BUILD")" $ANDROID_ARGS -DANDROID_STL=c++_shared -DCMAKE_BUILD_TYPE=Release \
     -DSDL3_DIR="$(native_path "$O/sdl3/lib/cmake/SDL3")" -DCMAKE_FIND_ROOT_PATH="$(native_path "$O/sdl3")" \
-    -DVULKAN_HEADERS="$(native_path "$O/vkh/include")" -DCMAKE_C_FLAGS="-ffile-prefix-map=$R/="
+    -DVULKAN_HEADERS="$(native_path "$O/vkh/include")" -DCMAKE_C_FLAGS="-ffile-prefix-map=$R/=" -DCMAKE_CXX_FLAGS="-ffile-prefix-map=$R/="
 "$CMAKE" --build "$(native_path "$BUILD")" --parallel "$JOBS"
 
 LIBS="$ROOT/android/app/src/main/jniLibs/arm64-v8a"

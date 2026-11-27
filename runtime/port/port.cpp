@@ -13,6 +13,7 @@
 #include <apu/audio.h>
 #include <cpu/guest_time.h>
 #include <ui/ui.h>
+#include <video/gpu_driver.h>
 #include <video/presenter.h>
 
 #include <SDL3/SDL.h>
@@ -167,6 +168,7 @@ namespace port
         const double dt = std::min(std::chrono::duration<double>(now - s_last).count(), 0.1);
         s_last = now;
         touch::Update(dt);
+        video::driver::Frame();  // (a player's GPU driver is trusted once it has drawn a while)
         // A minute in, the start went well: the marker NfscActivity left at the start goes (a start that ends
         // before this leaves it, and the next one is in safe mode).
         static const auto started = now;

@@ -54,6 +54,7 @@
 #ifdef __ANDROID__
 #include <port/port_look.h>  // the Android port's picture look (colour, sharp pixels, PS1) and its preview
 #include <port/port_settings.h>  // its low-end mode
+#include "gpu_driver.h"  // the system's GPU driver or the player's own
 #include <game/hud_layout.h>  // the HUD's boxes, never warped (video/frame_gen.h)
 #endif
 
@@ -1304,7 +1305,7 @@ namespace video
             if (s_surface)
                 vkDestroySurfaceKHR(s_instance, s_surface, nullptr);
             s_surface = VK_NULL_HANDLE;
-            if (!SDL_Vulkan_CreateSurface(s_window, s_instance, nullptr, &s_surface))
+            if (!video::driver::CreateSurface(s_window, s_instance, &s_surface))  // (on the loader in use: gpu_driver.h)
             {
                 s_surface = VK_NULL_HANDLE;
                 return false;
@@ -4520,6 +4521,10 @@ void main()
         platform::ios::WatchKeyboards(s_window);
 #endif
 
+#ifdef __ANDROID__
+        // Before the first Vulkan call: the system's driver, or the player's own (video/gpu_driver.h).
+        video::driver::Open();
+#endif
         Uint32 extCount = 0;
         const char* const* sdlExts = SDL_Vulkan_GetInstanceExtensions(&extCount);
         std::vector<const char*> exts(sdlExts, sdlExts + extCount);
@@ -4554,8 +4559,17 @@ void main()
         ici.enabledExtensionCount = uint32_t(exts.size());
         ici.ppEnabledExtensionNames = exts.data();
         if (!Check(vkCreateInstance(&ici, nullptr, &s_instance), "vkCreateInstance"))
+        {
+#ifdef __ANDROID__
+            video::driver::Failed("vkCreateInstance");  // (the player's: the app starts again on the system's)
+#endif
             return false;
+        }
+#ifdef __ANDROID__
+        if (!video::driver::CreateSurface(s_window, s_instance, &s_surface))
+#else
         if (!SDL_Vulkan_CreateSurface(s_window, s_instance, nullptr, &s_surface))
+#endif
         {
             fprintf(stderr, "[video] SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
             return false;
@@ -4581,6 +4595,9 @@ void main()
         ChooseDevice(devices);
         if (!s_physical)
         {
+#ifdef __ANDROID__
+            video::driver::Failed("finding a device that can present to the window");
+#endif
             fprintf(stderr, "[video] no Vulkan device can present to the window\n");
             return false;
         }
@@ -4849,7 +4866,15 @@ void main()
         dci.enabledExtensionCount = uint32_t(devExts.size());
         dci.ppEnabledExtensionNames = devExts.data();
         if (!Check(vkCreateDevice(s_physical, &dci, nullptr, &s_device), "vkCreateDevice"))
+        {
+#ifdef __ANDROID__
+            video::driver::Failed("vkCreateDevice");
+#endif
             return false;
+        }
+#ifdef __ANDROID__
+        video::driver::DeviceMade(s_physical);  // (the driver in use, in the log)
+#endif
         vkGetDeviceQueue(s_device, s_queueFamily, 0, &s_queue);
         pushfb::SetDevice(s_device, pushExt);
         gpu::renderer::SetShaderTarget(props.apiVersion);

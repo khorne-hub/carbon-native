@@ -590,7 +590,7 @@ public class NfscActivity extends SDLActivity {
             + "app."), android.widget.Toast.LENGTH_LONG).show());
     }
 
-    static final int PICK_ISO = 1, PICK_FOLDER = 2, PICK_LAYOUT = 3;
+    static final int PICK_ISO = 1, PICK_FOLDER = 2, PICK_LAYOUT = 3, PICK_DRIVER = 4;
     volatile boolean cancelCopy;
 
     public void vibrate(int ms) {
@@ -1013,6 +1013,13 @@ public class NfscActivity extends SDLActivity {
         Runtime.getRuntime().exit(0);
     }
 
+    /** From the native menu (Settings > Graphics > GPU driver: the driver chosen opens at a start) and from a player's
+     *  driver that failed at the start (runtime/video/gpu_driver.cpp): the app again. */
+    public void restartGame() {
+        jlog("restart asked by the game (GPU driver)");
+        runOnUiThread(this::restartApp);
+    }
+
     /** An extracted disc in the picked folder: its files copied into the game folder, the bar on the page. */
     String copyDisc(Uri tree, String root, List<String[]> files) {
         File dst = new File(getExternalFilesDir(null), "game/files");
@@ -1066,7 +1073,7 @@ public class NfscActivity extends SDLActivity {
             return;
         }
         int kind = request - 0x4E00;
-        if (kind < PICK_ISO || kind > PICK_LAYOUT)
+        if (kind < PICK_ISO || kind > PICK_DRIVER)
             return;
         Uri uri = data != null ? data.getData() : null;
         if (result != RESULT_OK || uri == null) {
@@ -1075,6 +1082,10 @@ public class NfscActivity extends SDLActivity {
         }
         String name = displayName(uri);
         jlog("picked (kind " + kind + "): " + name + " " + uri);
+        if (kind == PICK_DRIVER) {  // (Settings > Graphics > Import a driver: unpacked into files/gpu_drivers)
+            DriverImport.install(this, uri, (folder, shown, error) -> picked(PICK_DRIVER, -1, shown, folder, "", error));
+            return;
+        }
         try {
             if (kind == PICK_ISO) {
                 ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r");

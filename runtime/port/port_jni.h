@@ -12,7 +12,9 @@ namespace port::jni
 {
     // Iso: any file, open (its descriptor): the game's image on the missing-game screen, a picture for the touch
     // buttons in the game (port_pics.cpp: never both, the missing-game screen has no game).
-    enum class Pick : int { Iso = 1, Folder = 2, Layout = 3 };
+    // Driver: a GPU driver's .zip, unpacked by the app into files/gpu_drivers (DriverImport.java): `path` its folder,
+    // `name` its name, `error` "<code>:<detail>" when it wasn't installed (both empty: nothing picked).
+    enum class Pick : int { Iso = 1, Folder = 2, Layout = 3, Driver = 4 };
 
     void Vibrate(int ms);
     void ShareText(const std::string& subject, const std::string& text);

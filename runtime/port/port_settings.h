@@ -117,6 +117,9 @@ namespace port
         int logsKept = 10;          // older sessions' logs deleted
         bool checkUpdates = true;   // the app asks GitHub for a newer release, at most once a day (Notices.java reads it)
         uint32_t uiScale = 100;     // %, our screens
+        // Graphics > GPU driver: a driver of the player's own, its folder under files/gpu_drivers (video/gpu_driver.h);
+        // empty: the system's. From the next start.
+        std::string gpuDriver;
 
         bool operator==(const Prefs&) const = default;  // (the menu's changes waiting for SAVE)
     };
