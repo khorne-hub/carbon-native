@@ -406,6 +406,122 @@ namespace hostcpu
             std::thread(BalanceLoop).detach();
             return true;
         }
+
+        // The command processor's core when the phone's own limits make another one faster (NFSMW_CP_FOLLOW=1; =alt:
+        // its own core in even 120-frame [perf] windows, the fastest in odd ones, for an A/B in one run; =0 off). The
+        // reserved core is the one with the most capacity at its top speed: on the Snapdragon 8 Elite a prime core
+        // (cpu 6-7, 4.47 GHz; the other six 3.53). A power profile caps the clusters apart: Samsung's Game Booster
+        // "battery saver" holds the primes at 1.40 GHz while the command processor needs ~10 ms of a 16.7 ms frame
+        // there. Every second each core's speed now (cpu_capacity x scaling_max_freq / cpuinfo_max_freq) is compared
+        // and the command processor goes to the fastest when it beats its own core by 15 % or more (the last CPU of
+        // that cluster); every other thread of ours keeps every other core, as the reservation does.
+        struct CoreCap { int cpu; uint64_t capacity, topFreq; };
+        std::vector<CoreCap> s_capCores;
+        std::mutex s_coreMutex;  // s_reserved / s_shared once the follower moves them
+        cpu_set_t s_allowedAll;
+        int s_homeCpu = -1, s_cpCpu = -1;
+        std::atomic<int> s_cpTid{ 0 };
+
+        int FollowMode()
+        {
+            static const int mode = [] {
+                const char* v = std::getenv("NFSMW_CP_FOLLOW");
+                return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+            }();
+            return mode;
+        }
+
+        uint64_t SpeedNow(const CoreCap& c)
+        {
+            const uint64_t cap = ReadCpuValue(c.cpu, "cpufreq/scaling_max_freq");
+            const uint64_t f = cap && c.topFreq ? std::min(cap, c.topFreq) : c.topFreq;
+            return c.topFreq ? c.capacity * f / c.topFreq : c.capacity;
+        }
+
+        void MoveCommandProcessor(int cpu, const std::string& why)
+        {
+            cpu_set_t reserved, shared = s_allowedAll;
+            CPU_ZERO(&reserved);
+            CPU_SET(cpu, &reserved);
+            CPU_CLR(cpu, &shared);
+            {
+                std::lock_guard lock(s_coreMutex);
+                s_reserved = reserved;
+                s_shared = shared;
+            }
+            const int cpTid = s_cpTid.load();
+            if (DIR* d = opendir("/proc/self/task"))
+            {
+                while (dirent* e = readdir(d))
+                {
+                    if (e->d_name[0] < '0' || e->d_name[0] > '9')
+                        continue;
+                    const int tid = atoi(e->d_name);
+                    sched_setaffinity(tid, sizeof(cpu_set_t), tid == cpTid ? &reserved : &shared);
+                }
+                closedir(d);
+            }
+            static int logged = 0;
+            if (logged++ < 40)
+                fprintf(stderr, "[cpu] command processor now on cpu %d (%s)\n", cpu, why.c_str());
+            s_cpCpu = cpu;
+        }
+
+        void FollowLoop()
+        {
+            pthread_setname_np(pthread_self(), "nfsmw-cpcore");
+            while (s_cpTid.load() == 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            uint64_t lastWindow = ~0ull;
+            for (;;)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds(FollowMode() == 2 ? 100 : 1000));
+                const CoreCap* best = nullptr;
+                uint64_t bestSpeed = 0, homeSpeed = 0, nowSpeed = 0;
+                bool homeSeen = false, nowSeen = false;
+                for (const CoreCap& c : s_capCores)
+                {
+                    const uint64_t v = SpeedNow(c);
+                    if (v >= bestSpeed)  // (ties: the last CPU, as the reservation picks)
+                    {
+                        bestSpeed = v;
+                        best = &c;
+                    }
+                    if (c.cpu == s_homeCpu)
+                    {
+                        homeSpeed = v;
+                        homeSeen = true;
+                    }
+                    if (c.cpu == s_cpCpu)
+                    {
+                        nowSpeed = v;
+                        nowSeen = true;
+                    }
+                }
+                if (!best || !homeSeen || !nowSeen)
+                    continue;
+                int want = s_cpCpu;
+                if (FollowMode() == 2)
+                {
+                    const uint64_t window = gpu::FrameCount() / 120;
+                    if (window == lastWindow)
+                        continue;
+                    lastWindow = window;
+                    want = window % 2 == 1 && bestSpeed * 100 >= homeSpeed * 115 ? best->cpu : s_homeCpu;
+                    if (want != s_cpCpu)
+                        MoveCommandProcessor(want, std::format("alt window {}: speed {} (cpu {} {})", window % 2,
+                            want == s_homeCpu ? homeSpeed : bestSpeed, best->cpu, bestSpeed));
+                    continue;
+                }
+                if (bestSpeed * 100 >= nowSpeed * 115)
+                    want = best->cpu;
+                else if (s_cpCpu != s_homeCpu && homeSpeed >= nowSpeed)
+                    want = s_homeCpu;  // (back home once its core is as fast again)
+                if (want != s_cpCpu)
+                    MoveCommandProcessor(want, std::format("speed at the caps now {} against {} on cpu {}",
+                        want == s_homeCpu ? homeSpeed : bestSpeed, nowSpeed, s_cpCpu));
+            }
+        }
     }
 #endif
 
@@ -505,13 +621,36 @@ namespace hostcpu
         s_reserving = true;
         fprintf(stderr, "[cpu] command processor: cpus %s (a %score of its own); other threads: cpus %s\n",
             CpuList(s_reserved).c_str(), split ? "fast " : "", CpuList(s_shared).c_str());
+#ifdef __ANDROID__
+        if (split && FollowMode() != 0 && CPU_COUNT(&s_reserved) == 1)
+        {
+            s_allowedAll = allowed;
+            for (const Cpu& c : cpus)
+                s_capCores.push_back({ c.cpu, c.capacity ? c.capacity : 1024, ReadCpuValue(c.cpu, "cpufreq/cpuinfo_max_freq") });
+            for (int cpu = 0; cpu < CPU_SETSIZE; cpu++)
+                if (CPU_ISSET(cpu, &s_reserved))
+                    s_homeCpu = s_cpCpu = cpu;
+            fprintf(stderr, "[cpu] command processor follows the cores' caps (NFSMW_CP_FOLLOW=%s)\n", FollowMode() == 2 ? "alt" : "1");
+            std::thread(FollowLoop).detach();
+        }
+#endif
 #endif
     }
 
     void UseReservedCore(const char* who)
     {
 #ifdef __linux__
-        if (s_reserving && sched_setaffinity(0, sizeof(s_reserved), &s_reserved) != 0)
+#ifdef __ANDROID__
+        s_cpTid.store(int(gettid()));
+        cpu_set_t reserved;
+        {
+            std::lock_guard lock(s_coreMutex);
+            reserved = s_reserved;
+        }
+#else
+        const cpu_set_t& reserved = s_reserved;
+#endif
+        if (s_reserving && sched_setaffinity(0, sizeof(reserved), &reserved) != 0)
             fprintf(stderr, "[cpu] %s: could not move to its reserved core\n", who);
 #else
         (void)who;
@@ -521,8 +660,17 @@ namespace hostcpu
     void LeaveReservedCore()
     {
 #ifdef __linux__
+#ifdef __ANDROID__
+        cpu_set_t shared;
+        {
+            std::lock_guard lock(s_coreMutex);
+            shared = s_shared;
+        }
+#else
+        const cpu_set_t& shared = s_shared;
+#endif
         if (s_reserving)
-            sched_setaffinity(0, sizeof(s_shared), &s_shared);
+            sched_setaffinity(0, sizeof(shared), &shared);
 #endif
     }
 
