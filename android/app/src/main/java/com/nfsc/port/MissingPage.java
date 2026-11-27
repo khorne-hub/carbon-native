@@ -183,10 +183,10 @@ final class MissingPage extends FrameLayout {
                 "Tap IMPORT GAME and pick the .iso. The app copies and checks every file: it takes a few minutes and goes on "
                 + "with the screen off.")},
             {"03", Look.L("Armá el código", "Build the code"), Look.L("La app traduce y compila el código del juego en este teléfono, "
-                + "desde tu disco. La primera vez baja el compilador (Zig, 78 MB). Tarda de 20 minutos a un par de horas según el "
-                + "teléfono; podés dejarlo en segundo plano.",
+                + "desde tu disco. La primera vez baja el compilador (Zig, 78 MB). Tarda de 12 a 40 minutos según el teléfono; "
+                + "podés dejarlo en segundo plano.",
                 "The app translates and compiles the game's code on this phone, from your disc. The first time it downloads the "
-                + "compiler (Zig, 78 MB). It takes from 20 minutes to a couple of hours depending on the phone; it can run in the "
+                + "compiler (Zig, 78 MB). It takes from 12 to 40 minutes depending on the phone; it can run in the "
                 + "background.")},
             {"04", Look.L("A correr", "Race"), Look.L("Al terminar, tocá JUGAR. Ya podés borrar el .iso (libera 7,8 GB).",
                 "When it's done, tap PLAY. Now you can delete the .iso (it frees 7.8 GB).")},

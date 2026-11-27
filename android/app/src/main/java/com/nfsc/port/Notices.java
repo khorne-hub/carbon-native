@@ -53,6 +53,15 @@ final class Notices {
         }
     }
 
+    /** The APK's versionCode (the game's code carries it as NFSC_PORT_BUILD). */
+    static String build(Context c) {
+        try {
+            return Long.toString(c.getPackageManager().getPackageInfo(c.getPackageName(), 0).getLongVersionCode());
+        } catch (PackageManager.NameNotFoundException e) {
+            return "";
+        }
+    }
+
     /** The APK is signed with the release key (any of its signers, as Android lists them). */
     static boolean official(Context c) {
         try {

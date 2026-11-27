@@ -69,10 +69,11 @@ android {
     }
 }
 
-// The licences the app shows (Settings > Credits > Licences): GPL-3.0 and the third parties', from the repository.
+// The licences the app shows (Settings > Credits > Licences): GPL-3.0, its additional terms and the third parties', from
+// the repository.
 def licenceDir = layout.buildDirectory.dir("generated/licences")
 tasks.register('copyLicences', Copy) {
-    from('../../COPYING', '../../NOTICE', '../../THIRD_PARTY_NOTICES.md')
+    from('../../COPYING', '../../NOTICE', '../../ADDITIONAL-TERMS', '../../THIRD_PARTY_NOTICES.md')
     into licenceDir
 }
 android.sourceSets.main.assets.srcDirs += licenceDir

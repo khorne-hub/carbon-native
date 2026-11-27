@@ -34,6 +34,12 @@ extern "C" __attribute__((used, visibility("default"))) const char nfsc_port_abi
 #endif
 // The app's version this code was built for, as "NFSC_PORT_VERSION=<x.y.z>": the app may read it from the file.
 extern "C" __attribute__((used, visibility("default"))) const char nfsc_port_version[] = "NFSC_PORT_VERSION=" SB_PORT_VERSION;
+#ifndef SB_PORT_BUILD
+#define SB_PORT_BUILD "0"  // (runtime/CMakeLists.txt sets it from android/version.properties' versionCode)
+#endif
+// And its versionCode, as "NFSC_PORT_BUILD=<n>": two APKs with one versionName (the alpha and the final 1.0.0) tell
+// their code apart by it (NfscActivity.libVersionCheck).
+extern "C" __attribute__((used, visibility("default"))) const char nfsc_port_build[] = "NFSC_PORT_BUILD=" SB_PORT_BUILD;
 
 namespace port
 {

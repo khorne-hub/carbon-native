@@ -1,0 +1,53 @@
+NFS Carbon for Android (carbon-native): additional terms under section 7 of the GNU GPL, version 3
+
+Copyright (C) 2026 khorne-hub
+Official project page: https://github.com/khorne-hub/carbon-native
+
+The material khorne-hub added to this work is licensed under the GNU General Public License, version 3 or (at your option)
+any later version (COPYING), with the additional terms below, as section 7 of that license permits. That material is the
+Android app (android/), the Android port's layer over the runtime (runtime/port/) and the changes made to the rest of
+SpeedBreaker: Carbon for this port. The terms don't apply to code by others, which keeps its own license (NOTICE,
+THIRD_PARTY_NOTICES.md): SpeedBreaker: Carbon's own code stays under its GPL-3.0-or-later as project(u) published it.
+
+a) Author attribution (section 7 b). Whoever conveys this work or a work based on it, in source or binary form, modified or
+   not, must keep these notices as they are:
+   - the app's "Credits" page, with the author's name (khorne-hub) and the official project page above;
+   - this file, and the "Credits" and "License" sections of README.md and README.es.md.
+
+b) Origin (section 7 c). A modified version must be marked as changed: in its name, in its credits and wherever it is
+   offered. It must not be presented as the official version, or as made or endorsed by khorne-hub.
+
+c) Names (section 7 e). These terms give no right to use the name "carbon-native" or the author's name to name or promote
+   a modified version, except to state its origin as a) and b) require.
+
+Anyone who conveys this work must also follow the GPL itself. That means giving recipients the license and these terms,
+and the complete corresponding source code, or a written offer of it (section 6). Conveying it without them ends the
+rights the license gives (section 8).
+
+----------------------------------------------------------------------------------------------------------------------
+
+NFS Carbon para Android (carbon-native): términos adicionales según la sección 7 de la GPL de GNU, versión 3
+
+(Traducción informativa. Vale el texto en inglés de arriba.)
+
+El material que khorne-hub agregó a esta obra se licencia bajo la Licencia Pública General de GNU, versión 3 o (a tu
+elección) cualquier versión posterior (COPYING), con los términos adicionales de abajo, como lo permite la sección 7 de
+esa licencia. Ese material es la app de Android (android/), la capa del port de Android sobre el runtime (runtime/port/)
+y los cambios hechos al resto de SpeedBreaker: Carbon para este port. Los términos no se aplican al código de otros, que
+conserva su propia licencia (NOTICE, THIRD_PARTY_NOTICES.md): el código propio de SpeedBreaker: Carbon sigue bajo su
+GPL-3.0-or-later tal como lo publicó project(u).
+
+a) Atribución del autor (sección 7 b). Quien distribuya esta obra o una obra basada en ella, en código fuente o binario,
+   modificada o no, tiene que conservar tal cual estos avisos:
+   - la página "Créditos" de la app, con el nombre del autor (khorne-hub) y la página oficial del proyecto de arriba;
+   - este archivo, y las secciones "Créditos" y "Licencia" de README.md y README.es.md.
+
+b) Origen (sección 7 c). Una versión modificada tiene que indicar que está modificada: en su nombre, en sus créditos y
+   donde se ofrezca. No puede presentarse como la versión oficial, ni como hecha o respaldada por khorne-hub.
+
+c) Nombres (sección 7 e). Estos términos no dan derecho a usar el nombre "carbon-native" ni el nombre del autor para
+   nombrar o promocionar una versión modificada, salvo para indicar su origen como lo piden a) y b).
+
+Quien distribuya esta obra también tiene que cumplir la GPL misma. Eso significa darles a quienes la reciban la licencia y
+estos términos, y el código fuente correspondiente completo, o una oferta escrita de él (sección 6). Distribuirla sin eso
+termina los derechos que da la licencia (sección 8).

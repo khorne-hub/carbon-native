@@ -766,18 +766,21 @@ public class NfscActivity extends SDLActivity {
         return BuilderService.codeReady(this);
     }
 
-    /** A library's version markers against this app's: null when it carries NFSC_PORT_ABI=<PORT_ABI> and
-     *  NFSC_PORT_VERSION=<version>, else why not (BuilderService.foreignCurrent). */
-    static String libVersionCheck(File f, String version) {
-        String abi = null, ver = null, tail = "";
+    /** A library's version markers against this app's: null when it carries NFSC_PORT_ABI=<PORT_ABI>,
+     *  NFSC_PORT_VERSION=<version> and NFSC_PORT_BUILD=<build> (the versionCode: the 1.0.0 alpha's code has none), else
+     *  why not (BuilderService.foreignCurrent). */
+    static String libVersionCheck(File f, String version, String build) {
+        String abi = null, ver = null, code = null, tail = "";
         byte[] buf = new byte[1 << 20];
         try (InputStream in = new FileInputStream(f)) {
-            for (int k; (abi == null || ver == null) && (k = in.read(buf)) > 0; ) {
+            for (int k; (abi == null || ver == null || code == null) && (k = in.read(buf)) > 0; ) {
                 String s = tail + new String(buf, 0, k, java.nio.charset.StandardCharsets.ISO_8859_1);
                 if (abi == null)
                     abi = markValue(s, "NFSC_PORT_ABI=");
                 if (ver == null)
                     ver = markValue(s, "NFSC_PORT_VERSION=");
+                if (code == null)
+                    code = markValue(s, "NFSC_PORT_BUILD=");
                 tail = s.substring(Math.max(0, s.length() - 64));
             }
         } catch (Exception e) {
@@ -787,6 +790,9 @@ public class NfscActivity extends SDLActivity {
             return "version marker " + abi + ", this app's " + PORT_ABI;
         if (ver == null || !ver.equals(version))
             return "made for the app " + (ver != null ? ver : "before 1.0.0") + ", this one is " + version;
+        if (code == null || !code.equals(build))
+            return "made for the app " + ver + " (" + (code != null ? code : "an earlier build") + "), this one is " + version
+                + " (" + build + ")";
         return null;
     }
 

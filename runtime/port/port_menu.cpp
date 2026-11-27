@@ -539,12 +539,14 @@ namespace port
             {
                 float v = float(settings::GetValue(id));
                 const bool percent = o.unit && strcmp(o.unit, "%") == 0;
+                // (a fraction shown as a percentage: the dead zones, 0-0.9; an Int in % already is one: the volume, 0-100)
+                const bool fraction = percent && o.type == settings::Type::Float;
                 const char* fmt = percent ? "%.0f%%" : o.type == settings::Type::Int ? "%.0f" : "%.2f";
-                float shown = percent ? v * 100.0f : v;
-                const float mn = float(percent ? o.min * 100 : o.min), mx = float(percent ? o.max * 100 : o.max);
-                const float st = float(percent ? o.step * 100 : o.step);
+                float shown = fraction ? v * 100.0f : v;
+                const float mn = float(fraction ? o.min * 100 : o.min), mx = float(fraction ? o.max * 100 : o.max);
+                const float st = float(fraction ? o.step * 100 : o.step);
                 if (Slider(label, &shown, mn, mx, st > 0 ? st : (mx - mn) / 20.0f, fmt, help[int(id)].c_str()))
-                    settings::Set(id, percent ? shown / 100.0 : shown);
+                    settings::Set(id, fraction ? shown / 100.0 : shown);
                 break;
             }
             default:
@@ -1887,10 +1889,12 @@ namespace port
                 P().uiScale = uint32_t(scale);
             Section(L("JUEGO", "GAME"));
             if (ActionRow(L("Actualizar el código del juego", "Update the game's code"), L("Abrir", "Open"),
-                    L("Para una versión nueva: vuelve a la pantalla de importar (el juego se cierra). Ahí tocá SOLO EL CÓDIGO (.SO) y "
-                      "elegí el libspeedbreaker.so nuevo, o JUGAR para volver.",
-                      "For a new version: back to the import page (the game closes). There tap JUST THE CODE (.SO) and pick the new "
-                      "libspeedbreaker.so, or PLAY to come back.")))
+                    L("Vuelve a la pantalla de importar (el juego se cierra): ahí podés importar el juego de nuevo (IMPORTAR JUEGO o "
+                      "IMPORTAR CARPETA) o tocar JUGAR para volver. Con una versión nueva de la app no hace falta: al abrirla, ve "
+                      "que el código es de otra versión y lo arma de nuevo en el teléfono (o te muestra ACTUALIZAR EL CÓDIGO).",
+                      "Back to the import page (the game closes): there you can import the game again (IMPORT GAME or IMPORT "
+                      "FOLDER) or tap PLAY to come back. A new version of the app doesn't need it: when it opens, it sees the code "
+                      "is from another version and builds it again on the phone (or shows UPDATE THE CODE).")))
                 Leave(After::ImportPage);
             if (ActionRow(L("Verificar archivos del juego", "Verify the game's files"), L("Verificar", "Verify"),
                     L("Revisa que los archivos del juego estén completos y sin daños.", "Checks that the game's files are complete and undamaged.")))
@@ -2063,7 +2067,7 @@ namespace port
             {
                 s_licenses = true;
                 s_licenseText.clear();
-                for (const char* name : { "NOTICE", "COPYING", "THIRD_PARTY_NOTICES.md" })
+                for (const char* name : { "NOTICE", "ADDITIONAL-TERMS", "COPYING", "THIRD_PARTY_NOTICES.md" })
                 {
                     size_t size = 0;
                     if (void* data = SDL_LoadFile(name, &size))  // (the APK's assets)
