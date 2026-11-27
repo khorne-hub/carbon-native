@@ -1015,10 +1015,11 @@ public class NfscActivity extends SDLActivity {
         Runtime.getRuntime().exit(0);
     }
 
-    /** From the native menu (Settings > Graphics > GPU driver: the driver chosen opens at a start) and from a player's
-     *  driver that failed at the start (runtime/video/gpu_driver.cpp): the app again. */
+    /** From the native menu (Settings > Graphics > GPU driver: the driver chosen opens at a start; Settings > Mods and
+     *  cheats > Restart the game: the mods saved load) and from a player's driver that failed at the start
+     *  (runtime/video/gpu_driver.cpp): the app again. */
     public void restartGame() {
-        jlog("restart asked by the game (GPU driver)");
+        jlog("restart asked by the game (GPU driver, mods)");
         runOnUiThread(this::restartApp);
     }
 
@@ -1296,12 +1297,6 @@ public class NfscActivity extends SDLActivity {
         }
         if (count == 0)
             throw new Exception(Look.L("el .zip no trae archivos", "the .zip has no files"));
-    }
-
-    /** From the native menu (Settings > Mods and cheats > Restart the game): the app again, straight into the game. */
-    public void restartGame() {
-        jlog("restart asked from the settings (the mods load)");
-        runOnUiThread(this::restartApp);
     }
 
     /** The display's refresh rate for this window: the mode closest to `hz` at the current size (0: the system's). */
