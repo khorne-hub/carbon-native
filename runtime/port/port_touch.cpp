@@ -84,7 +84,9 @@ namespace port::touch
         // The gear: our menu (AJUSTES), as Android's Back opens it (the owner's call, 2026-11-27: as in our Monster
         // Hunter ports). Until the player moves it, its place depends on the screen's shape (GearSpot); these are the
         // values that say "not moved" in a layout (a saved one without it gets them: ImportText starts from Defaults).
-        constexpr float kGearX = 0.5575f, kGearY = 0.08f;
+        // (0.06 of the height, a little above the row's 0.08: under it the game's menus have their titles - ACTIVE
+        // CREW MEMBER, the car select's TOP SPEED - on the Moto.)
+        constexpr float kGearX = 0.5575f, kGearY = 0.06f;
 
         // Defaults. The game's own controls are to be checked with it (phase 2):
         // gas RT, brake/reverse LT, steering the left stick; the buttons below
@@ -2082,7 +2084,10 @@ namespace port::touch
                     Brackets(d, a, b, len, pal::Alpha(pal::HALO, 0.6f), 5.0f * s);
                     Brackets(d, a, b, len, pal::NEON, 2.2f * s);
                     d->AddRectFilled(a, b, pal::Alpha(pal::NEON, 0.06f));
-                    snprintf(tag, sizeof(tag), "%s  %.0f%%  %s %.0f%%", Label(c), c.size * 100.0f, L("OPAC.", "OPAC."), c.alpha * 100.0f);
+                    if (c.kind == Kind::Counter)
+                        snprintf(tag, sizeof(tag), "%s  %.0f%%", Label(c), c.size * 100.0f);
+                    else
+                        snprintf(tag, sizeof(tag), "%s  %.0f%%  %s %.0f%%", Label(c), c.size * 100.0f, L("OPAC.", "OPAC."), c.alpha * 100.0f);
                 }
                 else if (!c.visible)
                 {

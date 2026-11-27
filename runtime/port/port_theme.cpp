@@ -420,7 +420,18 @@ namespace port::theme
                         keyAt = ImGui::GetTime();
             }
             const Press& p = Track();
-            return p.touch && !PadNav() && keyAt < p.at;
+            const bool finger = p.touch && !PadNav() && keyAt < p.at;
+            if (finger)
+            {
+                // ImGui's own nav cursor (ui.cpp keeps it always on for controllers): a turquoise frame round the
+                // item a finger pressed, and round the whole list once a slide had scrolled it (its focus dropped:
+                // DropScrolledFocus). Hidden while a finger drives; back two frames after the last call (our menu
+                // closed, a controller used).
+                ImGuiContext& g = *GImGui;
+                g.NavCursorVisible = false;
+                g.NavCursorHideFrames = 2;
+            }
+            return finger;
         }
     }
 
