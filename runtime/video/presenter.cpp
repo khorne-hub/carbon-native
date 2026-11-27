@@ -709,6 +709,7 @@ namespace video
             uint64_t qOwn = 0;
             double qReleaseMs = 0, qReleaseMax = 0;  // the CPU's wait for the image's buffer (AcquireFence)
             uint64_t qReleases = 0;
+            uint64_t qThreaded = 0;  // presents handed to the present thread (the main thread's "present": the hand-over)
         } s_ritmo;
         int64_t s_heldLastAt = 0;  // the last held game frame's present time (NFSC_LATE_SOONER)
 #endif
@@ -802,6 +803,143 @@ namespace video
                 fprintf(stderr, "[ritmo] presents on %s (NFSC_PRESENT_QUEUE alt)\n", now ? "their own queue" : "the shared queue");
             }
             return now;
+        }
+
+        // The present on a thread of its own, on the present queue (NFSC_PRESENT_THREAD=0: on the main thread; alt:<s>
+        // in turns). On the Adreno vkQueuePresentKHR waits on the CPU until the picture's GPU work is done: 13 ms a
+        // present with the game's frame queued ahead of it (2026-11-27), so on the main thread it held back the next
+        // picture and fewer were shown than the game made (63 a second against the game's 43 and their 43 made). The
+        // thread waits for the picture's fence first and then presents, the swapchain's lock held only for that. One
+        // present is handed over at a time: the next waits for it to be done (so the frame slot's fence is never reset
+        // under it, and presents keep their order).
+        struct PresentJob
+        {
+            uint32_t imageIndex = 0;
+            VkFence fence = VK_NULL_HANDLE;
+            VkSemaphore wait = VK_NULL_HANDLE;
+            VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+            bool timed = false;          // VK_GOOGLE_display_timing: its id and desired time
+            uint32_t timingId = 0;
+            uint64_t desired = 0;
+            PresentTiming timing{};      // for s_timings, `presented` set at the present
+        };
+        std::mutex s_swapMutex;  // the swapchain: its acquire, presents and past timings (the main and present threads)
+        std::mutex s_pjMutex;
+        std::condition_variable s_pjCv;
+        PresentJob s_pjJob;
+        bool s_pjPending = false;                    // a present handed over and not done (under s_pjMutex)
+        std::atomic<int> s_pjResult{ VK_SUCCESS };   // the latest present's result other than VK_SUCCESS (the main thread takes it)
+        std::atomic<uint64_t> s_pjPresentNs{ 0 }, s_pjPresentMaxNs{ 0 }, s_pjFenceNs{ 0 }, s_pjCount{ 0 };
+
+        bool PresentOnThread()
+        {
+            if (!s_presentQueue || s_presentTiming)
+                return false;
+            static double alt = 0.0;
+            static const bool on = [] {
+                const char* v = std::getenv("NFSC_PRESENT_THREAD");
+                if (v && std::strncmp(v, "alt:", 4) == 0)
+                {
+                    alt = std::max(2.0, std::atof(v + 4));
+                    return true;
+                }
+                return !(v && v[0] == '0');
+            }();
+            if (alt <= 0.0)
+                return on;
+            static const int64_t start = NowNs();
+            static int last = -1;
+            const bool now = int64_t(double(NowNs() - start) / (alt * 1e9)) % 2 == 0;
+            if (int(now) != last)
+            {
+                last = int(now);
+                fprintf(stderr, "[ritmo] presents on %s (NFSC_PRESENT_THREAD alt)\n", now ? "a thread of their own" : "the main thread");
+            }
+            return now;
+        }
+
+        void PresentThread()
+        {
+            for (;;)
+            {
+                PresentJob j;
+                {
+                    std::unique_lock lock(s_pjMutex);
+                    s_pjCv.wait(lock, [] { return s_pjPending; });
+                    j = s_pjJob;
+                }
+                const int64_t t0 = NowNs();
+                vkWaitForFences(s_device, 1, &j.fence, VK_TRUE, UINT64_MAX);
+                VkPresentInfoKHR pi{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
+                pi.waitSemaphoreCount = 1;
+                pi.pWaitSemaphores = &j.wait;
+                pi.swapchainCount = 1;
+                pi.pSwapchains = &j.swapchain;
+                pi.pImageIndices = &j.imageIndex;
+                VkPresentTimeGOOGLE time{};
+                VkPresentTimesInfoGOOGLE times{ VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE };
+                if (j.timed)
+                {
+                    time.presentID = j.timingId;
+                    time.desiredPresentTime = j.desired;
+                    times.swapchainCount = 1;
+                    times.pTimes = &time;
+                    pi.pNext = &times;
+                }
+                VkResult r;
+                int64_t presented, t1;
+                {
+                    std::lock_guard swap(s_swapMutex);
+                    std::lock_guard queue(s_presentQueueMutex);
+                    presented = t1 = NowNs();
+                    r = vkQueuePresentKHR(s_presentQueue, &pi);
+                }
+                const int64_t t2 = NowNs();
+                if (j.timed && (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR))
+                {
+                    std::lock_guard lock(s_timingMutex);
+                    j.timing.presented = presented;
+                    s_timings.push_back(j.timing);
+                    while (s_timings.size() > 64)  // never reported (a dropped buffer): forgotten
+                        s_timings.pop_front();
+                }
+                if (r != VK_SUCCESS)
+                    s_pjResult.store(int(r), std::memory_order_relaxed);
+                s_pjFenceNs.fetch_add(uint64_t(t1 - t0), std::memory_order_relaxed);
+                s_pjPresentNs.fetch_add(uint64_t(t2 - t1), std::memory_order_relaxed);
+                if (uint64_t(t2 - t1) > s_pjPresentMaxNs.load(std::memory_order_relaxed))
+                    s_pjPresentMaxNs.store(uint64_t(t2 - t1), std::memory_order_relaxed);
+                s_pjCount.fetch_add(1, std::memory_order_relaxed);
+                {
+                    std::lock_guard lock(s_pjMutex);
+                    s_pjPending = false;
+                }
+                s_pjCv.notify_all();
+            }
+        }
+
+        // Until the present handed over is done (before the swapchain or the surface is made again; any thread).
+        void DrainPresent()
+        {
+            std::unique_lock lock(s_pjMutex);
+            s_pjCv.wait(lock, [] { return !s_pjPending; });
+        }
+
+        // Main thread: `j` to the present thread, once the one before is done.
+        void HandOverPresent(const PresentJob& j)
+        {
+            static const bool started = [] {
+                std::thread(PresentThread).detach();
+                fprintf(stderr, "[video] presents on a thread of their own (NFSC_PRESENT_THREAD=0: on the main thread)\n");
+                return true;
+            }();
+            (void)started;
+            std::unique_lock lock(s_pjMutex);
+            s_pjCv.wait(lock, [] { return !s_pjPending; });
+            s_pjJob = j;
+            s_pjPending = true;
+            lock.unlock();
+            s_pjCv.notify_all();
         }
 #endif
 
@@ -1093,12 +1231,15 @@ namespace video
         void ReadAndroidTimings()
         {
             uint32_t count = 0;
-            if (s_pastTiming(s_device, s_swapchain, &count, nullptr) != VK_SUCCESS || !count)
-                return;
             VkPastPresentationTimingGOOGLE past[16];
-            count = std::min<uint32_t>(count, 16);
-            if (s_pastTiming(s_device, s_swapchain, &count, past) < VK_SUCCESS)
-                return;
+            {
+                std::lock_guard swap(s_swapMutex);  // (the present thread's presents)
+                if (s_pastTiming(s_device, s_swapchain, &count, nullptr) != VK_SUCCESS || !count)
+                    return;
+                count = std::min<uint32_t>(count, 16);
+                if (s_pastTiming(s_device, s_swapchain, &count, past) < VK_SUCCESS)
+                    return;
+            }
             static const bool log = [] { const char* v = std::getenv("NFSMW_PACING_LOG"); return !(v && v[0] == '0'); }();
             for (uint32_t i = 0; i < count; i++)
             {
@@ -1169,13 +1310,16 @@ namespace video
                         fprintf(stderr, "[ritmo] %.1f s: %zu presents on screen %.2f ms on average (median %.2f), worst 1%% %.2f ms, 0.1%% %.2f ms%s; "
                                         "main thread a frame: slot wait %.2f ms (max %.1f), image wait %.2f ms (max %.1f)%s; "
                                         "queue: main thread lock %.1f ms/s (max %.1f), submit %.1f ms/s (max %.1f), present %.1f ms/s (max %.1f), "
-                                        "%llu presents on their own queue; buffer waited for before the lock %llu times, %.1f ms/s (max %.1f); "
+                                        "%llu presents on their own queue, %llu on their thread (its fence wait %.1f ms/s, present %.1f ms/s, max %.1f); "
+                                        "buffer waited for before the lock %llu times, %.1f ms/s (max %.1f); "
                                         "command processor %llu submits, lock %.1f ms/s (max %.1f), submit %.1f ms/s (max %.1f)\n",
                             double(onScreen - r.first) / 1e9, r.shownMs.size(), mean, p50, p99, p999, kinds.c_str(),
                             r.frames ? r.fenceMs / double(r.frames) : 0.0, r.fenceMax, r.frames ? r.acquireMs / double(r.frames) : 0.0, r.acquireMax,
                             r.sooner ? std::format("; {} late game frames a refresh sooner", r.sooner).c_str() : "",
                             r.qLockMs / secs, r.qLockMax, r.qSubmitMs / secs, r.qSubmitMax, r.qPresentMs / secs, r.qPresentMax,
-                            (unsigned long long)r.qOwn, (unsigned long long)r.qReleases, r.qReleaseMs / secs, r.qReleaseMax,
+                            (unsigned long long)r.qOwn, (unsigned long long)r.qThreaded, double(s_pjFenceNs.exchange(0)) / 1e6 / secs,
+                            double(s_pjPresentNs.exchange(0)) / 1e6 / secs, double(s_pjPresentMaxNs.exchange(0)) / 1e6,
+                            (unsigned long long)r.qReleases, r.qReleaseMs / secs, r.qReleaseMax,
                             (unsigned long long)cp.submits, cp.lockMs / secs, cp.lockMaxMs, cp.submitMs / secs,
                             cp.submitMaxMs);
                         const int64_t keep = r.last;
@@ -1364,6 +1508,9 @@ namespace video
 
         void DestroySwapchain()
         {
+#ifdef __ANDROID__
+            DrainPresent();
+#endif
             {
                 s_swapchainUse.Retire();  // the waiter is off it after this, and stays off
                 std::lock_guard lock(s_timingMutex);
@@ -1390,6 +1537,7 @@ namespace video
         // there is no window yet (still in the background).
         bool RecreateSurface()
         {
+            DrainPresent();
             vkDeviceWaitIdle(s_device);
             if (s_surface)
                 vkDestroySurfaceKHR(s_instance, s_surface, nullptr);
@@ -1410,6 +1558,9 @@ namespace video
 
         bool CreateSwapchain()
         {
+#ifdef __ANDROID__
+            DrainPresent();  // (the old swapchain, given to the new one, is the present thread's too)
+#endif
 #ifdef __ANDROID__
             if (!s_surface || s_surfaceLost)
             {
@@ -6496,8 +6647,12 @@ void main()
             f.acquiredPending = false;
         }
         const bool acquireFence = AcquireFence();
-        VkResult acquire = vkAcquireNextImageKHR(s_device, s_swapchain, UINT64_MAX, f.imageAvailable,
-            acquireFence ? f.acquired : VK_NULL_HANDLE, &imageIndex);
+        VkResult acquire;
+        {
+            std::lock_guard swap(s_swapMutex);  // (the present thread's presents)
+            acquire = vkAcquireNextImageKHR(s_device, s_swapchain, UINT64_MAX, f.imageAvailable,
+                acquireFence ? f.acquired : VK_NULL_HANDLE, &imageIndex);
+        }
         f.acquiredPending = acquireFence && (acquire == VK_SUCCESS || acquire == VK_SUBOPTIMAL_KHR);
 #else
         VkResult acquire = vkAcquireNextImageKHR(s_device, s_swapchain, UINT64_MAX, f.imageAvailable, VK_NULL_HANDLE, &imageIndex);
@@ -7427,19 +7582,43 @@ void main()
 #ifdef __ANDROID__
         const int64_t qPresentFrom = NowNs();
         VkResult present;
-        if (ownQueue)
+        const bool threaded = ownQueue && PresentOnThread();
+        if (threaded)
         {
+            PresentJob j;
+            j.imageIndex = imageIndex;
+            j.fence = f.inFlight;
+            j.wait = s_renderDone[imageIndex];
+            j.swapchain = s_swapchain;
+            if (s_androidTiming)
+            {
+                j.timed = true;
+                j.timingId = androidTime.presentID;
+                j.desired = androidTime.desiredPresentTime;
+                j.timing = { id, s_swapchainGeneration, 0, frameBetween != 0.0f || frameMade == 2 || frameMade == 3 ? 0 : frameVblank, ready,
+                    frameBetween, frameDesired, frameRefresh, uint8_t(frameMade) };
+            }
+            HandOverPresent(j);
+            present = VkResult(s_pjResult.exchange(VK_SUCCESS, std::memory_order_relaxed));  // (an earlier present's)
+        }
+        else if (DrainPresent(); ownQueue)  // (one handed over before an alt turn goes first)
+        {
+            std::lock_guard swap(s_swapMutex);
             std::lock_guard lock(s_presentQueueMutex);
             present = vkQueuePresentKHR(s_presentQueue, &pi);
         }
         else
+        {
+            std::lock_guard swap(s_swapMutex);
             present = vkQueuePresentKHR(s_queue, &pi);
+        }
         {
             const double presentMs = double(NowNs() - qPresentFrom) / 1e6;
             Ritmo& r = s_ritmo;
             r.qPresentMs += presentMs;
             r.qPresentMax = std::max(r.qPresentMax, presentMs);
             r.qOwn += ownQueue;
+            r.qThreaded += threaded;
         }
 #else
         VkResult present = vkQueuePresentKHR(s_queue, &pi);
@@ -7461,7 +7640,9 @@ void main()
             s_timingCv.notify_one();
         }
 #ifdef __ANDROID__
-        if (s_androidTiming && (present == VK_SUCCESS || present == VK_SUBOPTIMAL_KHR))
+        if (s_androidTiming && threaded)
+            ReadAndroidTimings();
+        else if (s_androidTiming && (present == VK_SUCCESS || present == VK_SUBOPTIMAL_KHR))
         {
             {
                 std::lock_guard lock(s_timingMutex);
