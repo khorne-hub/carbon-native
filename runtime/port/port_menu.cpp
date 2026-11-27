@@ -667,7 +667,8 @@ namespace port
                               "defecto breve, y suma 8 ms de retraso. El HUD, los controles táctiles y los menús no se deforman; "
                               "solo se generan con el HUD del juego a la vista (en menús, películas, pausa y la cámara de espera se "
                               "recalculan). Solo a 120 Hz (a 90 se recalculan). Recalculados: el juego vuelve a dibujar la escena "
-                              "entera a mitad de camino: más nítido, pero cuesta casi un cuadro más cada uno.",
+                              "entera a mitad de camino: más nítido, pero cuesta casi un cuadro más cada uno; empiezan con el juego "
+                              "(si el juego arrancó a 60, desde el próximo arranque; hasta entonces, generados).",
                                 "How the picture between each two of the game's is made at 90/120. Generated: the game draws only its "
                                 "own pictures and each in-between one is built from the two around it, following the motion, without "
                                 "drawing the scene again: cheap, so a limited phone shows many more pictures a second. Thin things passing "
@@ -675,9 +676,43 @@ namespace port
                                 "HUD, the touch controls and the menus are never warped; they are made only with the game's HUD up "
                                 "(in menus, movies, the pause and the idle camera they are redrawn). 120 Hz only (at 90 they are "
                                 "redrawn). Redrawn: the game draws the whole scene again halfway: sharper, but each costs nearly one "
-                                "more frame.")))
+                                "more frame; they start with the game (if it started at 60, from the next start; generated ones until "
+                                "then).")))
                         P().frameGen = k == 0 ? 1 : 2;
                 }
+                // Steady frame rate (the MH ports'). Live (at 90/120 redrawn: from the next start).
+                if (P().fps == 60 || P().fps > 60)
+                    if (Toggle(L("Ritmo parejo", "Steady frame rate"), &P().steady,
+                            L("Cuando el teléfono no llega al FPS objetivo, el juego va a una mitad pareja en vez de ir y venir entre "
+                              "las dos: 30 parejos en vez de 40 a 55 con objetivo 60. Con 120 y cuadros intermedios generados, el juego "
+                              "baja a 30 parejos y se arman tres cuadros entre cada dos: se siguen viendo 120, parejos, pero tres de "
+                              "cada cuatro son generados. Con 120 recalculados (desde el próximo arranque): 60 parejos mientras no "
+                              "entren dos cuadros por paso. Cada tanto prueba el ritmo entero y lo mantiene si el teléfono llega. Más "
+                              "suave a la vista, menos cuadros del juego. Apagado de fábrica.",
+                                "When the phone can't hold the target FPS, the game runs at an even half instead of swinging between "
+                                "the two: an even 30 rather than 40 to 55 on a 60 target. At 120 with generated in-between pictures, the "
+                                "game drops to an even 30 and three pictures are made between each two: still 120 shown, evenly, but "
+                                "three in four of them are made. At 120 redrawn (from the next start): an even 60 while two pictures a "
+                                "step don't fit. Now and then it tries the full rate again and keeps it when the phone holds it. Smoother "
+                                "to the eye, fewer of the game's frames. Off by default.")))
+                        fps::Apply();
+                // 30 (or Auto, at 30 when it drops): a picture made between each two of the game's, 60 shown (the MH
+                // ports' "Frame generation"; video/frame_gen.h). Live.
+                if (P().fps == 30 || P().fps < 0)
+                    Toggle(L("Generación de cuadros", "Frame generation"), &P().frameGen30,
+                        L("Duplica los cuadros que ves cuando el juego va a 30: entre cada dos del juego se arma uno siguiendo el "
+                          "movimiento, así 30 se ven como 60. Solo con el juego a 30 en una pantalla de 60 Hz (FPS objetivo 30, o "
+                          "Auto cuando baja a 30) y con el HUD de la carrera a la vista (no en los menús, películas ni la pausa). "
+                          "Suma un poco de retraso (un refresco de la pantalla), en lo que pasa muy rápido pueden verse defectos "
+                          "breves en los bordes, y cuesta trabajo de GPU: si con ella el juego no llega a sus 30 por unos segundos "
+                          "(un teléfono justo), se pausa sola y lo vuelve a intentar más tarde. El HUD, los controles y los menús "
+                          "nunca se deforman. Apagada de fábrica.",
+                            "Doubles the frames you see when the game runs at 30: a picture is made between each two of the game's, "
+                            "following the motion, so 30 looks like 60. Only with the game at 30 on a 60 Hz screen (Target FPS 30, or "
+                            "Auto when it drops to 30) and with the race HUD up (not in menus, movies or the pause). It adds a little "
+                            "delay (one refresh of the screen), very fast movement can show brief flaws at the edges, and it costs GPU "
+                            "work: if the game can't hold its 30 with it for a few seconds (a phone that is just enough), it pauses "
+                            "itself and tries again later. The HUD, the controls and the menus are never warped. Off by default."));
             }
             SbRow(Id::VSync);
 
