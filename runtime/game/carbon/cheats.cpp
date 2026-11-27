@@ -131,8 +131,9 @@ namespace
                 fprintf(stderr, "[cheats] Castrol cash: no career to give it to now\n");
                 break;
             }
-            const uint32_t fn = PPC_LOAD_U32(PPC_LOAD_U32(sink) + 32);
-            PPCFunc* call = g_memory.FindFunction(fn);
+            const uint32_t vtable = PPC_LOAD_U32(sink);
+            const uint32_t fn = vtable >= PPC_IMAGE_BASE && vtable < PPC_IMAGE_BASE + PPC_IMAGE_SIZE ? PPC_LOAD_U32(vtable + 32) : 0;
+            PPCFunc* call = fn >= PPC_CODE_BASE && fn < PPC_CODE_BASE + PPC_CODE_SIZE ? g_memory.FindFunction(fn) : nullptr;
             if (!call)
             {
                 fprintf(stderr, "[cheats] Castrol cash: the event's function %08X isn't the game's\n", fn);
