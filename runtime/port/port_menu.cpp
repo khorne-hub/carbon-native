@@ -54,7 +54,7 @@ namespace port
 
         // Changes wait for SAVE: the menu applies them at once (to see them: opacity, 3D resolution, brightness),
         // but writes nothing; CLOSE (or Back) with changes asks; Discard puts back what was saved.
-        enum class After { Close, ImportPage, Editor };
+        enum class After { Close, ImportPage, Editor, HudEditor };
         struct Saved
         {
             bool valid = false;
@@ -242,6 +242,10 @@ namespace port
             case After::Editor:
                 CloseNow();
                 touch::BeginEdit();
+                break;
+            case After::HudEditor:
+                CloseNow();
+                touch::BeginEditHud();
                 break;
             }
         }
@@ -540,6 +544,18 @@ namespace port
             }
         }
 
+        // The editor straight on its layer of the game's HUD (the owner asked where the HUD is customized: it was the
+        // third layer of Edit controls). In Touch beside Edit controls, and in Graphics with the picture's shape.
+        void HudEditorRow()
+        {
+            if (ActionRow(L("Personalizar el HUD del juego", "Customize the game's HUD"), L("Abrir", "Open"),
+                    L("Mover, agrandar u ocultar el minimapa, el tacómetro y las demás partes del HUD, para cada forma de pantalla. "
+                      "Se ve en una carrera o en la ciudad.",
+                      "Move, resize or hide the minimap, the tachometer and the HUD's other parts, for each screen shape. It shows "
+                      "in a race or in the city.")))
+                Leave(After::HudEditor);
+        }
+
         void TabGraphics()
         {
             Section(L("IMAGEN", "PICTURE"));
@@ -587,6 +603,7 @@ namespace port
             SbRow(Id::Sharpening);
             SbRow(Id::AntiAliasing);
             SbRow(Id::AspectRatio);
+            HudEditorRow();
 
             Section(L("PRESENTACIÓN", "PRESENTATION"));
             {
@@ -761,10 +778,11 @@ namespace port
                 P().gameMotionBlur = std::clamp(P().gameMotionBlur, 0, 1);
                 static const char* world[] = { "Muy bajo", "Bajo", "Medio", "Original" };
                 static const char* worldEn[] = { "Very low", "Low", "Medium", "Original" };
-                static const char* carRefl[] = { "Mínimos", "Bajos", "Medios", "Originales" };
-                static const char* carReflEn[] = { "Minimal", "Low", "Medium", "Original" };
+                // (The cars' reflections: Off is -1, the list's first; Prefs::gameCarReflections.)
+                static const char* carRefl[] = { "Apagados", "Mínimos", "Bajos", "Medios", "Originales" };
+                static const char* carReflEn[] = { "Off", "Minimal", "Low", "Medium", "Original" };
                 P().gameWorldDetail = std::clamp(P().gameWorldDetail, 0, 3);
-                P().gameCarReflections = std::clamp(P().gameCarReflections, 0, 3);
+                P().gameCarReflections = std::clamp(P().gameCarReflections, -1, 3);
                 Choice(L("Detalle del mundo", "World detail"), &P().gameWorldDetail, es ? world : worldEn, 4,
                     L("Lo chico o lejano de la ciudad (postes, carteles, autos a lo lejos) deja de dibujarse antes: el juego dibuja "
                       "menos objetos por cuadro. Original: como en la consola. Bajo es casi igual a la vista y alivia mucho a "
@@ -772,13 +790,18 @@ namespace port
                       "Small or far things in the city (posts, signs, far cars) stop being drawn sooner: the game draws fewer "
                       "objects a frame. Original: as on the console. Low looks almost the same and helps weak phones a lot. "
                       "Applies at once."));
-                Choice(L("Reflejos de los autos", "Car reflections"), &P().gameCarReflections, es ? carRefl : carReflEn, 4,
-                    L("Cuántas caras del cubo de reflejos de los autos dibuja el juego por cuadro: Originales las 6 (o 3, "
-                      "como la consola: ver abajo), Medios 2, Bajos 1, Mínimos 1 cada 2 cuadros. Las demás guardan su última "
-                      "imagen: los reflejos se actualizan más despacio, casi no se nota. Se aplica al instante.",
-                      "How many faces of the cars' reflection cube the game draws a frame: Original all 6 (or 3, as on the "
-                      "console: see below), Medium 2, Low 1, Minimal 1 every 2 frames. The others keep their last picture: "
-                      "reflections update more slowly, hardly noticeable. Applies at once."));
+                int carReflIndex = P().gameCarReflections + 1;
+                if (Choice(L("Reflejos de los autos", "Car reflections"), &carReflIndex, es ? carRefl : carReflEn, 5,
+                        L("Cuántas caras del cubo de reflejos de los autos dibuja el juego por cuadro: Originales las 6 (o 3, "
+                          "como la consola: ver abajo), Medios 2, Bajos 1, Mínimos 1 cada 2 cuadros. Las demás guardan su última "
+                          "imagen: los reflejos se actualizan más despacio, casi no se nota. Apagados: el cubo deja de dibujarse y "
+                          "queda de un color fijo, para teléfonos muy chicos; la pintura pierde el reflejo que se mueve. Se "
+                          "aplica al instante.",
+                          "How many faces of the cars' reflection cube the game draws a frame: Original all 6 (or 3, as on the "
+                          "console: see below), Medium 2, Low 1, Minimal 1 every 2 frames. The others keep their last picture: "
+                          "reflections update more slowly, hardly noticeable. Off: the cube is no longer drawn and stays one "
+                          "plain colour, for very small phones; the paint loses its moving reflection. Applies at once.")))
+                    P().gameCarReflections = carReflIndex - 1;
                 {
                     int console = P().gameCarReflectionsConsole ? 1 : 0;
                     ImGui::BeginDisabled(P().gameCarReflections != 3);
@@ -902,7 +925,9 @@ namespace port
         void TabTouch()
         {
             Section(L("CONTROLES EN PANTALLA", "ON-SCREEN CONTROLS"));
-            Toggle(L("Controles táctiles", "Touch controls"), &P().touch, L("Dirección, pedales y botones sobre el juego.", "Steering, pedals and buttons over the game."));
+            Toggle(L("Controles táctiles", "Touch controls"), &P().touch,
+                L("Dirección, pedales y botones sobre el juego. Apagados queda solo la tuerca, que abre este menú (mantenela apretada: el editor).",
+                  "Steering, pedals and buttons over the game. Off, only the gear stays, which opens this menu (hold it: the editor)."));
             Toggle(L("Controles estilo mando", "Controller-style controls"), &P().padStyle,
                 L("En los menús, cruceta y A/B/X/Y en pantalla. Apagado: tocá para elegir, deslizá para moverte, dos dedos para cambiar de pestaña.",
                   "In the menus, a D-pad and A/B/X/Y on screen. Off: tap to choose, slide to move, two fingers to change tabs."));
@@ -936,10 +961,12 @@ namespace port
             Slider(L("Opacidad", "Opacity"), &P().opacity, 0.1f, 1.0f, 0.05f, "%.2f", nullptr);
             Toggle(L("Vibrar al tocar", "Vibrate on touch"), &P().haptics, nullptr);
             Toggle(L("Ocultar con mando", "Hide with a controller"), &P().hideWithPad,
-                L("Se esconden mientras usás un mando; vuelven al tocar la pantalla.", "Hidden while a controller is used; back on a touch."));
+                L("Se esconden mientras usás un mando (queda la tuerca, más tenue); vuelven al tocar la pantalla.",
+                  "Hidden while a controller is used (the gear stays, fainter); back on a touch."));
             if (ActionRow(L("Editar controles", "Edit controls"), L("Abrir editor", "Open editor"),
                     L("Mover, agrandar, cambiar la opacidad, ocultar, perfiles, exportar e importar.", "Move, resize, fade, hide, profiles, export and import.")))
                 Leave(After::Editor);
+            HudEditorRow();
             Section(L("INCLINACIÓN (GIROSCOPIO)", "TILT (MOTION)"));
             const bool tilt = touch::TiltAvailable();
             ImGui::BeginDisabled(!tilt);

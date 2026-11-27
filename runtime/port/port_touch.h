@@ -11,11 +11,16 @@
 // on its own): tap to choose (A), slide to move (the D-pad), two fingers
 // sideways for tabs (LB / RB), BACK, and MORE for X / Y / LB / RB / LT / RT /
 // START; or, with Touch > Controller-style controls, a D-pad and A/B/X/Y.
+// The gear, in the top row by PAUSE, in the race and the menus: a clean tap opens
+// our menu (as Android's Back), held on it opens this editor; with the controls
+// hidden (a controller, Touch off) it stays alone, fainter, as in our Monster
+// Hunter ports. The editor also moves and sizes the FPS counter.
 // Each control can be moved, scaled, faded, hidden and saved in profiles. The
 // touch state is merged into player 1's pad by hid/input.cpp (MergeTouch), as
 // the keyboard's is.
 #pragma once
 #include <SDL3/SDL_events.h>
+#include <imgui.h>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -31,8 +36,10 @@ namespace port::touch
     // Off: fingers aren't taken and nothing is drawn (the missing-game screen),
     // the editor aside. On by default.
     void SetActive(bool on);
-    // The editor (Settings > Touch > Edit layout, or the missing-game screen).
+    // The editor (Settings > Touch > Edit layout, the missing-game screen, a long press on the gear).
     void BeginEdit();
+    // The editor on its layer of the game's HUD (Settings > Customize the game's HUD).
+    void BeginEditHud();
     void EndEdit();  // saves the profile
     void CancelEdit();  // the layout and profile as the editor opened, nothing written
     void EditorBack();  // Back in the editor: the question closes; else with changes it asks, without them it cancels
@@ -71,4 +78,7 @@ namespace port::touch
     // The editor moved a part of the game's HUD just now: the game, frozen under the editor, runs 50 ms of every
     // 100 for a moment so it draws its HUD where it now goes (as our Monster Hunter ports' editor does).
     bool HudPreviewRuns();
+    // The FPS counter's plate (theme::DrawPerfHud): its top left corner, in pixels, and its size (1: as it comes). The
+    // editor moves and sizes it as a control, kept in the profile; not moved, its own place at the top left.
+    void CounterPlace(ImVec2& corner, float& scale);
 }

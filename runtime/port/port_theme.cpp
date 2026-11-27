@@ -4,6 +4,8 @@
 #include "port_theme.h"
 #include "port_jni.h"
 #include "port_settings.h"
+#include "port_adpf.h"
+#include "port_touch.h"
 
 #include <SDL3/SDL.h>
 #include <imgui_internal.h>
@@ -107,13 +109,28 @@ namespace port::theme
             return p.far <= Slop() && !p.axis && !p.caught && !p.scrolled && p.fingers <= 1;
         }
 
-        // An item held down by the pointer that can still be a tap, or by a controller (its press flash, its light).
-        bool Held(bool active) { return active && (!Track().on || Clean()); }
-        // Lit: focused, held as above, or under a mouse (a finger has no hover: the row it scrolled by and let go
-        // over isn't lit).
+        bool Finger();
+        // An item held down by a mouse that can still be a click, or by a controller (its press flash, its light). A
+        // finger's holds nothing lit (Finger).
+        bool Held(bool active) { return active && (!Track().on || (Clean() && !Track().touch)); }
+        // Focused, and lit for it: by a controller or the keys, not by a finger (ImGui focuses what a finger presses,
+        // so the row a slide set off on lit up as the list scrolled).
+        bool Lit(bool focused) { return focused && !Finger(); }
+        // Lit: focused as above, held as above, or under a mouse (a finger has no hover: the row it scrolled by and let
+        // go over isn't lit).
         bool Hot(bool hovered, bool focused, bool active)
         {
-            return focused || Held(active) || (hovered && ImGui::GetIO().MouseSource != ImGuiMouseSource_TouchScreen);
+            return Lit(focused) || Held(active) || (hovered && ImGui::GetIO().MouseSource != ImGuiMouseSource_TouchScreen);
+        }
+        // A finger's clean tap on a control acted: the control and its row light up and fade (the only light a finger
+        // gives), as a controller's press flashes.
+        void Flash(ImGuiID id, bool acted)
+        {
+            if (acted && Finger())
+            {
+                Kick(id);
+                Kick(id + 1);
+            }
         }
 
         // The touch log: what a press did to a control, and why.
@@ -179,7 +196,9 @@ namespace port::theme
 
         void NoteHelp(const char* help)
         {
-            if (help && Hot(ImGui::IsItemHovered(), ImGui::IsItemFocused(), ImGui::IsItemActive()))
+            // (A finger's: the row it tapped, its name or its control, once it has let go; not one a slide set off on.)
+            const bool picked = ImGui::IsItemFocused() && (!Finger() || !Track().on);
+            if (help && (picked || Hot(ImGui::IsItemHovered(), false, ImGui::IsItemActive())))
                 s_help = help;
         }
 
@@ -266,8 +285,9 @@ namespace port::theme
             const ImVec2 ca(va.x - 6 * s, a.y), cb = b;
             const bool clicked = TappedOn(ImGui::InvisibleButton("##c", ImVec2(w, h)), label, ca, cb);
             const ImGuiID id = ImGui::GetItemID();
+            Flash(id, clicked);
             const bool onCtl = Held(ImGui::IsItemActive()) && PressOnControl(ca, cb);
-            const bool focused = ImGui::IsItemFocused(), hot = focused || onCtl || Hot(ImGui::IsItemHovered(), false, false);
+            const bool focused = ImGui::IsItemFocused(), hot = Lit(focused) || onCtl || Hot(ImGui::IsItemHovered(), false, false);
             const bool off = Disabled();
             NoteHelp(help);
             ImGui::PopID();
@@ -378,6 +398,41 @@ namespace port::theme
                 s_lastPointer = now;
         }
         return s_lastPad > s_lastPointer;
+    }
+
+    namespace
+    {
+        // A finger drives the menu: its last press was a touch, and no controller has been used since. Then nothing
+        // lights as a finger lands, holds or slides (the owner's call, 2026-11-27: a slide to scroll lit the rows' and
+        // the controls' edges in turquoise, as if it were touching options); only a clean tap that acts (Flash).
+        bool Finger()
+        {
+            // (A key that moves the focus since the finger's press - a handheld's D-pad can come as the arrow keys,
+            // not as a pad's: PadNav - is the focus's light again.)
+            static double keyAt = -1.0;
+            static int keyFrame = -1;
+            if (keyFrame != ImGui::GetFrameCount())
+            {
+                keyFrame = ImGui::GetFrameCount();
+                for (const ImGuiKey k : { ImGuiKey_UpArrow, ImGuiKey_DownArrow, ImGuiKey_LeftArrow, ImGuiKey_RightArrow, ImGuiKey_Enter,
+                         ImGuiKey_KeypadEnter, ImGuiKey_Space, ImGuiKey_Tab })
+                    if (ImGui::IsKeyDown(k))
+                        keyAt = ImGui::GetTime();
+            }
+            const Press& p = Track();
+            const bool finger = p.touch && !PadNav() && keyAt < p.at;
+            if (finger)
+            {
+                // ImGui's own nav cursor (ui.cpp keeps it always on for controllers): a turquoise frame round the
+                // item a finger pressed, and round the whole list once a slide had scrolled it (its focus dropped:
+                // DropScrolledFocus). Hidden while a finger drives; back two frames after the last call (our menu
+                // closed, a controller used).
+                ImGuiContext& g = *GImGui;
+                g.NavCursorVisible = false;
+                g.NavCursorHideFrames = 2;
+            }
+            return finger;
+        }
     }
 
     void Background(ImDrawList* d, ImVec2 a, ImVec2 b)
@@ -714,6 +769,7 @@ namespace port::theme
         ImGui::BeginDisabled(!enabled);
         const bool pressed = Tapped(ImGui::InvisibleButton("##b", size), label);
         const ImGuiID id = ImGui::GetItemID();
+        Flash(id, pressed);
         const bool active = Held(ImGui::IsItemActive());
         const bool hot = Hot(ImGui::IsItemHovered(), ImGui::IsItemFocused(), ImGui::IsItemActive());
         ImGui::EndDisabled();
@@ -786,6 +842,8 @@ namespace port::theme
         ImGui::PushID(label);
         const bool pressed = Tapped(ImGui::InvisibleButton("##t", size), label);
         const ImGuiID id = ImGui::GetItemID();
+        if (pressed && Finger())
+            Kick(id + 1);  // (its light: id + 1; id is its "on")
         const bool hot = Hot(ImGui::IsItemHovered(), ImGui::IsItemFocused(), ImGui::IsItemActive());
         ImGui::PopID();
         const ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
@@ -848,8 +906,9 @@ namespace port::theme
         const ImVec2 ca(pa.x - 12 * s, a.y), cb(a.x + w, a.y + h);
         bool changed = TappedOn(ImGui::InvisibleButton("##s", ImVec2(w, h)), label, ca, cb);
         const ImGuiID id = ImGui::GetItemID();
+        Flash(id, changed);
         const bool onCtl = Held(ImGui::IsItemActive()) && PressOnControl(ca, cb);
-        const bool focused = ImGui::IsItemFocused(), hot = focused || onCtl || Hot(ImGui::IsItemHovered(), false, false);
+        const bool focused = ImGui::IsItemFocused(), hot = Lit(focused) || onCtl || Hot(ImGui::IsItemHovered(), false, false);
         const bool off = Disabled();
         NoteHelp(help);
         ImGui::PopID();
@@ -905,7 +964,7 @@ namespace port::theme
         const ImGuiID id = ImGui::GetItemID();
         const bool activated = ImGui::IsItemActivated();
         const bool focused = ImGui::IsItemFocused(), active = ImGui::IsItemActive();
-        const bool hot = focused || (Held(active) && PressOnControl(ca, cb)) || Hot(ImGui::IsItemHovered(), false, false);
+        bool hot = Lit(focused) || (Held(active) && PressOnControl(ca, cb)) || Hot(ImGui::IsItemHovered(), false, false);
         const bool off = Disabled();
         NoteHelp(help);
         ImGui::PopID();
@@ -933,6 +992,10 @@ namespace port::theme
         }
         if (*value != old && !sliding && io.MouseReleased[0])
             fprintf(stderr, "[menu]   %.*s: %g -> %g (a tap on its bar)\n", int(strcspn(label, "#")), label, old, *value);
+        // (A finger lights it while it moves the value sideways on the bar, and as a tap on the bar sets it.)
+        hot = hot || sliding;
+        if (tapped && onBar && io.MouseReleased[0] && Finger())
+            Kick(id);
         if (ImGui::IsItemDeactivated() && !tapped && *value != st->GetFloat(id + 7, *value))
             fprintf(stderr, "[menu]   %.*s: %g -> %g (slid)\n", int(strcspn(label, "#")), label, st->GetFloat(id + 7, *value), *value);
         if (focused && NavLeft())
@@ -988,8 +1051,9 @@ namespace port::theme
         const ImVec2 ca(pa.x - 6 * s, a.y), cb = b;
         const bool pressed = TappedOn(ImGui::InvisibleButton("##a", ImVec2(w, h)), label, ca, cb);
         const ImGuiID id = ImGui::GetItemID();
+        Flash(id, pressed);
         const bool onCtl = Held(ImGui::IsItemActive()) && PressOnControl(ca, cb);
-        const bool hot = ImGui::IsItemFocused() || onCtl || Hot(ImGui::IsItemHovered(), false, false);
+        const bool hot = Lit(ImGui::IsItemFocused()) || onCtl || Hot(ImGui::IsItemHovered(), false, false);
         const bool off = Disabled();
         NoteHelp(help);
         ImGui::PopID();
@@ -1228,23 +1292,30 @@ namespace port::theme
 
     void DrawPerfHud(const float* frameMs, int count, float averageMs, float worstMs, float cpuMs, float gpuMs, float draws)
     {
-        const float s = S();
-        const ImGuiViewport* vp = ImGui::GetMainViewport();
+        // Where the controls' editor put it and its size there (touch::CounterPlace; as it comes: the top left, 1).
+        ImVec2 a;
+        float k = 1.0f;
+        touch::CounterPlace(a, k);
+        k = std::clamp(k, 0.3f, 3.0f);
+        const float s = S() * k;
         ImDrawList* d = ImGui::GetForegroundDrawList();
-        const ImVec2 a(vp->WorkPos.x + 14 * s, vp->WorkPos.y + 10 * s), b(a.x + 236 * s, a.y + 96 * s);
+        const ImVec2 b(a.x + kPerfHudW * s, a.y + kPerfHudH * s);
         Plate(d, a, b, 9 * s, false, 0.82f);
         const float fps = averageMs > 0 ? 1000.0f / averageMs : 0.0f;
         const ImU32 col = fps >= 55.0f ? NEON : fps >= 28.0f ? AMBER : WARM;
         char buf[64];
         snprintf(buf, sizeof(buf), "%.0f", fps);
-        Hud(d, ImVec2(a.x + 12 * s, a.y + 6 * s), 34, col, buf, col == NEON ? 0.8f : 0.0f, 0.02f);
-        const float nx = a.x + 18 * s + HudExtent(34, buf, 0.02f).x;
-        Hud(d, ImVec2(nx, a.y + 10 * s), 13, col, "FPS", 0.0f, 0.15f);
+        Hud(d, ImVec2(a.x + 12 * s, a.y + 6 * s), 34 * k, col, buf, col == NEON ? 0.8f : 0.0f, 0.02f);
+        const float nx = a.x + 18 * s + HudExtent(34 * k, buf, 0.02f).x;
+        Hud(d, ImVec2(nx, a.y + 10 * s), 13 * k, col, "FPS", 0.0f, 0.15f);
         snprintf(buf, sizeof(buf), "%.1f ms", averageMs);
-        Hud(d, ImVec2(nx, a.y + 26 * s), 13, TEXT, buf, 0.0f, 0.06f);
+        Hud(d, ImVec2(nx, a.y + 26 * s), 13 * k, TEXT, buf, 0.0f, 0.06f);
         snprintf(buf, sizeof(buf), "%s %.1f", L("PEOR", "WORST"), worstMs);
-        Hud(d, ImVec2(a.x + 150 * s, a.y + 10 * s), 12, TEXT_DIM, buf, 0.0f, 0.08f);
-        // The battery's temperature, read every 2 s (a JNI call): warm from 42 C.
+        Hud(d, ImVec2(a.x + 150 * s, a.y + 10 * s), 12 * k, TEXT_DIM, buf, 0.0f, 0.08f);
+        // The phone's heat, as our MH ports' counter shows it: the battery's temperature (read every 2 s, a JNI call)
+        // and Android's thermal status in a word (port_adpf's, read by its thread every 2 s; nothing when unknown).
+        // Amber from 42 C, light or the headroom at 0.85; warm from 45 C, moderate or the headroom at 1 (the phone
+        // slows itself down).
         static float tempC = -1.0f;
         static double tempAt = -10.0;
         if (ImGui::GetTime() - tempAt > 2.0)
@@ -1252,15 +1323,33 @@ namespace port::theme
             tempAt = ImGui::GetTime();
             tempC = jni::BatteryTemperature();
         }
-        if (tempC > 0.0f)
         {
-            snprintf(buf, sizeof(buf), "%.1f\xC2\xB0" "C", tempC);
-            Hud(d, ImVec2(a.x + 176 * s, a.y + 78 * s), 12, tempC >= 42.0f ? WARM : TEXT_DIM, buf, 0.0f, 0.06f);
+            const int st = adpf::ThermalStatus();
+            const float room = adpf::ThermalHeadroom();
+            const bool hot = st >= 2 || room >= 1.0f || tempC >= 45.0f, warm = st == 1 || room >= 0.85f || tempC >= 42.0f;
+            float x = a.x + 12 * s;
+            const float y = a.y + 94 * s;
+            if (tempC > 0.0f)
+            {
+                snprintf(buf, sizeof(buf), "%.1f\xC2\xB0" "C", tempC);
+                Hud(d, ImVec2(x, y), 12 * k, hot ? WARM : warm ? AMBER : TEXT, buf, 0.0f, 0.06f);
+                x += HudExtent(12 * k, buf, 0.06f).x + 12 * s;
+            }
+            if (st >= 0 && st <= 6)
+            {
+                static const char* const kStatusEs[7] = { "NORMAL", "LEVE", "MODERADO", "GRAVE", "CR\xC3\x8DTICO", "EMERGENCIA", "APAGANDO" };
+                static const char* const kStatusEn[7] = { "NORMAL", "LIGHT", "MODERATE", "SEVERE", "CRITICAL", "EMERGENCY", "SHUTDOWN" };
+                const char* label = L("T\xC3\x89RMICO", "THERMAL");
+                Hud(d, ImVec2(x, y), 12 * k, TEXT_DIM, label, 0.0f, 0.08f);
+                x += HudExtent(12 * k, label, 0.08f).x + 5 * s;
+                Hud(d, ImVec2(x, y), 12 * k, st >= 2 ? WARM : st == 1 ? AMBER : TEXT_DIM, P().lang == Lang::Es ? kStatusEs[st] : kStatusEn[st],
+                    st >= 1 ? 0.4f : 0.0f, 0.08f);
+            }
         }
         snprintf(buf, sizeof(buf), "CPU %.1f  GPU %.1f", cpuMs, gpuMs);
-        Hud(d, ImVec2(a.x + 12 * s, a.y + 78 * s), 12, TEXT_DIM, buf, 0.0f, 0.06f);
+        Hud(d, ImVec2(a.x + 12 * s, a.y + 78 * s), 12 * k, TEXT_DIM, buf, 0.0f, 0.06f);
         snprintf(buf, sizeof(buf), "%.0f %s", draws, L("DRAWS", "DRAWS"));
-        Hud(d, ImVec2(a.x + 150 * s, a.y + 26 * s), 12, TEXT_DIM, buf, 0.0f, 0.06f);
+        Hud(d, ImVec2(a.x + 150 * s, a.y + 26 * s), 12 * k, TEXT_DIM, buf, 0.0f, 0.06f);
         // The last frames as bars, 16.7 ms marked.
         const ImVec2 ga(a.x + 12 * s, a.y + 46 * s), gb(b.x - 12 * s, a.y + 74 * s);
         d->AddRectFilled(ga, gb, Alpha(WELL, 0.8f));
