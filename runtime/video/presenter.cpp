@@ -683,13 +683,46 @@ namespace video
             uint64_t late[4] = {}, count[4] = {};
             double fenceMs = 0, acquireMs = 0, fenceMax = 0, acquireMax = 0;
             uint64_t frames = 0;
+            uint64_t sooner = 0;  // NFSC_LATE_SOONER: game frames a vblank or more after the last shown a refresh sooner
         } s_ritmo;
+        int64_t s_heldLastAt = 0;  // the last held game frame's present time (NFSC_LATE_SOONER)
 #endif
 
         int64_t NowNs()
         {
             return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         }
+#ifdef __ANDROID__
+        // NFSC_LATE_SOONER=1 (or alt:<s>, on and off in turns): held at a multiple of 60 Hz (60 on a 120 Hz panel),
+        // a game frame that comes a whole vblank or more after the last one shown (the game a vblank late: until
+        // now held a whole vblank more, 33 ms at 60) goes a refresh sooner, where the display's deadline lets it:
+        // 25 ms at 120 Hz. Its world is mostly a step after the last one's (game/whole_vblanks.h gives a late frame
+        // one vblank while game time is within kSlack of the vblanks), so the sooner refresh is nearer its time.
+        bool LateSooner()
+        {
+            static double alt = 0.0;
+            static const bool on = [] {
+                const char* v = std::getenv("NFSC_LATE_SOONER");
+                if (v && std::strncmp(v, "alt:", 4) == 0)
+                {
+                    alt = std::max(2.0, std::atof(v + 4));
+                    return true;
+                }
+                return v && v[0] == '1';
+            }();
+            if (alt <= 0.0)
+                return on;
+            static const int64_t start = NowNs();
+            static int last = -1;
+            const bool now = int64_t(double(NowNs() - start) / (alt * 1e9)) % 2 == 0;
+            if (int(now) != last)
+            {
+                last = int(now);
+                fprintf(stderr, "[ritmo] late game frames a refresh sooner: %s (NFSC_LATE_SOONER alt)\n", now ? "on" : "off");
+            }
+            return now;
+        }
+#endif
 
 #if defined(__APPLE__) && !TARGET_OS_IOS
         // Metal's host time is mach_absolute_time's (CLOCK_UPTIME_RAW); the
@@ -1043,9 +1076,10 @@ namespace video
                                 kinds += std::format("; {} {}: margin p10/50/90 {:.1f}/{:.1f}/{:.1f} ms, {} late", names[k], r.count[k],
                                     pct(r.margin[k], 0.1), pct(r.margin[k], 0.5), pct(r.margin[k], 0.9), r.late[k]);
                         fprintf(stderr, "[ritmo] %.1f s: %zu presents on screen %.2f ms on average (median %.2f), worst 1%% %.2f ms, 0.1%% %.2f ms%s; "
-                                        "main thread a frame: slot wait %.2f ms (max %.1f), image wait %.2f ms (max %.1f)\n",
+                                        "main thread a frame: slot wait %.2f ms (max %.1f), image wait %.2f ms (max %.1f)%s\n",
                             double(onScreen - r.first) / 1e9, r.shownMs.size(), mean, p50, p99, p999, kinds.c_str(),
-                            r.frames ? r.fenceMs / double(r.frames) : 0.0, r.fenceMax, r.frames ? r.acquireMs / double(r.frames) : 0.0, r.acquireMax);
+                            r.frames ? r.fenceMs / double(r.frames) : 0.0, r.fenceMax, r.frames ? r.acquireMs / double(r.frames) : 0.0, r.acquireMax,
+                            r.sooner ? std::format("; {} late game frames a refresh sooner", r.sooner).c_str() : "");
                         const int64_t keep = r.last;
                         r = {};
                         r.first = r.last = keep;
@@ -6977,6 +7011,22 @@ void main()
         // (No hold of more than 100 ms: three vblanks are the most it gives.)
         int64_t at = frameVblank ? GuestVblank().PresentAt(frameVblank, frameBetween != 0.0f ? frameBetween : frameShift) : 0;
 #ifdef __ANDROID__
+        // NFSC_LATE_SOONER (LateSooner): a held game frame a whole vblank or more after the last one shown, a refresh
+        // sooner (the display's deadline below can still move it back).
+        const bool heldGame = at > 0 && frameBetween == 0.0f && frameMade == 0 && GuestVblank().HoldMultiple() >= 2;
+        if (heldGame && s_heldLastAt && LateSooner())
+        {
+            const int multiple = GuestVblank().HoldMultiple();
+            const double refresh = GuestVblank().RefreshNs();
+            const int64_t gap = std::llround(double(at - s_heldLastAt) / refresh);
+            if (gap >= 2 * multiple && gap <= 4 * multiple)
+            {
+                at -= int64_t(std::llround(refresh));
+                s_ritmo.sooner++;
+            }
+        }
+#endif
+#ifdef __ANDROID__
         // Android: a real picture's target no sooner than the compositor can
         // show it (presented now, plus the display's presentation deadline
         // and a millisecond): else it and the step's in-between picture were
@@ -6997,6 +7047,8 @@ void main()
                 s_androidShifted++;
             }
         }
+        if (heldGame)
+            s_heldLastAt = at;
 #endif
 #ifdef __ANDROID__
         // Fill pictures and a pair's own made picture after them: the times their pair was given (FrameGenDecide).
