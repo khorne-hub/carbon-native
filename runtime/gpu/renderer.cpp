@@ -1144,7 +1144,9 @@ namespace gpu::renderer
         uint32_t s_packSteps = kPackSteps;           // steps used in the block at s_packBase (kPackSteps: full)
         uint64_t s_packSubmission = 0;               // the submission whose slot holds it
         uint64_t s_packUploads = 0, s_packBlocks = 0, s_packFull = 0;
-        const int s_constPack = [] { const char* v = std::getenv("NFSC_CONST_PACK"); return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0; }();
+        // By default with ARM's driver (Mali: measured on the Moto g06 and the Anbernic, set at Initialize); elsewhere
+        // only by NFSC_CONST_PACK until measured there.
+        int s_constPack = [] { const char* v = std::getenv("NFSC_CONST_PACK"); return !v ? -1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0; }();
         VkCommandBuffer s_cmd = VK_NULL_HANDLE;
         bool s_recording = false;
         std::chrono::steady_clock::time_point s_recordStart;
@@ -13174,6 +13176,11 @@ void main()
             {
                 const char* v = std::getenv("NFSMW_SERIAL_PIPELINES");
                 s_serialPipelines = v ? v[0] == '1' : DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY;
+                if (s_constPack < 0)
+                    s_constPack = DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY ? 1 : 0;
+                if (s_constPack)
+                    fprintf(stderr, "[renderer] constant uploads packed four to a 12 KB block of the ring%s (NFSC_CONST_PACK=0: 9 KB each)\n",
+                        s_constPack == 2 ? " in odd 120-frame windows" : "");
                 const char* defer = std::getenv("NFSMW_DEFER_CMD");
                 s_deferAlt = defer && std::strcmp(defer, "alt") == 0;
                 s_deferCmd = defer ? defer[0] == '1' || s_deferAlt : DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY;
