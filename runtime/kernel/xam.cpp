@@ -471,6 +471,8 @@ static void ScanSavedContent()
     scanned = true;
 #ifdef __ANDROID__
     ImportSaves();
+    if (std::getenv("NFSC_SAVE_DIR"))
+        fprintf(stderr, "[xam] the saves are in the save folder chosen: %s\n", GetSavePath(true).c_str());
 #endif
     std::error_code ec;
     for (const auto& entry : std::filesystem::directory_iterator(GetSavePath(true), ec))

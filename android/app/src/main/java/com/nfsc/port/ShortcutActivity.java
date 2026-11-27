@@ -57,7 +57,8 @@ public class ShortcutActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
-        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        // (the keyboard only when the name is touched: not when the screen comes back from the picker or the home screen)
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE | WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
         boolean es = SaveStore.es(this);
         page = new Page(this, es ? "Acceso directo" : "Home screen shortcut",
                 es ? "NFS Carbon para Android · con tu imagen y tu nombre" : "NFS Carbon for Android · with your picture and your name");
@@ -219,6 +220,7 @@ public class ShortcutActivity extends Activity {
                 page.say(page.L("Tu pantalla de inicio no lo aceptó.", "Your home screen didn't accept it."), true);
             }
             NfscActivity.jlog("shortcut: " + (placed ? "updated" : "asked to place") + " \"" + label + "\"");
+            add.requestFocus();
         } catch (IllegalArgumentException | IllegalStateException e) {  // (the app in the background, a rate limit)
             NfscActivity.jlog("shortcut: " + e);
             page.say(page.L("No se pudo ahora. Volvé a intentarlo en un momento.", "It couldn't be done now. Try again in a moment."), true);
