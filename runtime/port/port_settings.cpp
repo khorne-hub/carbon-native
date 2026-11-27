@@ -194,6 +194,39 @@ namespace port
         return v == 1 || (v == 0 && FrameGenAutoWanted());
     }
 
+    // NFSC_FRAMEGEN30=0|1|alt:<s> (env.txt, measurements only): frame generation at 30 for this start, or in turns.
+    bool FrameGen30Wanted()
+    {
+        static double alt = 0.0;
+        static const int env = [] {
+            const char* v = std::getenv("NFSC_FRAMEGEN30");
+            if (!v)
+                return -1;
+            if (std::strncmp(v, "alt:", 4) == 0)
+            {
+                alt = std::max(2.0, std::atof(v + 4));
+                return 1;
+            }
+            return v[0] == '1' ? 1 : 0;
+        }();
+        if (alt > 0.0)
+        {
+            static const auto start = std::chrono::steady_clock::now();
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            static int last = -1;
+            const int now = int64_t(s / alt) % 2 == 0 ? 1 : 0;
+            if (now != last)
+            {
+                last = now;
+                fprintf(stderr, "[framegen] at 30: %s (NFSC_FRAMEGEN30 alt)\n", now ? "on" : "off");
+            }
+            return now == 1;
+        }
+        if (env >= 0)
+            return env == 1;
+        return P().frameGen30;
+    }
+
     int PeekTargetFps()
     {
         if (s_fpsEnv != -2)
@@ -242,6 +275,7 @@ namespace port
             else if (k == "low_end_linear_applied") p.lowEndLinearApplied = i != 0;
             else if (k == "scene_scale") p.sceneScale = i;
             else if (k == "frame_gen") p.frameGen = i;
+            else if (k == "frame_gen30") p.frameGen30 = i != 0;
             else if (k == "sustained") p.sustained = i != 0;
             else if (k == "keep_on") p.keepOn = i != 0;
             else if (k == "touch") p.touch = i != 0;
@@ -336,6 +370,7 @@ namespace port
         o << "# nfsc-android: the port's options (the runtime's are in settings.toml)\n"
           << "lang=" << (p.lang == Lang::En ? "en" : "es") << "\nfps=" << (s_fpsEnv != -2 && p.fps == s_fpsEnv ? s_fpsFile : p.fps) << "\nfps_counter=" << p.fpsCounter << "\nsustained=" << p.sustained << "\nkeep_on=" << p.keepOn
           << "\nlow_end=" << p.lowEnd << "\nlow_end_applied=" << p.lowEndApplied << "\nlow_end_linear_applied=" << p.lowEndLinearApplied << "\nscene_scale=" << p.sceneScale << "\nframe_gen=" << p.frameGen
+          << "\nframe_gen30=" << p.frameGen30
           << "\ntouch=" << p.touch << "\nsteer=" << steer[int(p.steer)] << "\ntilt_range=" << p.tiltRange
           << "\ntilt_deadzone=" << p.tiltDeadzone << "\ntilt_center=" << p.tiltCenter << "\nsteer_smooth=" << p.steerSmooth
           << "\nsteer_speed=" << p.steerSpeed << "\nopacity=" << p.opacity << "\nhaptics=" << p.haptics

@@ -5682,8 +5682,15 @@ void main()
         // (`keep`), and make the picture between the last one and it (`make`, `t` of the way, its HUD boxes). Not
         // while Smooth Motion's own pictures are chosen, a menu of ours is open, or the game's HUD is not up (its
         // menus, its movies, the pause, the title): the history starts over then.
-        // NFSC_FRAMEGEN_FILL: 0 (default) none, 1 or 2 fill pictures at most a pair, alt:<s>[:<n>] n (1) and none in
-        // turns of s seconds (A/B in one run).
+        // Frame generation at 30: the game's pictures a second while pictures are made, each 2 s; under 28 for three
+        // such in a row (the GPU can't do both: a weak phone) none are made for 20 s, then again (40, 80, up to 320 s
+        // after each pause that didn't last a minute). NFSC_FRAMEGEN30_PAUSE=0: never paused (measurements).
+        struct FrameGen30Watch
+        {
+            int64_t since = 0, pausedUntil = 0, resumedAt = 0;
+            int pictures = 0, low = 0, backoff = 0;
+        } s_fg30;
+
         int FrameGenFill()
         {
             static int most = 0;
@@ -5721,6 +5728,39 @@ void main()
             return now;
         }
 
+        void FrameGen30Count(bool making)
+        {
+            static const bool never = [] { const char* v = std::getenv("NFSC_FRAMEGEN30_PAUSE"); return v && v[0] == '0'; }();
+            FrameGen30Watch& w = s_fg30;
+            const int64_t now = NowNs();
+            if (!making || GuestVblankDivider() != 2)
+            {
+                w.since = 0, w.pictures = 0, w.low = 0;
+                return;
+            }
+            if (!w.since)
+                w.since = now;
+            w.pictures++;
+            if (now - w.since < 2'000'000'000)
+                return;
+            const double rate = double(w.pictures) * 1e9 / double(now - w.since);
+            w.since = now, w.pictures = 0;
+            w.low = rate < 28.0 ? w.low + 1 : 0;
+            if (w.low < 3 || never)
+                return;
+            w.low = 0;
+            if (w.resumedAt && now - w.resumedAt < 60'000'000'000)
+                w.backoff = std::min(w.backoff + 1, 4);
+            else
+                w.backoff = 0;
+            const int64_t pause = int64_t(20'000'000'000) << w.backoff;
+            w.pausedUntil = now + pause;
+            w.resumedAt = w.pausedUntil;
+            framegen::Restart();
+            fprintf(stderr, "[framegen] at 30: the game at %.1f a second with made pictures (under 28 for 6 s): none made for %lld s\n", rate,
+                (long long)(pause / 1'000'000'000));
+        }
+
         void FrameGenDecide(uint32_t w, uint32_t h, bool hdr, int64_t vblank, float shift, bool& keep, bool& make, float& t,
             framegen::Hud& hud)
         {
@@ -5738,6 +5778,7 @@ void main()
             else if (hdr)
                 why = "HDR pictures", s_fgCounts.format++;
             static int state = -1, lines = 0;  // the last change logged (0 off, 1 on)
+            FrameGen30Count(!why);
             if (why)
             {
                 framegen::Restart();
@@ -7547,12 +7588,28 @@ void main()
 #endif
     }
 
+    bool FrameGen30Paused()
+    {
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+        return NowNs() < s_fg30.pausedUntil;
+#else
+        return false;
+#endif
+    }
+
     bool FrameGenChosen()
     {
 #if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+        if (s_hfrGridForcedHz > 0 || !s_androidTiming)
+            return false;
+        // At 30 (port::FrameGen30Wanted): the game at 30 on a 60 Hz display, a guest vblank two refreshes held for its
+        // refresh (VblankLock::SetDivider): a made picture on the first, the game's on the second (60 shown). Paused
+        // a while when the game can't hold its 30 with it (FrameGen30Paused).
+        if (GuestVblankDivider() == 2)
+            return port::FrameGen30Wanted() && GuestVblank().HoldMultiple() == 2 && !FrameGen30Paused();
         // Generated in-between pictures chosen (port::FrameGenWanted) and shown where Smooth Motion's would be at
         // 120 Hz: the guest vblank locked to every 2nd refresh, presents timed by the driver (not a 90 Hz grid).
-        if (!port::FrameGenWanted() || GuestVblankDivider() != 1 || s_hfrGridForcedHz > 0 || !s_androidTiming)
+        if (!port::FrameGenWanted() || GuestVblankDivider() != 1)
             return false;
         double period = 0;
         int64_t grid = 0;

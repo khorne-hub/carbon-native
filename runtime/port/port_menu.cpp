@@ -555,6 +555,23 @@ namespace port
                                 "more frame.")))
                         P().frameGen = k == 0 ? 1 : 2;
                 }
+                // 30 (or Auto, at 30 when it drops): a picture made between each two of the game's, 60 shown (the MH
+                // ports' "Frame generation"; video/frame_gen.h). Live.
+                if (P().fps == 30 || P().fps < 0)
+                    Toggle(L("Generación de cuadros", "Frame generation"), &P().frameGen30,
+                        L("Duplica los cuadros que ves cuando el juego va a 30: entre cada dos del juego se arma uno siguiendo el "
+                          "movimiento, así 30 se ven como 60. Solo con el juego a 30 en una pantalla de 60 Hz (FPS objetivo 30, o "
+                          "Auto cuando baja a 30) y con el HUD de la carrera a la vista (no en los menús, películas ni la pausa). "
+                          "Suma un poco de retraso (un refresco de la pantalla), en lo que pasa muy rápido pueden verse defectos "
+                          "breves en los bordes, y cuesta trabajo de GPU: si con ella el juego no llega a sus 30 por unos segundos "
+                          "(un teléfono justo), se pausa sola y lo vuelve a intentar más tarde. El HUD, los controles y los menús "
+                          "nunca se deforman. Apagada de fábrica.",
+                            "Doubles the frames you see when the game runs at 30: a picture is made between each two of the game's, "
+                            "following the motion, so 30 looks like 60. Only with the game at 30 on a 60 Hz screen (Target FPS 30, or "
+                            "Auto when it drops to 30) and with the race HUD up (not in menus, movies or the pause). It adds a little "
+                            "delay (one refresh of the screen), very fast movement can show brief flaws at the edges, and it costs GPU "
+                            "work: if the game can't hold its 30 with it for a few seconds (a phone that is just enough), it pauses "
+                            "itself and tries again later. The HUD, the controls and the menus are never warped. Off by default."));
             }
             SbRow(Id::VSync);
 
