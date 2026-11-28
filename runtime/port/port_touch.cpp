@@ -192,6 +192,10 @@ namespace port::touch
         float s_dragX0 = 0, s_dragY0 = 0;
         ImVec2 s_barA, s_barB;       // the toolbar's rectangle (last frame)
         bool s_barBottom = false, s_profilesRow = false;
+        // Where the player dragged the toolbar by its title line (its top-left corner), so it never covers a control for
+        // good; (-1, -1): at the top or the bottom (Bar up / Bar down put it back there). Its size, the last frame's; where
+        // it was when the finger took it (the finger keeps its spot on it, also after pushing it against an edge).
+        ImVec2 s_barAt(-1, -1), s_barSize(0, 0), s_barGrab(0, 0);
         std::vector<std::string> s_profileList;
         int s_profileIndex = 0;
 
@@ -2380,8 +2384,16 @@ namespace port::touch
             else
             {
             const float bw = std::min(W() - 24 * s, 860 * s);
-            ImGui::SetNextWindowPos(ImVec2((W() - bw) * 0.5f, s_barBottom ? H() - 10 * s : 10 * s), ImGuiCond_Always,
-                ImVec2(0.0f, s_barBottom ? 1.0f : 0.0f));
+            if (s_barAt.x >= 0)
+            {
+                // (Whole on the screen, also when a row more or less changes its height.)
+                s_barAt.x = std::clamp(s_barAt.x, 0.0f, std::max(0.0f, W() - bw));
+                s_barAt.y = std::clamp(s_barAt.y, 0.0f, std::max(0.0f, H() - std::max(s_barSize.y, 60 * s)));
+                ImGui::SetNextWindowPos(s_barAt, ImGuiCond_Always);
+            }
+            else
+                ImGui::SetNextWindowPos(ImVec2((W() - bw) * 0.5f, s_barBottom ? H() - 10 * s : 10 * s), ImGuiCond_Always,
+                    ImVec2(0.0f, s_barBottom ? 1.0f : 0.0f));
             ImGui::SetNextWindowSize(ImVec2(bw, 0));
             ImGui::PushStyleColor(ImGuiCol_WindowBg, IM_COL32(0, 0, 0, 0));
             ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
@@ -2404,11 +2416,30 @@ namespace port::touch
                 s_profilesRow ? L("perfiles", "profiles")
                 : hudLayer   ? (hudName ? hudName : L("tocá un elemento y arrastralo; con dos dedos, su tamaño", "touch a part and drag it; two fingers size it"))
                 : sel        ? Label(*sel)
-                             : L("tocá un control y arrastralo", "touch a control and drag it"));
+                             : L("tocá un control y arrastralo; esta línea mueve la barra", "touch a control and drag it; this line moves the bar"));
             {
+                // The title line is the toolbar's handle: dragged, the toolbar goes with the finger (ImGui sees the
+                // finger as its mouse, also off the toolbar), so whatever it covered can be picked and moved.
                 const ImVec2 at = ImGui::GetCursorScreenPos();
-                Hud(ImGui::GetWindowDrawList(), ImVec2(at.x + 8 * s, at.y + 2 * s), 16, kText, title, 0.4f, 0.08f);
-                ImGui::Dummy(ImVec2(inner, HudExtent(16, title, 0.08f).y + 6 * s));
+                const ImVec2 te = HudExtent(16, title, 0.08f);
+                const float th = std::max(te.y + 6 * s, 30 * s);
+                ImGui::InvisibleButton("##bargrip", ImVec2(inner, th));
+                const bool grabbed = ImGui::IsItemActive();
+                if (ImGui::IsItemActivated())
+                    s_barGrab = wa;
+                if (grabbed && ImGui::IsMouseDragging(ImGuiMouseButton_Left, theme::TouchSlop()))
+                {
+                    const ImVec2 dd = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left, 0.0f);
+                    s_barAt = ImVec2(s_barGrab.x + dd.x, s_barGrab.y + dd.y);
+                }
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                Hud(dl, ImVec2(at.x + 8 * s, at.y + 2 * s), 16, kText, title, 0.4f, 0.08f);
+                // The grip, at the line's end (where the title leaves room for it).
+                const float gw = 26 * s, gx = at.x + inner - gw - 8 * s, gy = at.y + th * 0.5f;
+                if (at.x + 8 * s + te.x + 12 * s < gx)
+                    for (int k = -1; k <= 1; k++)
+                        dl->AddLine(ImVec2(gx, gy + k * 5 * s), ImVec2(gx + gw, gy + k * 5 * s),
+                            grabbed ? pal::NEON : pal::TEXT_DIM, 2.0f * s);
             }
             ImGui::BeginDisabled(s_editAsk);
             {
@@ -2518,7 +2549,10 @@ namespace port::touch
                 }
                 ImGui::SameLine();
                 if (Button(s_barBottom ? L("Barra arriba", "Bar up") : L("Barra abajo", "Bar down"), bs))
+                {
                     s_barBottom = !s_barBottom;
+                    s_barAt = ImVec2(-1, -1);  // (dragged somewhere: back to the top or the bottom)
+                }
             }
             else
             {
@@ -2543,7 +2577,10 @@ namespace port::touch
                 ImGui::EndDisabled();
                 ImGui::SameLine();
                 if (Button(s_barBottom ? L("Barra arriba", "Bar up") : L("Barra abajo", "Bar down"), bs))
+                {
                     s_barBottom = !s_barBottom;
+                    s_barAt = ImVec2(-1, -1);  // (dragged somewhere: back to the top or the bottom)
+                }
             }
             // The picked button's picture (Touch > Button images).
             if (!hudLayer && !s_profilesRow && sel && sel->kind == Kind::Button)
@@ -2563,6 +2600,7 @@ namespace port::touch
             ImGui::EndDisabled();
             s_barA = wa;
             s_barB = ImVec2(wa.x + ImGui::GetWindowSize().x, wa.y + ImGui::GetWindowSize().y);
+            s_barSize = ImGui::GetWindowSize();
             ImGui::End();
             ImGui::PopStyleVar(2);
             ImGui::PopStyleColor();
