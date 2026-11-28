@@ -69,7 +69,8 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
   cut-scenes, the garage, the menus and the HUD don't change.
 - **Shadows**, **Bloom** and **Particles** on or off at once (Graphics, The game's detail), and **Car reflections: Off** for
   the smallest phones. Low-end mode adds **Toaster** and **Brick** (the lowest of everything; Brick also takes the
-  textures down to a quarter of their size).
+  textures down to a quarter of their size). With Bloom off, no still and bright copy of the race's start stays on the
+  screen during the race any more.
 - At 30 on a 60 Hz screen every frame now lasts exactly two refreshes. **Steady frame rate** (an even 60 or an even 30;
   at 120 with Generated, an even 30 with three made pictures between each two) and **Frame generation** at 30 (a
   picture made between each two: 60 shown) and at 60 (one made only where the game's next picture doesn't reach its
@@ -219,7 +220,8 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
   juego); las películas, el garaje, los menús y el HUD no cambian.
 - **Sombras**, **Resplandor (bloom)** y **Partículas** se prenden o apagan al instante (Gráficos, Detalle del juego), y
   **Reflejos de los autos: Apagados** para los teléfonos más chicos. El modo gama baja suma **Tostadora** y **Ladrillo**
-  (lo más bajo de todo; Ladrillo además baja las texturas a un cuarto de su tamaño).
+  (lo más bajo de todo; Ladrillo además baja las texturas a un cuarto de su tamaño). Con el Resplandor apagado ya no
+  queda en pantalla, durante la carrera, una copia quieta y brillante de la largada.
 - A 30 en una pantalla de 60 Hz cada cuadro dura ahora exactamente dos refrescos. **Ritmo parejo** (60 o 30 parejos;
   a 120 con Generados, 30 parejos con tres imágenes armadas entre cada dos) y **Generación de cuadros** a 30 (una imagen
   armada entre cada dos: se ven 60) y a 60 (una armada solo donde la siguiente del juego no llega a su refresco, como

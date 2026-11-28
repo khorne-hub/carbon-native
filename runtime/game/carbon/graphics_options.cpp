@@ -140,9 +140,10 @@ namespace
     bool s_cubeBlank = false;  // the option Off (mode 0): the renderer leaves out the draws into the cube's faces
     // Measuring the parts of Shadows, Bloom and Particles off: "set shadowparts N" (bit 0 the world models', bit 1 the
     // cars' own, bit 2 the whole CarAmbientShadow bucket: the cars' draws issued straight, not only the shadow), "set
-    // bloomchain 0" (bloom off keeps the downscales), "set fx2 0" (particles off keeps the second list).
+    // bloomchain 1" (bloom off leaves out the downscales too: NOT exact, see sub_8250C588), "set fx2 0" (particles off
+    // keeps the second list).
     int s_shadowParts = 3;
-    bool s_bloomChain = true, s_fx2 = true;
+    bool s_bloomChain = false, s_fx2 = true;
 
     void ReadPokes()
     {
@@ -809,15 +810,18 @@ PPC_FUNC(sub_82506580)
 #endif
 }
 
-// DownScale4x4 (r3 the source, r4 the texture it resolves into): the bloom's two in the post-processing chain left out
-// while Bloom is off (nothing reads their picture then: fBloomScale is 0).
+// DownScale4x4 (r3 the source, r4 the texture it resolves into): the bloom's two in the post-processing chain. Bloom off
+// keeps them (only fBloomScale 0): something else in the chain still reads their picture, so leaving them out left it as
+// it last was, the race start's cinematic or the GO, a bright still copy over the whole race (the owner, Galaxy S25
+// Ultra with Brick; the same race in memory: Bloom on or these kept, none). Only "set bloomchain 1" (measuring) leaves
+// them out.
 PPC_FUNC(sub_8250C588)
 {
 #ifdef __ANDROID__
     if (t_postChain > 0 && !port::P().gameBloom && s_bloomChain)
     {
         static bool logged = false;
-        LogOnce(logged, "bloom off: its downscales not drawn, fBloomScale 0");
+        LogOnce(logged, "bloom off: its downscales not drawn (set bloomchain 1), fBloomScale 0");
         return;
     }
 #endif
