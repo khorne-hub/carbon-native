@@ -2465,7 +2465,13 @@ namespace port::touch
             ImGui::SameLine();
             const bool changed = EditChanged();
             if (Button(L("Cancelar##cancel", "Cancel##cancel"), bs))
-                CancelEdit();
+            {
+                // With changes it asks first, as Back does (save, discard or keep editing); without, it just closes.
+                if (changed)
+                    s_editAsk = true;
+                else
+                    CancelEdit();
+            }
             ImGui::SameLine();
             if (Button(changed ? L("Guardar##done", "Save##done") : L("Listo##done", "Done##done"), bs, true))
                 EndEdit();
