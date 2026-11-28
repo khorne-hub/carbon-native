@@ -45,6 +45,9 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
   profile of how it is played, the Xbox 360's tiled drawing read once, simpler models sooner for far scenery and police
   cars at low 3D resolutions, the rear-view mirror no longer drawn (look back with its button). A moto g06 power runs
   about 40 a second in a race and 49 in the city.
+- On Snapdragon phones the copies of the picture between the game's passes (the scene, the floor reflection, the
+  bloom and the final picture) take a fifth less of the GPU, with the same picture: in a race at 60 on a Galaxy S25
+  Ultra held at 222 MHz, 4 to 8 % less GPU work for each of the game's frames.
 - Colour styles, contrast, saturation, gamma, temperature, hue and tint, three colour presets of your own, and a **PS1
   mode**.
 - **Field of view** (Graphics, Picture): the driving cameras' field of view from 75 % to 130 % (100 % is the game's);
@@ -169,6 +172,9 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
   juego compilado con un perfil de cómo se juega, el dibujo en franjas de la Xbox 360 leído una sola vez, modelos más
   simples antes para el escenario lejano y los patrulleros a resoluciones 3D bajas, el retrovisor que ya no se dibuja
   (para mirar atrás está su botón). Un moto g06 power anda a unos 40 por segundo en carrera y 49 en la ciudad.
+- En los teléfonos Snapdragon las copias de la imagen entre las pasadas del juego (la escena, el reflejo del piso, el
+  resplandor y la imagen final) le cuestan a la GPU un quinto menos, con la misma imagen: en carrera a 60 en un Galaxy
+  S25 Ultra clavado en 222 MHz, entre un 4 y un 8 % menos de trabajo de GPU por cada cuadro del juego.
 - Estilos de color, contraste, saturación, gamma, temperatura, tono y tinte, tres preajustes de color propios, y un
   **modo PS1**.
 - **Campo de visión** (Gráficos, Imagen): el campo de visión de las cámaras de manejo del 75 % al 130 % (100 % es el del

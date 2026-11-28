@@ -9840,7 +9840,11 @@ void main()
 
         const char* kScaledCopyGlsl = R"(#version 460
 #extension GL_EXT_samplerless_texture_functions : require
-layout(local_size_x = 8, local_size_y = 8) in;
+#ifndef LEAN_WGX
+#define LEAN_WGX 8
+#define LEAN_WGY 8
+#endif
+layout(local_size_x = LEAN_WGX, local_size_y = LEAN_WGY) in;
 layout(set = 0, binding = 0) uniform texture2D src;
 #ifdef VERIFY
 layout(set = 0, binding = 1, r32ui) readonly uniform uimage2D h_image;
@@ -9926,6 +9930,57 @@ void main()
         VkPipeline s_scaledCopyPipeline = VK_NULL_HANDLE;
         VkPipelineLayout s_scaledCopyLayout = VK_NULL_HANDLE;
         VkDescriptorSetLayout s_scaledCopySetLayout = VK_NULL_HANDLE;
+        // nfsc-gpu8, NFSMW_LEAN_WG=<W>x<H>[,<W>x<H>...]: the lean copy's (and the host-resolution front copy's) workgroup
+        // shape, the shapes listed taking turns by 120-frame [perf] window (a [leanwg] line at each change); unset, 8x8 as
+        // before. Each texel is the same word whatever the shape (one thread a texel, nothing shared): only the order the
+        // GPU stores them in changes.
+        struct LeanShape
+        {
+            uint32_t x = 8, y = 8;
+            VkPipeline pipeline = VK_NULL_HANDLE;
+            VkPipelineLayout layout = VK_NULL_HANDLE;
+            VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+        };
+        std::vector<LeanShape> s_leanShapes = [] {
+            std::vector<LeanShape> out;
+            const char* v = std::getenv("NFSMW_LEAN_WG");
+            for (const char* q = v; q && *q;)
+            {
+                unsigned x = 0, y = 0;
+                if (std::sscanf(q, "%ux%u", &x, &y) == 2 && x && y && x * y <= 1024 && x * y % 32 == 0)
+                {
+                    LeanShape sh;
+                    sh.x = x;
+                    sh.y = y;
+                    out.push_back(sh);
+                }
+                q = std::strchr(q, ',');
+                q = q ? q + 1 : nullptr;
+            }
+            return out;
+        }();
+        uint64_t s_leanShapeWindow = ~0ull;
+        // NFSMW_GPU8_WINDOW=<frames> (measurement; default 120, the [perf] window): the window NFSMW_LEAN_WG's shapes take
+        // turns by (longer ones for the GPU's own cycle counters, read every 2 s).
+        const uint64_t s_gpu8Window = [] {
+            const char* v = std::getenv("NFSMW_GPU8_WINDOW");
+            const long n = v ? std::atol(v) : 0;
+            return uint64_t(n >= 30 ? n : 120);
+        }();
+        LeanShape* LeanShapeNow()
+        {
+            if (s_leanShapes.empty())
+                return nullptr;
+            const uint64_t window = s_frame / s_gpu8Window;
+            LeanShape& sh = s_leanShapes[window % s_leanShapes.size()];
+            if (window != s_leanShapeWindow)
+            {
+                if (s_leanShapes.size() > 1 || s_leanShapeWindow == ~0ull)
+                    fprintf(stderr, "[leanwg] frame %llu: shape %ux%u\n", (unsigned long long)s_frame, sh.x, sh.y);
+                s_leanShapeWindow = window;
+            }
+            return sh.x == 8 && sh.y == 8 ? nullptr : &sh;
+        }
 
         // The owed 1x part, from the scaled texture: each guest pixel the box
         // filter of the host texels it covers (the resolve's px(), on the
@@ -10757,10 +10812,39 @@ void main()
             w[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hi, nullptr, nullptr };
             w[2] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bi, nullptr };
             s_stateEpoch++;
-            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, verify ? s_leanVerifyPipeline : s_scaledCopyPipeline);
-            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, verify ? s_leanVerifyLayout : s_scaledCopyLayout, 0, verify ? 3 : 2, w);
-            vkCmdPushConstants(s_cmd, verify ? s_leanVerifyLayout : s_scaledCopyLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cc), &cc);
-            vkCmdDispatch(s_cmd, (cc.width + 7) / 8, (cc.height + 7) / 8, 1);
+            VkPipeline pipeline = verify ? s_leanVerifyPipeline : s_scaledCopyPipeline;
+            VkPipelineLayout layout = verify ? s_leanVerifyLayout : s_scaledCopyLayout;
+            uint32_t groupX = 8, groupY = 8;
+            if (LeanShape* sh = verify ? nullptr : LeanShapeNow())
+            {
+                if (!sh->pipeline)
+                {
+                    VkDescriptorSetLayoutBinding b[2] = {
+                        { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                        { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    };
+                    const std::string pre = std::format("#define LEAN_WGX {}\n#define LEAN_WGY {}\n", sh->x, sh->y);
+                    CreateComputePipeline(kScaledCopyGlsl, b, 2, sizeof(ScaledCopyConstants), sh->setLayout, sh->layout, sh->pipeline, pre.c_str());
+                    fprintf(stderr, "[leanwg] the lean copy with %ux%u workgroups: made\n", sh->x, sh->y);
+                }
+                pipeline = sh->pipeline;
+                layout = sh->layout;
+                groupX = sh->x;
+                groupY = sh->y;
+            }
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, verify ? 3 : 2, w);
+            vkCmdPushConstants(s_cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(cc), &cc);
+            vkCmdDispatch(s_cmd, (cc.width + groupX - 1) / groupX, (cc.height + groupY - 1) / groupY, 1);
+            // NFSMW_LEAN_WG_VERIFY=1 (nfsc-gpu8): a copy with another shape compared with what the 8x8 one would store (the
+            // [renderer] lean scaled resolves: verify line counts the texels that differ).
+            static const bool shapeVerify = [] { const char* v = std::getenv("NFSMW_LEAN_WG_VERIFY"); return v && v[0] == '1'; }();
+            if (shapeVerify && !verify && (groupX != 8 || groupY != 8))
+            {
+                FullBarrier();
+                ScaledCopyDispatch(source, storeView, dstWidth, dstHeight, guestWidth, guestHeight, hostEndian, hostConvert, rc, r, shiftX, shiftY,
+                    true, false);
+            }
             if (verify)
             {
                 FullBarrier();
@@ -13194,6 +13278,18 @@ void main()
                 // driver): no change (+0.03 ms), so not there. NFSMW_PASS_BARRIER overrides.
                 if (!std::getenv("NFSMW_PASS_BARRIER") && DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY)
                     s_passBarrier = 2;
+                // nfsc-gpu8: the lean copies (and the front's at host resolution) in 32x4 workgroups with Qualcomm's driver.
+                // Galaxy (Adreno 830 at 222 MHz), race at 60, two runs, the per-pass profile by window: the five copies of a
+                // race frame (640x360 x3, the scene's two bands, the front) 3.84 -> 3.09-3.12 ms (16x8, 16x16 and 32x8 the
+                // same; 16x4 3.71, 64x2 3.18); the same words (one thread a texel). Not measured on a Mali: as before there.
+                if (!std::getenv("NFSMW_LEAN_WG") && DriverId(props) == VK_DRIVER_ID_QUALCOMM_PROPRIETARY)
+                {
+                    LeanShape sh;
+                    sh.x = 32;
+                    sh.y = 4;
+                    s_leanShapes.assign(1, sh);
+                    fprintf(stderr, "[renderer] lean copies in 32x4 workgroups (NFSMW_LEAN_WG=8x8: as before)\n");
+                }
 #endif
                 if (s_deferCmd)
                 {
