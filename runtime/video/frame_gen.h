@@ -80,6 +80,7 @@ namespace video::framegen
         uint64_t made = 0, kept = 0, more = 0;
         double gpuMs = 0.0, gpuMaxMs = 0.0, moreMs = 0.0;  // moreMs: the more pictures' passes (moreN of them timed)
         uint32_t gpuN = 0, moreN = 0;
+        double levelsMs = 0.0, fieldMs = 0.0, composeMs = 0.0;  // the made picture's passes (gpuN of them): luma levels, field, picture
     };
     Stats TakeStats();
     // The GPU time of the last made pictures (ms; their passes, from the timestamps), a running average; 0 not yet

@@ -496,7 +496,8 @@ void main()
             vkCreateSampler(s.device, &sci, nullptr, &s.nearest);
             sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
             vkCreateSampler(s.device, &sci, nullptr, &s.linear);
-            // GPU time: three timestamps a frame slot (the start, the pair's picture, its more pictures), where the queue has them.
+            // GPU time: five timestamps a frame slot (the start, the pair's picture, its more pictures, after the luma levels and
+            // after the field), where the queue has them.
             uint32_t families = 0;
             vkGetPhysicalDeviceQueueFamilyProperties(s_gpu.physical, &families, nullptr);
             std::vector<VkQueueFamilyProperties> props(families);
@@ -508,7 +509,7 @@ void main()
             {
                 VkQueryPoolCreateInfo qi{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
                 qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-                qi.queryCount = kSlots * 3;
+                qi.queryCount = kSlots * 5;
                 if (vkCreateQueryPool(s.device, &qi, nullptr, &s.queries) != VK_SUCCESS)
                     s.queries = VK_NULL_HANDLE;
             }
@@ -960,21 +961,25 @@ void main()
             ToGeneral(cmd);
         if (make && s.queries)
         {
-            vkCmdResetQueryPool(cmd, s.queries, slot * 3, 3);
-            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.queries, slot * 3);
+            vkCmdResetQueryPool(cmd, s.queries, slot * 5, 5);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s.queries, slot * 5);
         }
         RecordLevels(cmd, pb, w, h, b, hud);
+        if (make && s.queries)
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queries, slot * 5 + 3);
         const int a = (b + 3 - gap) % 3;
         if (make)
             RecordField(cmd, a, b);
+        if (make && s.queries)
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queries, slot * 5 + 4);
         RecordCompose(cmd, pb, a, b, eval ? 0.5f : std::clamp(t, 0.05f, 0.95f), make);
         if (make && s.queries)
-            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queries, slot * 3 + 1);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queries, slot * 5 + 1);
         for (int j = 0; j < more; j++)
             RecordCompose(cmd, pb, a, b, std::clamp(moreT[j], 0.05f, 0.95f), true, 1 + j, true);
         if (make && s.queries)
         {
-            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queries, slot * 3 + 2);
+            vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s.queries, slot * 5 + 2);
             s.timed[slot] = true;
             s.timedMore[slot] = more;
         }
@@ -1036,10 +1041,11 @@ void main()
         if (s.timed[slot])
         {
             s.timed[slot] = false;
-            uint64_t ts[3];
-            if (vkGetQueryPoolResults(s.device, s.queries, slot * 3, 3, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+            uint64_t ts[5];
+            if (vkGetQueryPoolResults(s.device, s.queries, slot * 5, 5, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
                 ts[1] >= ts[0] && ts[2] >= ts[1])
             {
+                const bool passes = ts[3] >= ts[0] && ts[4] >= ts[3] && ts[1] >= ts[4];
                 const double ms = double(ts[1] - ts[0]) * double(s.tsPeriod) / 1e6, moreMs = double(ts[2] - ts[1]) * double(s.tsPeriod) / 1e6;
                 if (ms < 100.0)
                 {
@@ -1047,6 +1053,10 @@ void main()
                     s.stats.gpuMs += ms;
                     s.stats.gpuMaxMs = std::max(s.stats.gpuMaxMs, ms);
                     s.stats.gpuN++;
+                    const double p = double(s.tsPeriod) / 1e6;
+                    s.stats.levelsMs += passes ? double(ts[3] - ts[0]) * p : 0.0;
+                    s.stats.fieldMs += passes ? double(ts[4] - ts[3]) * p : 0.0;
+                    s.stats.composeMs += passes ? double(ts[1] - ts[4]) * p : ms;
                 }
                 if (s.timedMore[slot] && moreMs < 100.0)
                 {

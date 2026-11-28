@@ -332,6 +332,7 @@ namespace video
         bool s_fg60Planned = false;  // FrameGenDecide: this picture's made one placed that way
         bool s_fg60Delayed = false;  // the last game picture shown a refresh or more after its earliest
         int64_t s_fg60MadeNs = 0;    // when the last made picture at 60 was presented
+        int64_t s_fgMadeNs = 0;      // when the last made picture (at 60 or 120) was presented
         int64_t s_fg60HoleNs = 0;    // when the game last left a refresh at 60 (FrameGenDecide)
         // Fill (NFSC_FRAMEGEN_FILL): more made pictures of a pair on the refreshes the last game picture would have
         // stayed on screen (a game picture 2 vblanks after the last: 3 refreshes with one made picture), presented
@@ -355,6 +356,7 @@ namespace video
         {
             uint64_t pictures = 0, made = 0, followed = 0, replaced = 0, warm = 0, chosen = 0, menu = 0, settings = 0, format = 0, gap = 0;
             uint64_t inTime = 0, noRoom = 0;  // at 60: the game's picture on the refresh after the last one's (none needed); no room on the GPU
+            uint64_t noRoom120 = 0, off120 = 0;  // at 120: no room on the GPU (FgGpuRoom); none in NFSC_FRAMEGEN120's turns without
             uint64_t more = 0, moreAsked = 0, moreDeadline = 0;  // fill pictures made, asked for, left out for the display's deadline
             double tSum = 0.0;
         } s_fgCounts;
@@ -6156,57 +6158,119 @@ void main()
             return refresh > 15'000'000.0 && refresh < 18'500'000.0 && port::FrameGen60Wanted();
         }
 
-        // The GPU's room at 60 (nfsc-fg60): on the Anbernic, GPU-bound at 45 a second, a made picture took 6 ms of its
+        // The GPU's room (nfsc-fg60, at 60): on the Anbernic, GPU-bound at 45 a second, a made picture took 6 ms of its
         // Mali-G57 and with them the game fell from 45 to 37 a second (43 shown instead of 45: a loss). So pictures are
         // made only while the GPU has room: its busy share over each 2 s (the renderer's submissions, with the presenter's
         // work between them) under 80 % to start, up to 90 % while making them; over that while making them, none for 10 s
         // (20, 40, 80 s if it trips again within a minute). NFSC_FRAMEGEN60_ROOM=0: no such check (measurements).
-        struct Fg60Room
+        // At 120 too (nfsc-fg120, the owner: frame generation is only an extra, it must never cost the game's own
+        // pictures): on the Galaxy with its GPU held at 222 MHz by the heat, generated in-between pictures (one a game
+        // picture there, ~2.5 ms of GPU each and the presenter's pass on twice the pictures) took the game from 48 to ~40
+        // a second. There the game holding its full rate (a picture each hold of the lock: 60 a second at 120 Hz) is room
+        // as well: what the made pictures cost then comes out of time the game waits for its vblank anyway; a trip needs
+        // the game under it too. NFSC_FRAMEGEN120_ROOM=0: no such check; =alt:<s>: with and without it in turns.
+        struct FgRoom
         {
             int64_t at = 0, until = 0, lastTrip = 0;
             uint64_t busy = 0;
-            double frac = 1.0;
-            int backoff = 0, state = -1;
-            bool measured = false;
-        } s_fg60Room;
+            double frac = 1.0, rate = 0.0;
+            int backoff = 0, state = -1, pictures = 0;
+            bool measured = false, full = false;
+        } s_fg60Room, s_fg120Room;
 
-        bool Fg60GpuRoom()
+        bool FgRoomChecked(bool at120)
         {
-            static const bool check = [] { const char* v = std::getenv("NFSC_FRAMEGEN60_ROOM"); return !(v && v[0] == '0'); }();
-            if (!check)
+            if (!at120)
+            {
+                static const bool check = [] { const char* v = std::getenv("NFSC_FRAMEGEN60_ROOM"); return !(v && v[0] == '0'); }();
+                return check;
+            }
+            static double alt = 0.0;
+            static const bool check = [] {
+                const char* v = std::getenv("NFSC_FRAMEGEN120_ROOM");
+                if (v && std::strncmp(v, "alt:", 4) == 0)
+                    alt = std::max(2.0, std::atof(v + 4));
+                return !(v && v[0] == '0');
+            }();
+            if (alt <= 0.0)
+                return check;
+            static const int64_t start = NowNs();
+            static int last = -1;
+            const int now = int64_t(double(NowNs() - start) / (alt * 1e9)) % 2 == 0 ? 1 : 0;
+            if (now != last)
+                fprintf(stderr, "[framegen] at 120: the GPU's room %s (NFSC_FRAMEGEN120_ROOM alt)\n", now ? "checked" : "not checked"), last = now;
+            return now != 0;
+        }
+
+        bool FgGpuRoom(bool at120)
+        {
+            if (!FgRoomChecked(at120))
                 return true;
-            Fg60Room& r = s_fg60Room;
+            FgRoom& r = at120 ? s_fg120Room : s_fg60Room;
+            const char* rate = at120 ? "120" : "60";
             const int64_t now = NowNs();
-            const bool making = s_fg60MadeNs && now - s_fg60MadeNs < 2'000'000'000;
+            const int64_t madeNs = at120 ? s_fgMadeNs : s_fg60MadeNs;
+            const bool making = madeNs && now - madeNs < 2'000'000'000;
+            r.pictures++;
             if (!r.at || now - r.at > 10'000'000'000)
             {
-                r.at = now, r.busy = gpu::renderer::GpuBusyUs(), r.measured = false;  // (a start, or back after a while)
+                // (a start, or back after a while)
+                r.at = now, r.busy = gpu::renderer::GpuBusyUs(), r.measured = false, r.pictures = 0, r.full = false;
                 return false;
             }
             if (now - r.at >= 2'000'000'000)
             {
                 const uint64_t b = gpu::renderer::GpuBusyUs();
                 r.frac = double(b - r.busy) * 1000.0 / double(now - r.at);
-                r.at = now, r.busy = b, r.measured = true;
-                if (making && r.frac > 0.90 && now >= r.until)
+                r.rate = double(r.pictures) * 1e9 / double(now - r.at);
+                const double hold = GuestVblank().RefreshNs() * double(std::max(1, GuestVblank().HoldMultiple()));
+                r.full = at120 && hold > 0.0 && r.rate >= 0.97 * 1e9 / hold;
+                r.at = now, r.busy = b, r.measured = true, r.pictures = 0;
+                if (making && r.frac > 0.90 && !r.full && now >= r.until)
                 {
                     r.backoff = r.lastTrip && now - r.lastTrip < 60'000'000'000 ? std::min(r.backoff + 1, 3) : 0;
                     r.until = now + (int64_t(10'000'000'000) << r.backoff);
                     r.lastTrip = now;
-                    fprintf(stderr, "[framegen] at 60: the GPU %.0f %% busy with made pictures: none for %d s\n", r.frac * 100.0,
-                        10 << r.backoff);
+                    fprintf(stderr, "[framegen] at %s: the GPU %.0f %% busy with made pictures (the game at %.1f a second): none for %d s\n", rate,
+                        r.frac * 100.0, r.rate, 10 << r.backoff);
                 }
             }
-            const bool room = r.measured && now >= r.until && (r.frac < 0.80 || (making && r.frac <= 0.90));
+            const bool room = r.measured && now >= r.until && (r.frac < 0.80 || (making && r.frac <= 0.90) || r.full);
             if (int(room) != r.state)
             {
-                static int lines = 0;
-                if (lines++ < 40)
-                    fprintf(stderr, "[framegen] at 60: %s (the GPU %.0f %% busy)\n", room ? "room for made pictures" : "no room for made pictures",
-                        r.frac * 100.0);
+                static int lines[2] = {};
+                if (lines[at120 ? 1 : 0]++ < (at120 ? 400 : 40))
+                    fprintf(stderr, "[framegen] at %s: %s (the GPU %.0f %% busy, the game at %.1f a second)\n", rate,
+                        room ? "room for made pictures" : "no room for made pictures", r.frac * 100.0, r.rate);
                 r.state = int(room);
             }
             return room;
+        }
+
+        // NFSC_FRAMEGEN120=0|1|alt:<s> (env.txt, measurements only): generated in-between pictures at 120 or none (the
+        // game's pictures only, Smooth Motion's kept off as while they are made), for this start or in turns (on first).
+        bool FrameGen120Allowed()
+        {
+            static double alt = 0.0;
+            static const int env = [] {
+                const char* v = std::getenv("NFSC_FRAMEGEN120");
+                if (!v)
+                    return 1;
+                if (std::strncmp(v, "alt:", 4) == 0)
+                {
+                    alt = std::max(2.0, std::atof(v + 4));
+                    return 1;
+                }
+                return v[0] == '0' ? 0 : 1;
+            }();
+            if (alt <= 0.0)
+                return env == 1;
+            static const int64_t start = NowNs();
+            static int last = -1;
+            const int now = int64_t(double(NowNs() - start) / (alt * 1e9)) % 2 == 0 ? 1 : 0;
+            if (now != last)
+                fprintf(stderr, "[framegen] at 120: generation %s (NFSC_FRAMEGEN120 alt)\n", now ? "on" : "off"), last = now;
+            return now == 1;
         }
 
         int FrameGenFill()
@@ -6414,7 +6478,7 @@ void main()
                     s_fg60HoleNs = NowNs();
                 // The game at 60 (no refresh left for 2 s), or no room on the GPU (Fg60GpuRoom): nothing kept, no GPU
                 // work at all, until it leaves one.
-                const bool room = Fg60GpuRoom();
+                const bool room = FgGpuRoom(false);
                 if (!s_fg60HoleNs || NowNs() - s_fg60HoleNs > 2'000'000'000 || !room)
                 {
                     keep = false;
@@ -6425,6 +6489,20 @@ void main()
                     s_fgRealAt = s_fg60RealAt;
                     s_fg60RealAt = 0;
                     s_fg60Delayed = false;
+                    return;
+                }
+            }
+            // At 120 (generated in-between pictures, a guest vblank of 2 or more refreshes of a 120 Hz display): made
+            // pictures only while the GPU has room or the game holds its full rate (FgGpuRoom); else none and nothing
+            // kept: the game's pictures shown as with no in-between pictures (Smooth Motion's stay off: FrameGenMaking).
+            if (!at60 && multiple >= 2 && refresh < 10'500'000.0)
+            {
+                const bool allowed = FrameGen120Allowed();
+                if (!allowed || !FgGpuRoom(true))
+                {
+                    keep = false;
+                    framegen::Restart();
+                    (allowed ? s_fgCounts.noRoom120 : s_fgCounts.off120)++;
                     return;
                 }
             }
@@ -6537,16 +6615,21 @@ void main()
                                 "game pictures after them, %llu with a newer one already waiting), t %.2f on average; not made: %llu warming up, "
                                 "%llu the HUD not up, %llu a menu of ours, %llu not chosen or not 120 Hz, %llu too far apart, %llu HDR, %llu in time "
                                 "and %llu no room on the GPU (at 60); GPU "
-                                "%.2f ms a made picture (max %.2f, %u measured)%s\n",
+                                "%.2f ms a made picture (max %.2f, %u measured), its passes: luma levels %.2f, field %.2f, picture %.2f%s\n",
                     sec, (unsigned long long)c.made, (unsigned long long)c.pictures, double(c.pictures) / sec, double(c.made) / sec,
                     (unsigned long long)c.followed, (unsigned long long)c.replaced, c.made ? c.tSum / double(c.made) : 0.0,
                     (unsigned long long)c.warm, (unsigned long long)c.menu, (unsigned long long)c.settings, (unsigned long long)c.chosen,
                     (unsigned long long)c.gap, (unsigned long long)c.format, (unsigned long long)c.inTime, (unsigned long long)c.noRoom,
                     st.gpuN ? st.gpuMs / st.gpuN : 0.0,
-                    st.gpuMaxMs, st.gpuN,
-                    c.moreAsked ? std::format("; fill: {} more made pictures ({} asked for, {} left out for the deadline), GPU {:.2f} ms each "
-                                              "({} measured)", c.more, c.moreAsked, c.moreDeadline, st.moreN ? st.moreMs / st.moreN : 0.0, st.moreN).c_str()
-                                : "");
+                    st.gpuMaxMs, st.gpuN, st.gpuN ? st.levelsMs / st.gpuN : 0.0, st.gpuN ? st.fieldMs / st.gpuN : 0.0,
+                    st.gpuN ? st.composeMs / st.gpuN : 0.0,
+                    (c.moreAsked ? std::format("; fill: {} more made pictures ({} asked for, {} left out for the deadline), GPU {:.2f} ms each "
+                                               "({} measured)", c.more, c.moreAsked, c.moreDeadline, st.moreN ? st.moreMs / st.moreN : 0.0, st.moreN)
+                                 : std::string())
+                        .append(c.noRoom120 || c.off120 ? std::format("; at 120: {} with no room on the GPU, {} in turns without (NFSC_FRAMEGEN120)",
+                                                              c.noRoom120, c.off120)
+                                                        : std::string())
+                        .c_str());
             c = {};
         }
     }
@@ -7130,6 +7213,7 @@ void main()
             {
                 s_frameComponents = s_lastComponents = 0;  // (ours: RGBA8 as it is)
                 s_fgCounts.made++;
+                s_fgMadeNs = NowNs();
                 s_fgCounts.tSum += fgT;
                 if (out.moreCount > 0)
                 {
