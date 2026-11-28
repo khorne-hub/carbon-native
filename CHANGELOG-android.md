@@ -48,8 +48,8 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
   bloom and the final picture) take a fifth less of the GPU, with the same picture: in a race at 60 on a Galaxy S25
   Ultra held at 222 MHz, 4 to 8 % less GPU work for each of the game's frames.
 - On phones with two big cores and the rest small (a moto g06 power), the part that turns the game's drawing into
-  GPU work keeps its big core when the game's render thread wants it too: in the same races in turns, about 1.8 ms
-  less of it per frame and 0.6 more of the game's frames a second.
+  GPU work now goes first on its big core when the game's own drawing thread wants it too: in the same races in turns,
+  it took about 1.8 ms less per frame and the game ran 0.6 frames a second faster (the dips, about the same).
 - Colour styles, contrast, saturation, gamma, temperature, hue and tint, three colour presets of your own, and a **PS1
   mode**.
 - **Field of view** (Graphics, Picture): the driving cameras' field of view from 75 % to 130 % (100 % is the game's);
@@ -182,8 +182,9 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
   resplandor y la imagen final) le cuestan a la GPU un quinto menos, con la misma imagen: en carrera a 60 en un Galaxy
   S25 Ultra clavado en 222 MHz, entre un 4 y un 8 % menos de trabajo de GPU por cada cuadro del juego.
 - En los teléfonos con dos núcleos grandes y el resto chicos (un moto g06 power), la parte que convierte el dibujo del
-  juego en trabajo para la GPU se queda con su núcleo grande cuando el hilo que dibuja del juego también lo quiere: en
-  las mismas carreras por turnos, unos 1,8 ms menos de ella por cuadro y 0,6 cuadros más del juego por segundo.
+  juego en trabajo para la GPU ahora va primero en su núcleo grande cuando el hilo que dibuja del juego también lo
+  quiere: en las mismas carreras por turnos, tardó unos 1,8 ms menos por cuadro y el juego anduvo 0,6 cuadros por
+  segundo más rápido (los bajones, casi iguales).
 - Estilos de color, contraste, saturación, gamma, temperatura, tono y tinte, tres preajustes de color propios, y un
   **modo PS1**.
 - **Campo de visión** (Gráficos, Imagen): el campo de visión de las cámaras de manejo del 75 % al 130 % (100 % es el del
