@@ -99,6 +99,12 @@ namespace hostcpu
         // The nice values of the command processor, the render thread (g2) and the main thread (with our Vulkan
         // recording thread): NFSMW_NICE_VALUES="cp,g2,main" (default -10,-8,-4). NFSMW_NICE_B="cp,g2,main": with
         // NFSMW_NICE=alt, the odd 120-frame windows use these instead of no priorities (an A/B of two sets).
+        // nfsc-cpu8: with exactly two big cores the command processor is -20 by default. On the Moto g06 (two A75,
+        // held at 850-1087 MHz while it charges) the command processor and g2 took each other's core ~120 times a
+        // second (atrace: the command processor 50 ms/s off its core after g2 took it), and the command processor is
+        // the frame's critical path in the heavy scenes (the game waits for it). -20 against -10 in turns (NFSMW_NICE=alt
+        // with NFSMW_NICE_B), three races, 49 pairs of 120-frame windows: the command processor 1.8 ms a frame less
+        // (-2.8, -1.6, -0.9 by race), the game 0.6 frames a second more; its seconds under 28 about the same (100 to 103).
         struct NiceSet { int cp = -10, g2 = -8, main = -4; };
         NiceSet ParseNice(const char* v, NiceSet d)
         {
@@ -106,9 +112,25 @@ namespace hostcpu
                 sscanf(v, "%d,%d,%d", &d.cp, &d.g2, &d.main);
             return d;
         }
-        const NiceSet s_niceA = ParseNice(std::getenv("NFSMW_NICE_VALUES"), {});
+        NiceSet DefaultNice()
+        {
+            NiceSet d;
+            if (s_bigCount == 2)
+                d.cp = -20;
+            return d;
+        }
+        // (Read once the balancer knows the big cores.)
+        const NiceSet& NiceA()
+        {
+            static const NiceSet n = ParseNice(std::getenv("NFSMW_NICE_VALUES"), DefaultNice());
+            return n;
+        }
         const char* const s_niceBText = std::getenv("NFSMW_NICE_B");
-        const NiceSet s_niceB = ParseNice(s_niceBText, s_niceA);
+        const NiceSet& NiceB()
+        {
+            static const NiceSet n = ParseNice(s_niceBText, NiceA());
+            return n;
+        }
 
         bool GuestThreadName(const std::string& name, uint32_t& id)
         {
@@ -207,7 +229,7 @@ namespace hostcpu
                 const bool oddWindow = gpu::FrameCount() / 120 % 2 == 1;
                 // With NFSMW_NICE_B, =alt alternates two sets of priorities (B in the odd windows), never none.
                 const bool niceOn = mode == 1 || (mode == 2 && (oddWindow || s_niceBText));
-                const NiceSet& nice = mode == 2 && s_niceBText && oddWindow ? s_niceB : s_niceA;
+                const NiceSet& nice = mode == 2 && s_niceBText && oddWindow ? NiceB() : NiceA();
                 static bool niceWas = false;
                 static std::vector<Seen> ours;  // ranked at the last placement tick
                 if (placeTick || niceOn != niceWas)
@@ -365,7 +387,7 @@ namespace hostcpu
                     std::string line;
                     for (const Row& r : rows)
                         line += r.text;
-                    fprintf(stderr, "[threads] %s:%s\n", !niceOn ? "plain" : &nice == &s_niceB ? "nice-b" : "nice", line.c_str());
+                    fprintf(stderr, "[threads] %s:%s\n", !niceOn ? "plain" : &nice == &NiceB() ? "nice-b" : "nice", line.c_str());
                 }
             }
         }
@@ -403,6 +425,8 @@ namespace hostcpu
                 return false;
             fprintf(stderr, "[cpu] big cores %s, little ones %s: our busiest threads on the big ones (every 2 s)\n",
                 CpuList(s_bigSet).c_str(), CpuList(s_littleSet).c_str());
+            if (NiceMode() != 0)
+                fprintf(stderr, "[cpu] priorities: command processor nice %d, g2 %d, main thread %d\n", NiceA().cp, NiceA().g2, NiceA().main);
             std::thread(BalanceLoop).detach();
             return true;
         }
