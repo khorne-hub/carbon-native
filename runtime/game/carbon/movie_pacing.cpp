@@ -140,10 +140,25 @@ PPC_FUNC(sub_826E31B0)
             PPC_STORE_U32(device + kDeviceTarget, last + 1);
     }
 
+    // A game frame due at a guest vblank that has fired already (the last
+    // frame's target plus the interval is no later than the vblanks counted):
+    // the callback queues it for the next one, which at Frame Rate 30 the
+    // Vsync thread may fire a refresh early (video::VblankShiftOn).
+    uint32_t lateAt = 0;
+    bool late = false;
+    if (device && !movie && !hold)
+    {
+        const uint32_t interval = (arg >> 8) & 0xF;
+        lateAt = PPC_LOAD_U32(device + kDeviceVblanks);
+        late = interval != 0 && PPC_LOAD_U32(device + kDeviceTarget) + interval <= lateAt;
+    }
+
     __imp__sub_826E31B0(ctx, base);
     if (!device)
         return;
     const uint32_t target = PPC_LOAD_U32(device + kDeviceTarget);
+    if (late && target == lateAt + 1 && video::GuestVblankDivider() == 2)
+        video::NoteLateSwap();
     if (hold)
         s.held++;
     // The previous frame was on screen from its target to this one's.

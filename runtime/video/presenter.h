@@ -127,6 +127,27 @@ namespace video
     // Android: on (NFSC_HOLD_DIVIDER=0 off, alt:<s> on and off every <s>
     // seconds, for A/B in one run); elsewhere off (NFSC_HOLD_DIVIDER=1 on).
     bool HoldAtDivider();
+    // Frame Rate 30 (a guest vblank every other refresh): a game frame whose
+    // swap came after the guest vblank it was due at (D3D's swap callback:
+    // game/carbon/movie_pacing.cpp) is queued for the next one, two refreshes
+    // on, so the one before stays 66.7 ms on screen. With this on, the guest
+    // vblank fires at the refresh between instead (gpu/command_processor.cpp's
+    // Vsync thread) and keeps that phase: 50 ms. Each such vblank is one world
+    // step, not two (game/carbon/frame_time.cpp). Not while generated pictures
+    // fill the refresh between (FrameGenChosen). Android: on (NFSC_VBLANK_SHIFT=0
+    // off); elsewhere off (=1 on); =alt only in odd 120-frame windows (A/B in
+    // one run).
+    bool VblankShiftOn();
+    // The swap callback (command processor thread): this game frame missed its
+    // guest vblank and waits for the next one.
+    void NoteLateSwap();
+    // Vsync thread, at the refresh between two guest vblanks: a late frame
+    // was noted since the last guest vblank (taken: cleared).
+    bool TakeLateSwap();
+    // Vsync thread: the guest vblank about to fire is a refresh early.
+    void NoteShortGuestVblank();
+    // Any thread: guest vblanks fired a refresh early so far.
+    uint64_t ShortGuestVblanks();
     // Development (Android's poke.txt, "set tone|ui N"; -2 leaves one as it is): the picture's tone pass forced
     // (-1 or 1 the setting's, 0 none) and the UI left out (0) for measuring the pass.
     void SetPresentDev(int tone, int ui);

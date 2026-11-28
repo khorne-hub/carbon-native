@@ -136,6 +136,10 @@ void GameFrameTime(PPCRegister& r3)
     static uint64_t last = 0;
     uint64_t now = video::GuestVblanks(), vblanks = now - last;
     last = now;
+    // Of those, the ones fired a refresh early for a late frame (video::VblankShiftOn).
+    static uint64_t lastShort = 0;
+    const uint64_t shortNow = video::ShortGuestVblanks(), shorts = shortNow - lastShort;
+    lastShort = shortNow;
     s_frames.fetch_add(1, std::memory_order_relaxed);
     s_givenSixtieths = 0;
     double measuredMs = double(int32_t(r3.u32)) / 65536.0;
@@ -157,6 +161,9 @@ void GameFrameTime(PPCRegister& r3)
         return;
     }
     int divider = video::GuestVblankDivider();
+    // At Frame Rate 30 such a vblank is half of one (a refresh): game time keeps to the refreshes.
+    if (shorts && divider == 2)
+        s_whole.ahead = std::min(s_whole.ahead + 0.5 * double(shorts), game::WholeVblanks::kSlack);
     uint64_t given = s_whole.Give(measuredMs, vblanks, refreshMs * divider);
     if (!given)
         return;

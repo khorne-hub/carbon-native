@@ -8573,6 +8573,58 @@ void main()
         s_guestVblanks.fetch_add(1, std::memory_order_release);
     }
 
+    namespace
+    {
+        // GuestVblanks() when the swap callback last noted a late frame (~0: none), and the short vblanks fired.
+        std::atomic<uint64_t> s_lateSwapAt{ ~uint64_t(0) };
+        std::atomic<uint64_t> s_shortVblanks{ 0 };
+    }
+
+    bool VblankShiftOn()
+    {
+        static const int mode = [] {
+            // (Measured on the Moto g06 at Frame Rate 30, NFSC_VBLANK_SHIFT=alt, two races: frames of 58-80 ms 301 -> 49,
+            // 0.5 more frames a second, seconds under 28 42 of 156 -> 31 of 151, game time 1.00 in both.)
+            const char* v = std::getenv("NFSC_VBLANK_SHIFT");
+#ifdef __ANDROID__
+            int m = 1;
+#else
+            int m = 0;
+#endif
+            if (v)
+                m = std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+            fprintf(stderr, "[vblank] Frame Rate 30, a frame late for its guest vblank: %s\n",
+                m == 1 ? "out at the next refresh (NFSC_VBLANK_SHIFT=1)" : m == 2 ? "at the next refresh in odd 120-frame windows (NFSC_VBLANK_SHIFT=alt)"
+                                                  : "out at the next guest vblank");
+            return m;
+        }();
+        return mode == 1 || (mode == 2 && gpu::renderer::FrameCount() / 120 % 2 == 1);
+    }
+
+    void NoteLateSwap()
+    {
+        s_lateSwapAt.store(s_guestVblanks.load(std::memory_order_acquire), std::memory_order_release);
+    }
+
+    bool TakeLateSwap()
+    {
+        const uint64_t at = s_lateSwapAt.load(std::memory_order_acquire);
+        if (at != s_guestVblanks.load(std::memory_order_acquire))
+            return false;
+        s_lateSwapAt.store(~uint64_t(0), std::memory_order_relaxed);
+        return true;
+    }
+
+    void NoteShortGuestVblank()
+    {
+        s_shortVblanks.fetch_add(1, std::memory_order_release);
+    }
+
+    uint64_t ShortGuestVblanks()
+    {
+        return s_shortVblanks.load(std::memory_order_acquire);
+    }
+
     bool HfrGrid(double& periodNs, int64_t& gridNs)
     {
         if (GuestVblankDivider() != 1)

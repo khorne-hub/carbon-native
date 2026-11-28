@@ -1956,29 +1956,49 @@ namespace gpu
                 next = now();
             } while (guesttime::Suspended() || guesttime::PausedNs() != paused);
             bool locked = false;
-            uint64_t slips = 0, count = 0, holdChanges = 0;
+            uint64_t slips = 0, count = 0, holdChanges = 0, shortLogged = 0;
+            // To `t` in guest time: a suspension before it moves it on by
+            // exactly the time suspended, so the guest sees one ordinary
+            // period across it, and no vblank fires, queues or is replayed
+            // meanwhile.
+            auto sleepTo = [&](int64_t& t) {
+                while (true)
+                {
+                    std::this_thread::sleep_until(steady_clock::time_point(nanoseconds(t)));
+                    guesttime::WaitWhileSuspended();
+                    int64_t nowPaused = guesttime::PausedNs();
+                    if (nowPaused == paused)
+                        break;
+                    t += nowPaused - paused;
+                    paused = nowPaused;
+                    clock.Resumed();
+                }
+            };
             while (true)
             {
                 const int divider = video::GuestVblankDivider();
                 clock.SetDivider(divider, video::HoldAtDivider());
                 next = clock.Next(next);
+                bool early = false;
                 for (int k = divider; k > 1; k--)  // Frame Rate 30: every other refresh
-                    next = clock.Next(next);
-                // To the vblank in guest time: a suspension before it moves
-                // it on by exactly the time suspended, so the guest sees one
-                // ordinary period across it, and no vblank fires, queues or
-                // is replayed meanwhile.
-                while (true)
                 {
-                    std::this_thread::sleep_until(steady_clock::time_point(nanoseconds(next)));
-                    guesttime::WaitWhileSuspended();
-                    int64_t nowPaused = guesttime::PausedNs();
-                    if (nowPaused == paused)
-                        break;
-                    next += nowPaused - paused;
-                    paused = nowPaused;
-                    clock.Resumed();
+                    // A frame that missed the last guest vblank goes out at
+                    // this refresh instead of the next guest vblank's
+                    // (video::VblankShiftOn), which keeps the new phase.
+                    if (divider == 2 && video::VblankShiftOn())
+                    {
+                        sleepTo(next);
+                        if (!video::FrameGenChosen() && video::TakeLateSwap())
+                        {
+                            early = true;
+                            break;
+                        }
+                    }
+                    next = clock.Next(next);
                 }
+                sleepTo(next);
+                if (early)
+                    video::NoteShortGuestVblank();
                 const int64_t fired = now();
                 video::NoteGuestVblank(fired);
                 s_counter++;
@@ -1987,6 +2007,12 @@ namespace gpu
                 NotifyWork(WorkSource::Vblank);  // what the handler stored may be what a WAIT_REG_MEM polls
                 timing.Add(fired - next, now() - fired);
                 auto status = clock.GetStatus();
+                if (const uint64_t shorts = video::ShortGuestVblanks(); count % 600 == 0 && shorts != shortLogged)
+                {
+                    fprintf(stderr, "[vblank] %llu guest vblanks so far a refresh early, for frames late for theirs (NFSC_VBLANK_SHIFT)\n",
+                        (unsigned long long)shorts);
+                    shortLogged = shorts;
+                }
                 if (status.locked != locked || status.slips != slips || status.extraChanges != holdChanges || ++count % 3600 == 0)
                 {
                     LogVblank(status, timing, timerName);
