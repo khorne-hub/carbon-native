@@ -993,8 +993,8 @@ namespace port
                     if (Choice(L("Cuadros intermedios", "In-between pictures"), &k, kinds, 2,
                             L("Cómo se hace el cuadro que va entre cada dos del juego a 90/120. Generados: el juego dibuja solo sus "
                               "cuadros y cada intermedio se arma de los dos que lo rodean, siguiendo el movimiento, sin dibujar la "
-                              "escena otra vez: cuesta poco. Solo se arman cuando la GPU tiene lugar (o el juego ya llega a sus 60): nunca a "
-                              "costa de cuadros del juego; con la GPU llena se ven solo los del juego. "
+                              "escena otra vez: cuesta poco. Nunca a costa de cuadros del juego: se arman solo con lugar en la GPU y, si con "
+                              "ellos el juego va más lento, se dejan de armar un rato (se ven solo los del juego). "
                               "En objetos finos que pasan muy rápido (postes, palmeras) y en los brillos de la ciudad puede verse un "
                               "defecto breve, y suma 8 ms de retraso. El HUD, los controles táctiles y los menús no se deforman; "
                               "solo se generan con el HUD del juego a la vista (en menús, películas, pausa y la cámara de espera se "
@@ -1003,8 +1003,8 @@ namespace port
                               "(si el juego arrancó a 60, desde el próximo arranque; hasta entonces, generados).",
                                 "How the picture between each two of the game's is made at 90/120. Generated: the game draws only its "
                                 "own pictures and each in-between one is built from the two around it, following the motion, without "
-                                "drawing the scene again: cheap. They are made only while the GPU has room (or the game already holds its 60): "
-                                "never at the cost of the game's own pictures; with the GPU full only the game's are shown. Thin things passing "
+                                "drawing the scene again: cheap. Never at the cost of the game's own pictures: they are made only with room on the "
+                                "GPU, and when the game runs slower with them they stop for a while (only the game's are shown). Thin things passing "
                                 "very fast (poles, palms) and the city's glows may show a brief flaw, and it adds 8 ms of delay. The "
                                 "HUD, the touch controls and the menus are never warped; they are made only with the game's HUD up "
                                 "(in menus, movies, the pause and the idle camera they are redrawn). 120 Hz only (at 90 they are "

@@ -6158,25 +6158,40 @@ void main()
             return refresh > 15'000'000.0 && refresh < 18'500'000.0 && port::FrameGen60Wanted();
         }
 
-        // The GPU's room (nfsc-fg60, at 60): on the Anbernic, GPU-bound at 45 a second, a made picture took 6 ms of its
+        // The GPU's room at 60 (nfsc-fg60): on the Anbernic, GPU-bound at 45 a second, a made picture took 6 ms of its
         // Mali-G57 and with them the game fell from 45 to 37 a second (43 shown instead of 45: a loss). So pictures are
         // made only while the GPU has room: its busy share over each 2 s (the renderer's submissions, with the presenter's
         // work between them) under 80 % to start, up to 90 % while making them; over that while making them, none for 10 s
         // (20, 40, 80 s if it trips again within a minute). NFSC_FRAMEGEN60_ROOM=0: no such check (measurements).
-        // At 120 too (nfsc-fg120, the owner: frame generation is only an extra, it must never cost the game's own
-        // pictures): on the Galaxy with its GPU held at 222 MHz by the heat, generated in-between pictures (one a game
-        // picture there, ~2.5 ms of GPU each and the presenter's pass on twice the pictures) took the game from 48 to ~40
-        // a second. There the game holding its full rate (a picture each hold of the lock: 60 a second at 120 Hz) is room
-        // as well: what the made pictures cost then comes out of time the game waits for its vblank anyway; a trip needs
-        // the game under it too. NFSC_FRAMEGEN120_ROOM=0: no such check; =alt:<s>: with and without it in turns.
         struct FgRoom
         {
             int64_t at = 0, until = 0, lastTrip = 0;
             uint64_t busy = 0;
-            double frac = 1.0, rate = 0.0;
-            int backoff = 0, state = -1, pictures = 0;
-            bool measured = false, full = false;
-        } s_fg60Room, s_fg120Room;
+            double frac = 1.0;
+            int backoff = 0, state = -1;
+            bool measured = false;
+        } s_fg60Room;
+
+        // At 120 (nfsc-fg120): the same busy share, and the game's own rate watched. On the Galaxy with the owner's Game
+        // Booster profile the made pictures cost the game's pictures even with the GPU 80 % busy at half the 3D
+        // resolution (60 -> 53 a second): with them the GPU settled at 222 MHz and the CPU's caps fell (1555/1689 ->
+        // 1152/1401 MHz, the command processor 7.7 -> 10.5 ms a frame). So, by 2 s windows of the game's pictures:
+        //  - off: the game's rate without them (its last windows: the base);
+        //  - a try: when the busy share with them (twice the made picture's GPU time a game picture) would stay under
+        //    90 %, or the game holds its full rate (60 a second at 120 Hz) under 90 % busy (the clock may rise for them);
+        //  - on: stopped as soon as the game runs under its base (by 1.5 a second or 3 %), or under 90 % of its rate with
+        //    the GPU over 90 % in the first half second; every 45 s a probe of 2 s without them: if the game runs faster
+        //    then, they stop.
+        // Each stop pauses them 10 s, doubled for each try in a row that failed (up to 320 s), back to 10 s after 30 s of
+        // made pictures that held. NFSC_FRAMEGEN120_ROOM=0: no such check; =alt:<s>: with and without it in turns.
+        struct Fg120Room
+        {
+            int64_t at = 0, until = 0, since = 0, nextProbe = 0, baseAt = 0;
+            uint64_t busy = 0;
+            int pictures = 0, mode = 0, backoff = 0, fails = 0;  // mode 0 off, 1 making, 2 a probe without them
+            double frac = 1.0, rate = 0.0, base = 0.0, madeRate = 0.0;
+            bool measured = false;
+        } s_fg120Room;
 
         bool FgRoomChecked(bool at120)
         {
@@ -6202,46 +6217,145 @@ void main()
             return now != 0;
         }
 
+        bool FgGpuRoom(bool at120);
+
+        bool Fg120GpuRoom()
+        {
+            Fg120Room& r = s_fg120Room;
+            const int64_t now = NowNs();
+            r.pictures++;
+            auto restart = [&](int64_t t) { r.at = t, r.busy = gpu::renderer::GpuBusyUs(), r.pictures = 0; };
+            auto say = [&](const char* what) {
+                static int lines = 0;
+                if (lines++ < 400)
+                    fprintf(stderr, "[framegen] at 120: %s (the GPU %.0f %% busy, the game at %.1f a second; without them %.1f)\n", what,
+                        r.frac * 100.0, r.rate, r.base);
+            };
+            auto stop = [&](const char* why) {
+                r.fails = r.since && now - r.since >= 30'000'000'000 ? 0 : r.fails + 1;
+                r.backoff = std::min(std::max(r.fails - 1, 0), 5);
+                r.until = now + (int64_t(10'000'000'000) << r.backoff);
+                r.mode = 0, r.since = 0;
+                restart(now);
+                static int lines = 0;
+                if (lines++ < 400)
+                    fprintf(stderr, "[framegen] at 120: made pictures stopped, %s (the GPU %.0f %% busy, the game at %.1f a second, %.1f without "
+                                    "them): none for %d s\n", why, r.frac * 100.0, r.rate, r.base, 10 << r.backoff);
+            };
+            if (!r.at || now - r.at > 10'000'000'000)
+            {
+                // (a start, or back after a while: the HUD was down, a menu, a load)
+                restart(now);
+                r.measured = false, r.mode = 0, r.since = 0;
+                return false;
+            }
+            const double hold = GuestVblank().RefreshNs() * double(std::max(1, GuestVblank().HoldMultiple()));
+            const double fullRate = hold > 0.0 ? 1e9 / hold : 60.0;
+            const double margin = std::max(1.5, 0.03 * r.base);
+            if (now - r.at >= 2'000'000'000)
+            {
+                const uint64_t b = gpu::renderer::GpuBusyUs();
+                r.frac = double(b - r.busy) * 1000.0 / double(now - r.at);
+                r.rate = double(r.pictures) * 1e9 / double(now - r.at);
+                r.measured = true;
+                restart(now);
+                if (r.mode == 0)
+                {
+                    r.base = r.baseAt && now - r.baseAt < 6'000'000'000 ? 0.5 * (r.base + r.rate) : r.rate;
+                    r.baseAt = now;
+                }
+                else if (r.mode == 2)
+                {
+                    // The probe: the game's rate without them now, against with them just before.
+                    r.base = r.rate, r.baseAt = now;
+                    if (r.rate > r.madeRate + std::max(1.5, 0.03 * r.rate))
+                        stop("the game faster without them (a probe)");
+                    else
+                    {
+                        r.mode = 1, r.nextProbe = now + 45'000'000'000;
+                        say("made pictures again after a probe");
+                    }
+                    return r.mode == 1;
+                }
+                else
+                {
+                    r.madeRate = r.rate;
+                    const bool full = r.rate >= 0.97 * fullRate;
+                    if (r.baseAt && now - r.baseAt < 90'000'000'000 && r.rate < r.base - margin)
+                        stop("the game under its rate without them");
+                    else if (r.frac > 0.90 && !full)
+                        stop("the GPU full");
+                    else if (now >= r.nextProbe)
+                    {
+                        r.mode = 2;
+                        say("a probe without made pictures for 2 s");
+                        return false;
+                    }
+                }
+            }
+            else if (r.mode == 1 && r.since && now - r.since < 2'600'000'000 && now - r.at >= 500'000'000)
+            {
+                // The first 2 s of a try checked every half second: one that takes the game well under its rate stops at
+                // once (on the Galaxy at 222 MHz a try at 98 % busy took the game from 60 to 32-46 a second for 2 s).
+                const double frac = double(gpu::renderer::GpuBusyUs() - r.busy) * 1000.0 / double(now - r.at);
+                const double rateNow = double(r.pictures) * 1e9 / double(now - r.at);
+                if (rateNow < std::min(0.90 * fullRate, r.base - margin) && (frac > 0.90 || rateNow < 0.85 * r.base))
+                {
+                    r.frac = frac, r.rate = rateNow;
+                    stop("the game under its rate in the first half second");
+                }
+            }
+            if (r.mode == 0 && r.measured && now >= r.until && now - r.at < 100'000'000)
+            {
+                // (a try starts on a window's start: its first window has made pictures only)
+                const double ms = framegen::RecentGpuMs() > 0.0 ? 2.0 * framegen::RecentGpuMs() : 4.0;
+                const double expected = r.frac + std::min(r.rate, fullRate) * ms / 1000.0;
+                const bool full = r.rate >= 0.97 * fullRate;
+                if (expected < 0.90 || (full && r.frac <= 0.90))
+                {
+                    r.mode = 1, r.since = now, r.nextProbe = now + 45'000'000'000;
+                    restart(now);
+                    say("a try with made pictures");
+                }
+            }
+            return r.mode == 1;
+        }
+
         bool FgGpuRoom(bool at120)
         {
             if (!FgRoomChecked(at120))
                 return true;
-            FgRoom& r = at120 ? s_fg120Room : s_fg60Room;
-            const char* rate = at120 ? "120" : "60";
+            if (at120)
+                return Fg120GpuRoom();
+            FgRoom& r = s_fg60Room;
             const int64_t now = NowNs();
-            const int64_t madeNs = at120 ? s_fgMadeNs : s_fg60MadeNs;
-            const bool making = madeNs && now - madeNs < 2'000'000'000;
-            r.pictures++;
+            const bool making = s_fg60MadeNs && now - s_fg60MadeNs < 2'000'000'000;
             if (!r.at || now - r.at > 10'000'000'000)
             {
-                // (a start, or back after a while)
-                r.at = now, r.busy = gpu::renderer::GpuBusyUs(), r.measured = false, r.pictures = 0, r.full = false;
+                r.at = now, r.busy = gpu::renderer::GpuBusyUs(), r.measured = false;  // (a start, or back after a while)
                 return false;
             }
             if (now - r.at >= 2'000'000'000)
             {
                 const uint64_t b = gpu::renderer::GpuBusyUs();
                 r.frac = double(b - r.busy) * 1000.0 / double(now - r.at);
-                r.rate = double(r.pictures) * 1e9 / double(now - r.at);
-                const double hold = GuestVblank().RefreshNs() * double(std::max(1, GuestVblank().HoldMultiple()));
-                r.full = at120 && hold > 0.0 && r.rate >= 0.97 * 1e9 / hold;
-                r.at = now, r.busy = b, r.measured = true, r.pictures = 0;
-                if (making && r.frac > 0.90 && !r.full && now >= r.until)
+                r.at = now, r.busy = b, r.measured = true;
+                if (making && r.frac > 0.90 && now >= r.until)
                 {
                     r.backoff = r.lastTrip && now - r.lastTrip < 60'000'000'000 ? std::min(r.backoff + 1, 3) : 0;
                     r.until = now + (int64_t(10'000'000'000) << r.backoff);
                     r.lastTrip = now;
-                    fprintf(stderr, "[framegen] at %s: the GPU %.0f %% busy with made pictures (the game at %.1f a second): none for %d s\n", rate,
-                        r.frac * 100.0, r.rate, 10 << r.backoff);
+                    fprintf(stderr, "[framegen] at 60: the GPU %.0f %% busy with made pictures: none for %d s\n", r.frac * 100.0,
+                        10 << r.backoff);
                 }
             }
-            const bool room = r.measured && now >= r.until && (r.frac < 0.80 || (making && r.frac <= 0.90) || r.full);
+            const bool room = r.measured && now >= r.until && (r.frac < 0.80 || (making && r.frac <= 0.90));
             if (int(room) != r.state)
             {
-                static int lines[2] = {};
-                if (lines[at120 ? 1 : 0]++ < (at120 ? 400 : 40))
-                    fprintf(stderr, "[framegen] at %s: %s (the GPU %.0f %% busy, the game at %.1f a second)\n", rate,
-                        room ? "room for made pictures" : "no room for made pictures", r.frac * 100.0, r.rate);
+                static int lines = 0;
+                if (lines++ < 40)
+                    fprintf(stderr, "[framegen] at 60: %s (the GPU %.0f %% busy)\n", room ? "room for made pictures" : "no room for made pictures",
+                        r.frac * 100.0);
                 r.state = int(room);
             }
             return room;
