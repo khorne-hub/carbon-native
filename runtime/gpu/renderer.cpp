@@ -1481,6 +1481,18 @@ namespace gpu::renderer
         std::string s_loggedTextureFetch;
         uint32_t s_drawsSinceCheck = 0;
         bool s_submitAfterDraw = false;  // mid-batch submit to a starving GPU (eager writes)
+        // nfsc-gpu12: NFSC_MIDPASS_HOLD: the command processor's own submits inside an open pass (the hunger one every
+        // 128 draws, SubmitIfIdle after a batch, SubmitIfDue when it waits for commands) only with nothing in flight: while
+        // the GPU has work they gain nothing, and on a tile GPU such a submit ends the pass, its targets stored and loaded
+        // again (on the Moto's Mali-G52 the race scene's 640x368 RGBA16F + D32S8, ~3 MB each way). A guest thread waiting
+        // on recorded work (write-watch guard, WAIT_REG_MEM: Submit) still gets its submit at once. Off by default
+        // (measurement: =1 on, =alt in odd 120-frame windows). Moto g06 race, same-run windows: the scene's passes 4.9 ->
+        // 3.3 a frame and their GPU time -0.9 ms a frame, but the GPU waits longer for the work (gaps +0.5-1.1 ms a frame)
+        // and frames of 40+ ms went up (59 -> 67, 57 -> 75 in two runs): not a gain.
+        const int s_midPassHoldMode = [] {
+            const char* v = std::getenv("NFSC_MIDPASS_HOLD");
+            return !v ? 0 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+        }();
         double s_queueLockUs = 0, s_queueSubmitUs = 0;  // waiting for the queue lock, in vkQueueSubmit
         // The same, always counted, for the presenter's [ritmo] line (TakeSubmitTimes): sums and the longest, in ns.
         std::atomic<uint64_t> s_cpLockNs{ 0 }, s_cpLockMaxNs{ 0 }, s_cpSubmitNs{ 0 }, s_cpSubmitMaxNs{ 0 }, s_cpSubmits{ 0 };
@@ -3317,7 +3329,13 @@ namespace gpu::renderer
         // and each shader pair keeping the whole target, once.
         // On by default with kLighterPasses (Apple: iPad Pro M2 GPU-bound at
         // 2x, same-run windows: executing -1.0 ms), else off; =0 turns it off.
+        // Android: on by default with ARM's driver (Mali, set at Initialize; nfsc-gpu12, Moto g06 race, same-run
+        // windows: the cars' reflection cube's faces 256x256 instead of 1280x896, the GPU's passes -0.65 ms a frame).
+#ifdef __ANDROID__
+        uint32_t s_untiledArea = [] {
+#else
         PASS_CONST uint32_t s_untiledArea = [] {
+#endif
             const char* v = std::getenv("NFSMW_UNTILED_AREA");
             return !v ? (kLighterPasses ? 1u : 0u) : v[0] == '1' ? 1u : strcmp(v, "alt") == 0 ? 2u : 0u;
         }();
@@ -3812,6 +3830,10 @@ namespace gpu::renderer
         RenderTarget* s_passColor[4] = {};
         RenderTarget* s_passDepth = nullptr;
         bool s_passActive = false;
+        bool MidPassHold()  // (NFSC_MIDPASS_HOLD)
+        {
+            return s_passActive && (s_midPassHoldMode == 1 || (s_midPassHoldMode == 2 && s_frame / 120 % 2 == 1));
+        }
         VkExtent2D s_passExtent{};  // the attachments' common size
         VkRect2D s_passArea{};      // what this pass loads and stores (tile GPUs move only this)
         // NFSMW_PASS_MERGE bitmask (Draw; default 3 with kFewerPasses, else
@@ -4176,6 +4198,28 @@ namespace gpu::renderer
                 (unsigned long long)s_idem.same, (unsigned long long)s_idem.differ);
         }
 
+        // nfsc-gpu12 (NFSC_CARRY_DRAW, LowCarry): the 1x picture's carry as a draw at the start of the 1x target's own
+        // pass. BeginPass: a target the carry draws over the whole pass area (s_carryLoad) isn't loaded.
+        struct CarryLoad
+        {
+            RenderTarget* rt = nullptr;
+            VkRect2D rect{};
+        };
+        CarryLoad s_carryLoad;
+        // On by default with ARM's driver (set at Initialize), for an 8-bit 1x image (the one after the grade, NFSMW_LDR_HUD:
+        // the only one checked); =1 on, =alt in odd 120-frame windows, =0 off (the blit, as before). NFSC_CARRY_CHECK=<n>
+        // (measurement, any format): every n-th carry is the blit and then the draw over it, the rectangle's bytes copied
+        // after each and compared at the swap ([idem] check lines: identical means the draw leaves the very bytes the blit
+        // did). Moto g06 (Mali-G52), menus and a race: 2,382 checks of 1280x720 RGBA8, all identical.
+        int s_carryDrawMode = [] {
+            const char* v = std::getenv("NFSC_CARRY_DRAW");
+            return !v ? -1 : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+        }();
+        const uint32_t s_carryCheck = [] { const char* v = std::getenv("NFSC_CARRY_CHECK"); return v ? uint32_t(std::max(0, std::atoi(v))) : 0u; }();
+        uint64_t s_carries = 0, s_carryDraws = 0;
+        bool EnsureCarryPipeline(VkFormat format);
+        void CarryDraw(RenderTarget* low, RenderTarget* hi, const VkImageBlit& b);
+
         void BeginPass(RenderTarget* const color[4], RenderTarget* depth, VkRect2D area)
         {
             bool sameTargets = s_passActive && depth == s_passDepth && std::equal(color, color + 4, s_passColor);
@@ -4295,6 +4339,11 @@ namespace gpu::renderer
                 }
                 it = s_pendingClears.erase(it);
             }
+            // nfsc-gpu12: the carry (LowCarry) draws every pixel of this pass's area of its target first.
+            if (s_carryLoad.rt && Contains(s_carryLoad.rect, s_passArea))
+                for (int i = 0; i < 4; i++)
+                    if (color[i] == s_carryLoad.rt && colors[i].loadOp == VK_ATTACHMENT_LOAD_OP_LOAD)
+                        colors[i].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
             // A depth target whose image a texture samples in place (or a
             // deferred resolve still reads) gets an image of its own first:
             // a fresh one when this pass clears all of it, else the deferred
@@ -4322,7 +4371,7 @@ namespace gpu::renderer
             }
             if (s_profiling && s_passQueryNext + 2 <= 512)
             {
-                char desc[256];
+                char desc[384];
                 int n = snprintf(desc, sizeof(desc), "area %ux%u@%d,%d", s_passArea.extent.width, s_passArea.extent.height,
                     s_passArea.offset.x, s_passArea.offset.y);
                 for (int i = 0; i < 4; i++)
@@ -4330,6 +4379,29 @@ namespace gpu::renderer
                         n += snprintf(desc + n, sizeof(desc) - n, " C%d[b%u f%u p%u]", i, color[i]->base, color[i]->format, color[i]->pitch);
                 if (depth)
                     n += snprintf(desc + n, sizeof(desc) - n, " D[b%u p%u]", depth->base, depth->pitch);
+                // nfsc-gpu12: each attachment's load/store ops (L load, C clear, - don't care; S store) and the host bytes
+                // of the attachments over the area (each loaded and stored at most once).
+                auto op = [](const VkRenderingAttachmentInfoKHR& a) {
+                    std::string t;
+                    t += a.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ? 'L' : a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ? 'C' : '-';
+                    t += a.storeOp == VK_ATTACHMENT_STORE_OP_STORE ? 'S' : '-';
+                    return t;
+                };
+                std::string ops;
+                const uint64_t px = uint64_t(s_passArea.extent.width) * s_passArea.extent.height;
+                uint64_t bytes = 0;
+                for (int i = 0; i < 4; i++)
+                    if (color[i])
+                    {
+                        ops += std::format("{}C{}", ops.empty() ? "" : " ", i) + op(colors[i]);
+                        bytes += px * IdemTexelBytes(*color[i], 0);
+                    }
+                if (depth)
+                {
+                    ops += std::string(ops.empty() ? "" : " ") + "D" + op(ds) + "S" + op(*ri.pStencilAttachment);
+                    bytes += px * 5;
+                }
+                n += snprintf(desc + n, sizeof(desc) - n, " ops %s %.1fMB", ops.c_str(), double(bytes) / 1048576.0);
                 vkCmdResetQueryPool(s_cmd, s_passQueries, s_passQueryNext, 2);
                 vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_passQueries, s_passQueryNext);
                 GapCounters now{ s_stats.resolves, s_stats.uploads, s_stats.submits, writewatch::GetGuardStats().uploadBytes };
@@ -4463,12 +4535,58 @@ namespace gpu::renderer
             b.dstOffsets[0] = { hi->scale.x.EdgeAt(r.x0), hi->scale.y.EdgeAt(r.y0), 0 };
             b.dstOffsets[1] = { std::min<int32_t>(hi->scale.x.EdgeAt(r.x1), int32_t(hi->width)),
                 std::min<int32_t>(hi->scale.y.EdgeAt(r.y1), int32_t(hi->height)), 1 };
+            // nfsc-gpu12 (NFSC_CARRY_DRAW): the carry as the first draw of the 1x target's pass (hi alone over the carry's
+            // rectangle, not loaded: the draw writes all of it); the draw after it (the HUD's first) goes on in that pass
+            // when its targets and area are those, so the 1x image is neither stored here nor loaded again by the HUD. Else
+            // its own pass begins (this one stored): the same bytes either way.
+            const VkRect2D dst{ { b.dstOffsets[0].x, b.dstOffsets[0].y },
+                { uint32_t(std::max(b.dstOffsets[1].x - b.dstOffsets[0].x, 0)), uint32_t(std::max(b.dstOffsets[1].y - b.dstOffsets[0].y, 0)) } };
+            const bool drawNow = s_carryDrawMode == 1 || (s_carryDrawMode == 2 && s_frame / 120 % 2 == 1);
+            const bool drawOk = (drawNow || s_carryCheck) && (s_carryCheck || hi->vkFormat == VK_FORMAT_R8G8B8A8_UNORM) &&
+                dst.extent.width && dst.extent.height && b.srcOffsets[1].x > b.srcOffsets[0].x &&
+                b.srcOffsets[1].y > b.srcOffsets[0].y && EnsureCarryPipeline(hi->vkFormat);
+            const bool check = drawOk && s_carryCheck && ++s_carries % s_carryCheck == 0 && !s_idemPending.on;
+            RenderTarget* const alone[4] = { hi, nullptr, nullptr, nullptr };
+            if (drawOk && drawNow && !check)
+            {
+                s_carryLoad = { hi, dst };
+                BeginPass(alone, nullptr, dst);
+                s_carryLoad = {};
+                CarryDraw(low, hi, b);
+                s_carryDraws++;
+                LogOnce(0x3A01, "3D resolution: the 1x picture's carry is a draw at the start of its pass (%ux%u, NFSC_CARRY_DRAW=0: a blit)",
+                    dst.extent.width, dst.extent.height);
+                return;
+            }
             const bool timed = s_profiling && ProfileWorkBegin(std::format("low grade carry {}x{} -> {}x{}",
                 b.srcOffsets[1].x - b.srcOffsets[0].x, b.srcOffsets[1].y - b.srcOffsets[0].y,
                 b.dstOffsets[1].x - b.dstOffsets[0].x, b.dstOffsets[1].y - b.dstOffsets[0].y));
             vkCmdBlitImage(s_cmd, low->image.image, VK_IMAGE_LAYOUT_GENERAL, hi->image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &b, VK_FILTER_LINEAR);
             FullBarrier();
             ProfileWorkEnd(timed);
+            if (check)
+            {
+                // NFSC_CARRY_CHECK: what the blit left, then the draw over it in its own pass, then what the draw left.
+                RenderTarget* const t[5] = { hi, nullptr, nullptr, nullptr, nullptr };
+                const VkDeviceSize n = IdemCopy(t, dst, 0);
+                if (n)
+                {
+                    s_carryLoad = { hi, dst };
+                    BeginPass(alone, nullptr, dst);
+                    s_carryLoad = {};
+                    CarryDraw(low, hi, b);
+                    if (IdemCopy(t, dst, kIdemHalf) == n)
+                    {
+                        s_idemPending.on = true;
+                        s_idemPending.frame = s_frame;
+                        s_idemPending.vs = s_idemPending.ps = 0;
+                        s_idemPending.bytes = n;
+                        s_idemPending.what = std::format("the carry, blit vs draw: b{} f{} p{} {}x{} vk{} from {}x{}", hi->base, hi->format,
+                            hi->pitch, dst.extent.width, dst.extent.height, uint32_t(hi->vkFormat), b.srcOffsets[1].x - b.srcOffsets[0].x,
+                            b.srcOffsets[1].y - b.srcOffsets[0].y);
+                    }
+                }
+            }
             LogOnce(0x3A00, "3D resolution: the grade drawn low, its target carried up to 1x for the draw after it (%dx%d -> %dx%d)",
                 b.srcOffsets[1].x, b.srcOffsets[1].y, b.dstOffsets[1].x, b.dstOffsets[1].y);
         }
@@ -5036,12 +5154,24 @@ namespace gpu::renderer
         // face's pass loaded and stored 17 times its pixels. Only what those draws drew is read afterwards: a resolve
         // reading past it falls back to the whole target, as any cut (Resolve).
         const bool s_untiledClipOff = [] { const char* v = std::getenv("NFSMW_UNTILED_CLIPOFF"); return !(v && v[0] == '0'); }();
+        // nfsc-gpu12: how recent the union must be: the frame before (1), or on Android one of the last 4 frames that drew
+        // the surface (NFSMW_UNTILED_CLIPOFF_FRAMES): low-end mode draws one cube face every other frame, so the frame
+        // before had none and every face's pass kept the whole 1280x896 (a Moto g06 loaded and stored ~20 MB for it).
+        const uint64_t s_untiledClipOffFrames = [] {
+            const char* v = std::getenv("NFSMW_UNTILED_CLIPOFF_FRAMES");
+#ifdef __ANDROID__
+            return v ? uint64_t(std::max(1, std::atoi(v))) : uint64_t(4);
+#else
+            return v ? uint64_t(std::max(1, std::atoi(v))) : uint64_t(1);
+#endif
+        }();
         bool ClipOffWindow(Rect& ws)
         {
             if (!s_untiledClipOff)
                 return false;
             const TileHistory& t = TileHistoryOf(Reg<reg::RB_SURFACE_INFO>().surface_pitch);
-            if (!t.first || s_frame < t.first + 60 || t.lastFrame != s_frame || t.lastX1 <= 0 || t.lastY1 <= 0)
+            if (!t.first || s_frame < t.first + 60 || !t.lastFrame || t.lastFrame > s_frame || s_frame - t.lastFrame >= s_untiledClipOffFrames ||
+                t.lastX1 <= 0 || t.lastY1 <= 0)
                 return false;
             ws = { 0, 0, t.lastX1, t.lastY1 };
             return true;
@@ -9075,6 +9205,155 @@ void main()
             s_stateEpoch++;  // (the graphics state bound here isn't the draws')
             FullBarrier();
             return true;
+        }
+
+        // nfsc-gpu12 (NFSC_CARRY_DRAW): the carry's draw samples the low image as vkCmdBlitImage with VK_FILTER_LINEAR
+        // does: each destination pixel's centre mapped into the source rectangle (unnormalized coordinates; with
+        // NFSC_CARRY_NORM=1 normalized ones), bilinear, clamped to the image's edges.
+        const bool s_carryNorm = [] { const char* v = std::getenv("NFSC_CARRY_NORM"); return v && v[0] == '1'; }();
+        const char* kCarryFs = R"(#version 460
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(push_constant) uniform P { vec2 scale; vec2 offset; vec2 inv; } p;
+layout(location = 0) out vec4 o;
+void main()
+{
+    vec2 c = gl_FragCoord.xy * p.scale + p.offset;
+#ifdef CARRY_NORM
+    c *= p.inv;
+#endif
+    o = textureLod(src, c, 0.0);
+}
+)";
+        VkSampler s_carrySampler = VK_NULL_HANDLE;
+        VkDescriptorSetLayout s_carrySetLayout = VK_NULL_HANDLE;
+        VkPipelineLayout s_carryLayout = VK_NULL_HANDLE;
+        std::unordered_map<uint32_t, VkPipeline> s_carryPipelines;  // by the 1x image's format (VK_NULL_HANDLE: none)
+        bool EnsureCarryPipeline(VkFormat format)
+        {
+            if (auto it = s_carryPipelines.find(uint32_t(format)); it != s_carryPipelines.end())
+                return it->second != VK_NULL_HANDLE;
+            VkPipeline& pipe = s_carryPipelines[uint32_t(format)];
+            pipe = VK_NULL_HANDLE;
+            std::string log;
+            std::string fsText = kCarryFs;
+            if (s_carryNorm)
+                fsText.insert(fsText.find('\n') + 1, "#define CARRY_NORM 1\n");
+            auto vs = CompileGlsl(kFrontFragVs, GLSLANG_STAGE_VERTEX, log, "");
+            auto fs = CompileGlsl(fsText, GLSLANG_STAGE_FRAGMENT, log, "");
+            if (vs.empty() || fs.empty())
+            {
+                fprintf(stderr, "[renderer] the carry as a draw: shaders failed (off):\n%s\n", log.c_str());
+                return false;
+            }
+            if (!s_carryLayout)
+            {
+                VkSamplerCreateInfo sci{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+                sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+                sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+                sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                sci.unnormalizedCoordinates = s_carryNorm ? VK_FALSE : VK_TRUE;
+                Check(vkCreateSampler(s_dev, &sci, nullptr, &s_carrySampler), "vkCreateSampler(carry)");
+                VkDescriptorSetLayoutBinding b{ 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, &s_carrySampler };
+                VkDescriptorSetLayoutCreateInfo dslci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+                dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+                dslci.bindingCount = 1;
+                dslci.pBindings = &b;
+                Check(pushfb::CreateDescriptorSetLayout(s_dev, &dslci, nullptr, &s_carrySetLayout), "carry set layout");
+                VkPushConstantRange range{ VK_SHADER_STAGE_FRAGMENT_BIT, 0, 24 };
+                VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+                plci.setLayoutCount = 1;
+                plci.pSetLayouts = &s_carrySetLayout;
+                plci.pushConstantRangeCount = 1;
+                plci.pPushConstantRanges = &range;
+                Check(pushfb::CreatePipelineLayout(s_dev, &plci, nullptr, &s_carryLayout), "carry pipeline layout");
+            }
+            VkShaderModule vm = CreateModule(vs), fm = CreateModule(fs);
+            VkPipelineShaderStageCreateInfo stages[2] = {
+                { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vm, "main", nullptr },
+                { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fm, "main", nullptr },
+            };
+            VkPipelineVertexInputStateCreateInfo vi{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+            VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+            ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            VkPipelineViewportStateCreateInfo vp{ VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+            vp.viewportCount = 1;
+            vp.scissorCount = 1;
+            VkPipelineRasterizationStateCreateInfo rs{ VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+            rs.polygonMode = VK_POLYGON_MODE_FILL;
+            rs.cullMode = VK_CULL_MODE_NONE;
+            rs.lineWidth = 1.0f;
+            VkPipelineMultisampleStateCreateInfo ms{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+            ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+            VkPipelineDepthStencilStateCreateInfo dss{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+            VkPipelineColorBlendAttachmentState att[4]{};
+            att[0].colorWriteMask = 0xF;
+            VkPipelineColorBlendStateCreateInfo cb{ VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+            cb.attachmentCount = 4;
+            cb.pAttachments = att;
+            VkDynamicState dyn[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+            VkPipelineDynamicStateCreateInfo ds{ VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+            ds.dynamicStateCount = 2;
+            ds.pDynamicStates = dyn;
+            // (As BeginPass's: four colour attachments, this one first; no depth.)
+            const VkFormat formats[4] = { format, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED };
+            VkPipelineRenderingCreateInfoKHR rci{ VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
+            rci.colorAttachmentCount = 4;
+            rci.pColorAttachmentFormats = formats;
+            VkGraphicsPipelineCreateInfo gpci{ VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+            gpci.pNext = &rci;
+            gpci.stageCount = 2;
+            gpci.pStages = stages;
+            gpci.pVertexInputState = &vi;
+            gpci.pInputAssemblyState = &ia;
+            gpci.pViewportState = &vp;
+            gpci.pRasterizationState = &rs;
+            gpci.pMultisampleState = &ms;
+            gpci.pDepthStencilState = &dss;
+            gpci.pColorBlendState = &cb;
+            gpci.pDynamicState = &ds;
+            gpci.layout = s_carryLayout;
+            VkResult r;
+            {
+                DriverLock driver;
+                r = vkCreateGraphicsPipelines(s_dev, s_pipelineCache, 1, &gpci, nullptr, &pipe);
+            }
+            vkDestroyShaderModule(s_dev, vm, nullptr);
+            vkDestroyShaderModule(s_dev, fm, nullptr);
+            if (r != VK_SUCCESS)
+            {
+                pipe = VK_NULL_HANDLE;
+                fprintf(stderr, "[renderer] the carry as a draw: no pipeline for format %u (%d, a blit)\n", uint32_t(format), int(r));
+                return false;
+            }
+            fprintf(stderr, "[renderer] the carry as a draw: pipeline for format %u%s%s\n", uint32_t(format),
+                s_carryDrawMode == 2 ? " (NFSC_CARRY_DRAW=alt)" : "", s_carryNorm ? " (normalized coordinates)" : "");
+            return true;
+        }
+
+        // Into the open pass (hi its colour 0): the carry over b's destination rectangle.
+        void CarryDraw(RenderTarget* low, RenderTarget* hi, const VkImageBlit& b)
+        {
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_carryPipelines[uint32_t(hi->vkFormat)]);
+            const VkViewport viewport{ 0.0f, 0.0f, float(hi->width), float(hi->height), 0.0f, 1.0f };
+            const VkRect2D scissor{ { b.dstOffsets[0].x, b.dstOffsets[0].y },
+                { uint32_t(b.dstOffsets[1].x - b.dstOffsets[0].x), uint32_t(b.dstOffsets[1].y - b.dstOffsets[0].y) } };
+            vkCmdSetViewport(s_cmd, 0, 1, &viewport);
+            vkCmdSetScissor(s_cmd, 0, 1, &scissor);
+            VkDescriptorImageInfo ii{ VK_NULL_HANDLE, low->sampleView, VK_IMAGE_LAYOUT_GENERAL };
+            VkWriteDescriptorSet w{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                &ii, nullptr, nullptr };
+            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_carryLayout, 0, 1, &w);
+            // Source x = srcX0 + (x - dstX0) * srcW / dstW at each destination pixel's centre x (vkCmdBlitImage's mapping).
+            const float sx = float(b.srcOffsets[1].x - b.srcOffsets[0].x) / float(b.dstOffsets[1].x - b.dstOffsets[0].x);
+            const float sy = float(b.srcOffsets[1].y - b.srcOffsets[0].y) / float(b.dstOffsets[1].y - b.dstOffsets[0].y);
+            struct
+            {
+                float sx, sy, ox, oy, ix, iy;
+            } pc{ sx, sy, float(b.srcOffsets[0].x) - float(b.dstOffsets[0].x) * sx, float(b.srcOffsets[0].y) - float(b.dstOffsets[0].y) * sy,
+                1.0f / float(low->width), 1.0f / float(low->height) };
+            vkCmdPushConstants(s_cmd, s_carryLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+            vkCmdDraw(s_cmd, 3, 1, 0, 0);
+            s_stateEpoch++;  // (the graphics state bound here isn't the draws')
         }
 
         // At each present: the front buffer's layout, and an image of its own
@@ -13434,6 +13713,12 @@ void main()
                 // driver): no change (+0.03 ms), so not there. NFSMW_PASS_BARRIER overrides.
                 if (!std::getenv("NFSMW_PASS_BARRIER") && DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY)
                     s_passBarrier = 2;
+                // nfsc-gpu12: untiled passes cut to their draws' guest viewport (NFSMW_UNTILED_AREA, above) with ARM's
+                // driver: on a tile GPU the cube face's pass loaded and stored 1280x896 colour and depth for 256x256.
+                if (!std::getenv("NFSMW_UNTILED_AREA") && DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY)
+                    s_untiledArea = 1;
+                if (s_carryDrawMode < 0)
+                    s_carryDrawMode = DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY ? 1 : 0;
                 // nfsc-gpu8: the lean copies (and the front's at host resolution) in 32x4 workgroups with Qualcomm's driver.
                 // Galaxy (Adreno 830 at 222 MHz), race at 60, two runs, the per-pass profile by window: the five copies of a
                 // race frame (640x360 x3, the scene's two bands, the front) 3.84 -> 3.09-3.12 ms (16x8, 16x16 and 32x8 the
@@ -17475,7 +17760,7 @@ void main()
             if (!submit && starveHere && std::chrono::steady_clock::now() - s_recordStart >= std::chrono::microseconds(starveUs))
             {
                 std::lock_guard lock(s_submitMutex);
-                submit = s_inFlight.size() < 2;
+                submit = s_inFlight.size() < (MidPassHold() ? 1u : 2u);
             }
             if (submit)
             {
@@ -17683,7 +17968,7 @@ void main()
             std::lock_guard lock(s_submitMutex);
             inFlight = s_inFlight.size();
         }
-        if (inFlight < (g_eagerWrites ? 2u : 1u))
+        if (inFlight < (MidPassHold() ? 1u : g_eagerWrites ? 2u : 1u))
             SubmitRecorded(3);
     }
 
@@ -17712,6 +17997,12 @@ void main()
         {
             std::lock_guard lock(s_submitMutex);
             inFlight = s_inFlight.size();
+        }
+        if (MidPassHold())
+        {
+            if (inFlight == 0)
+                SubmitRecorded(4);
+            return;
         }
         if (inFlight < depth || std::chrono::steady_clock::now() - s_recordStart > std::chrono::microseconds(ageUs))
             SubmitRecorded(4);

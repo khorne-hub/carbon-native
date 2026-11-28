@@ -59,6 +59,10 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
 - Around a race's start (from the end of the opening shot to about 13 s after the GO) the phone no longer redraws,
   every frame, a clear that would leave the picture exactly as it is: one drawing pass less a frame there. On a moto g06
   power the picture is the same, checked byte for byte in the same frames (400 checks, all identical).
+- On Mali phones the GPU moves less memory each racing frame (about 16 MB less, a quarter of what its passes load
+  and store): the cars' reflection is cleared only over its own square, and the picture's step up to full size is drawn
+  inside the HUD's pass. On a moto g06 power, 0.6 ms less of GPU work a frame, with the same picture (the step up
+  checked byte for byte in the same frames: 2,382 checks, all identical).
 - Colour styles, contrast, saturation, gamma, temperature, hue and tint, three colour presets of your own, and a **PS1
   mode**.
 - **Field of view** (Graphics, Picture): the driving cameras' field of view from 75 % to 130 % (100 % is the game's);
@@ -203,6 +207,11 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
 - Alrededor de la largada (desde el final de la toma de apertura hasta unos 13 s después del GO) el teléfono ya no
   vuelve a dibujar, en cada cuadro, un borrado que dejaría la imagen exactamente igual: una pasada de dibujo menos por
   cuadro ahí. En un moto g06 power la imagen es la misma, comprobada byte por byte en los mismos cuadros (400
+  comprobaciones, todas iguales).
+- En los teléfonos con Mali la GPU mueve menos memoria en cada cuadro de carrera (unos 16 MB menos, un cuarto de lo que
+  cargan y guardan sus pasadas): el reflejo de los autos se borra solo en su propio cuadrado, y el paso de la imagen a
+  tamaño completo se dibuja dentro de la pasada del HUD. En un moto g06 power, 0,6 ms menos de trabajo de GPU por
+  cuadro, con la misma imagen (el paso a tamaño completo comprobado byte por byte en los mismos cuadros: 2.382
   comprobaciones, todas iguales).
 - Estilos de color, contraste, saturación, gamma, temperatura, tono y tinte, tres preajustes de color propios, y un
   **modo PS1**.
