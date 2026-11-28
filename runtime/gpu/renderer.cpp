@@ -134,6 +134,12 @@
 })"
 #endif
 
+namespace report::hitchsamples
+{
+    // report/hitch_sampler.cpp (NFSC_HITCH_SAMPLES): where the threads spent a long frame.
+    void FrameDone(double frameMs, uint64_t frame);
+}
+
 namespace gpu::renderer
 {
     namespace
@@ -18483,6 +18489,7 @@ void main()
             window = (frame + 119) / 120;
             logged = 0;
         }
+        report::hitchsamples::FrameDone(frameMs, frame);  // (NFSC_HITCH_SAMPLES only)
         if (late)
             s_stats.lateFrames++;
         if (late && (logged++ < 8 || frameMs >= 100.0))  // a frame of 100 ms or more always (they were lost at ~20 fps)
@@ -18513,7 +18520,7 @@ void main()
                 "on a core %.1f ms%s | "
                 "shadow sync %.1f ms (%.0f KB, %.0f KB of it new; copying %.1f ms), textures %u (%.1f ms, %.0f KB, %u scaled), images created %u (%.1f ms), "
                 "image memory allocations %llu (%.1f ms), shaders %u (%.1f ms), pipelines %u (%.1f ms), submits %llu (%.1f ms), draws %llu (%llu later tiles), resolves %llu, "
-                "snapshots %.0f KB | guard: %llu faults, %llu stalls (%.1f ms), %llu mprotect (%.1f ms), %.0f KB read back, "
+                "snapshots %.0f KB | guard: %llu faults, %llu stalls (%.1f ms), %llu mprotect (%.1f ms), fault handler %.1f ms (%llu pages opened ahead by %llu), %.0f KB read back, "
                 "%.0f KB file reads | "
                 "game: longest frame %.1f ms, present %.1f ms, D3D waits %.1f ms | GPU executing %.1f ms | boottime %.3f s\n",
                 (unsigned long long)frame, frameMs, median, vblanks, busyMs, waitMs, waits[CP_WAIT_THROTTLE], waits[CP_WAIT_REGMEM],
@@ -18526,7 +18533,8 @@ void main()
                 (unsigned long long)(now.draws - last.draws), (unsigned long long)(now.tileSkips - last.tileSkips),
                 (unsigned long long)(now.resolves - last.resolves), double(now.snapshotBytes - last.snapshotBytes) / 1024,
                 (unsigned long long)(g.faults - lg.faults), (unsigned long long)(g.stalls - lg.stalls), double(g.stallUs - lg.stallUs) / 1000,
-                (unsigned long long)(g.protects - lg.protects), ms(g.protectNs - lg.protectNs), double(g.readbackBytes - lg.readbackBytes) / 1024, double(g.hostWriteBytes - lg.hostWriteBytes) / 1024,
+                (unsigned long long)(g.protects - lg.protects), ms(g.protectNs - lg.protectNs), ms(g.faultNs - lg.faultNs),
+                (unsigned long long)(g.aheadPages - lg.aheadPages), (unsigned long long)(g.aheadFaults - lg.aheadFaults), double(g.readbackBytes - lg.readbackBytes) / 1024, double(g.hostWriteBytes - lg.hostWriteBytes) / 1024,
                 gameFrameMs, ms(now.gamePresentNs - last.gamePresentNs), ms(now.gameWaitNs - last.gameWaitNs),
                 ms(now.gpuExecNs - last.gpuExecNs), BootSeconds());
         }

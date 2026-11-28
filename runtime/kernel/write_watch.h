@@ -183,6 +183,9 @@ namespace writewatch
         bool subpages = false;
         uint64_t snapOpened = 0, snapClean = 0, snapChanged = 0, snapEvicted = 0, snapFull = 0, snapWhole = 0, snapReading = 0,
             snapWaits = 0, snapGaveUp = 0;
+        // Fault-ahead (write_watch.cpp): faults that opened pages after
+        // theirs, and how many; time in HandleFault, all threads.
+        uint64_t aheadFaults = 0, aheadPages = 0, faultNs = 0;
     };
     GuardStats GetGuardStats();
 }

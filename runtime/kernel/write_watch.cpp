@@ -1019,6 +1019,130 @@ namespace writewatch
         }
     }
 
+    namespace
+    {
+        // Fault-ahead: a thread whose write faults walk up through watched
+        // pages one after another (the game streaming textures over ones it
+        // loaded before: ~3,100 faults in the race start's frame on the Moto
+        // g06, ~9,600 mprotect in its three windows, 56-72 ms in the fault
+        // handler; each mprotect takes the process's mmap lock for writing,
+        // which also holds back every page fault meanwhile, and flushes the
+        // TLB of every core) opens the next pages of the streak with the
+        // faulting one, in one run (one mprotect per window), during a burst
+        // of faults (s_aheadBurst): 4 pages, then twice as many at each fault
+        // that comes right after the last page opened, up to s_aheadMax
+        // (Moto, race start: ~800 faults, ~2,700 mprotect, 17-28 ms in the
+        // handler; the frame 200 ms instead of 270-360). A page opened ahead is
+        // marked written as at its own fault, before it is writable (its
+        // textures reload, its shadow copy is taken again), so what is drawn
+        // is the same; marking a page that is not written after all only
+        // costs that reload. Only pages watched and read-only for that alone
+        // are opened ahead: none the GPU still uses or wrote (those wait at
+        // their own fault), none with a snapshot (NFSMW_WATCH_SUBPAGES hosts:
+        // off there). NFSMW_FAULT_AHEAD=<pages> the most at once (1 or unset:
+        // 64), 0 off, alt in odd 120-frame windows (A/B).
+        constexpr int64_t kAheadGapNs = 20'000'000;  // a streak's faults within 20 ms of each other
+        const int s_aheadMode = [] {
+            const char* v = std::getenv("NFSMW_FAULT_AHEAD");
+            return !v ? 1 : std::strcmp(v, "alt") == 0 ? 2 : std::atoi(v) > 0 ? 1 : 0;
+        }();
+        const uint32_t s_aheadMax = [] {
+            const char* v = std::getenv("NFSMW_FAULT_AHEAD");
+            const int n = v ? std::atoi(v) : 0;
+            return n > 1 ? uint32_t(std::min(n, 1024)) : 64u;
+        }();
+        // NFSMW_FAULT_AHEAD_GROW=<g>: each fault of a streak opens g times the
+        // pages of the last (the first 2g), 2 by default.
+        const uint32_t s_aheadGrow = [] {
+            const char* v = std::getenv("NFSMW_FAULT_AHEAD_GROW");
+            return v ? uint32_t(std::clamp(std::atoi(v), 2, 16)) : 2u;
+        }();
+        // NFSMW_FAULT_AHEAD_BURST=<n>: only in a burst, n write faults or more
+        // on this thread within 20 ms (in this or the last 20 ms window;
+        // default 64, 0 always). The race start's frame has ~3,000 in ~200 ms
+        // and a race load ~1,200 in a frame; while racing the game writes
+        // ~20 watched pages a frame (dynamic buffers), where opening ahead
+        // only moved the cost (Moto, alternate windows: faults 22 -> 7 a
+        // frame, mprotect calls halved, but 87 KB more shadow copies a frame
+        // and the same frames a second): racing is left as it was.
+        const uint32_t s_aheadBurst = [] {
+            const char* v = std::getenv("NFSMW_FAULT_AHEAD_BURST");
+            return v ? uint32_t(std::max(std::atoi(v), 0)) : 64u;
+        }();
+        constexpr int64_t kBurstWindowNs = 20'000'000;
+        std::atomic<uint64_t> s_aheadFaults{ 0 }, s_aheadPages{ 0 }, s_faultNs{ 0 };
+        thread_local uint32_t t_aheadNext = UINT32_MAX, t_aheadWindow = 0;
+        thread_local int64_t t_aheadAt = 0;
+        thread_local int64_t t_burstStart = 0;
+        thread_local uint32_t t_burstCount = 0, t_burstLast = 0;
+
+        bool AheadOn()
+        {
+            return s_aheadMode == 1 || (s_aheadMode == 2 && gpu::FrameCount() / 120 % 2 == 1);
+        }
+
+        int64_t SteadyNs()
+        {
+            return int64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+        }
+
+        // Under s_protectMutex: page `q` is read-only only because it is
+        // watched (no GPU use pending, not GPU-written, no snapshot).
+        bool OpenableAhead(uint32_t q, uint64_t completed)
+        {
+            if (s_prot[q].load() != 1 || !s_watched[q].load())
+                return false;
+            if (s_shadow && s_gpuOwned[q].load())
+                return false;
+            for (uint32_t i = 0, sub = q * s_subsPerPage; i < s_subsPerPage; i++, sub++)
+                if (Hazard(sub, true) > completed)
+                    return false;
+            return true;
+        }
+
+        // Under s_protectMutex, for a write fault on `page` that is now to be
+        // fully writable (marked written already, unwatched): open it, and
+        // the next pages of the streak with it.
+        void OpenWithAhead(uint32_t page, uint32_t tag)
+        {
+            const int64_t now = SteadyNs();
+            if (now - t_burstStart > kBurstWindowNs)
+            {
+                // The last window's count stands for a burst that goes on; one
+                // that ended a window or more ago, nothing.
+                t_burstLast = now - t_burstStart > 2 * kBurstWindowNs ? 0 : t_burstCount;
+                t_burstStart = now;
+                t_burstCount = 0;
+            }
+            t_burstCount++;
+            const bool burst = t_burstCount >= s_aheadBurst || t_burstLast >= s_aheadBurst;
+            uint32_t window = 1;
+            if (burst && page == t_aheadNext && now - t_aheadAt < kAheadGapNs)
+                window = std::min(std::max(t_aheadWindow * s_aheadGrow, 2 * s_aheadGrow), s_aheadMax);
+            ProtectRun run;
+            SetProt(page, 0, &run);
+            uint32_t end = page + 1;
+            const uint64_t completed = s_completed.load();
+            while (end - page < window && end < s_pageCount && OpenableAhead(end, completed))
+            {
+                BumpWritten(end, Writer::kCpuFault, tag);
+                s_watched[end].store(0);
+                SetProt(end, 0, &run);
+                end++;
+            }
+            if (end - page > 1)
+            {
+                s_aheadFaults.fetch_add(1, std::memory_order_relaxed);
+                s_aheadPages.fetch_add(end - page - 1, std::memory_order_relaxed);
+            }
+            // Cut short (a page not watched, or the GPU's): the streak goes
+            // on only at the page after the last one opened.
+            t_aheadNext = end;
+            t_aheadWindow = window;
+            t_aheadAt = now;
+        }
+    }
+
     bool HandleFault(const void* host, bool write)
     {
         if (!s_pageCount)
@@ -1029,6 +1153,11 @@ namespace writewatch
         uint32_t page = uint32_t(physical >> s_pageShift);
         uint32_t sub = uint32_t(physical >> kSubShift);
         s_faults++;
+        struct FaultTime
+        {
+            int64_t start = SteadyNs();
+            ~FaultTime() { s_faultNs.fetch_add(uint64_t(SteadyNs() - start), std::memory_order_relaxed); }
+        } faultTime;
         t_faultWrite = write;
         t_faultPhysical = uint32_t(physical);
         // Accessible again in every mirror (a racing thread may have done it
@@ -1092,7 +1221,10 @@ namespace writewatch
             uint8_t allowed = write ? 0 : 1;
             if (wanted <= allowed)
             {
-                SetProt(page, wanted);
+                if (write && wanted == 0 && !t_gpuThread && !s_snapOf && AheadOn())
+                    OpenWithAhead(page, uint32_t(physical));
+                else
+                    SetProt(page, wanted);
                 return true;
             }
             // Another guest page of this host page still has a GPU hazard:
@@ -1459,6 +1591,7 @@ namespace writewatch
         return { s_stalls.load(), s_stallUs.load(), s_faults.load(), s_opened.load(), s_uploadBytes.load(), s_readbackBytes.load(),
             s_protects.load(), s_protectNs.load(), s_hostWriteBytes.load(), s_firstUploadBytes.load(), s_uploadNs.load(),
             s_snapOf != nullptr, s_snapOpened.load(), s_snapClean.load(), s_snapChanged.load(), s_snapEvicted.load(), s_snapFull.load(),
-            s_snapWhole.load(), s_snapReading.load(), s_snapWaits.load(), s_snapGaveUp.load() };
+            s_snapWhole.load(), s_snapReading.load(), s_snapWaits.load(), s_snapGaveUp.load(), s_aheadFaults.load(), s_aheadPages.load(),
+            s_faultNs.load() };
     }
 }
