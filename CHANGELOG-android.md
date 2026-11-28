@@ -28,25 +28,20 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
 - **Target FPS:** Auto (60, or 30 when the phone gets hot), 30, 60, and 90 or 120 on screens that have them, with a
   picture between each two of the game's 60 steps; 90 and 120 hold even when the phone warms up.
 - **In-between pictures** at 120: **Generated** (the default) builds each one from the two around it, following the
-  motion, for about 1-1.5 ms of GPU instead of almost a whole picture; the game's own picture is smoothed once, before
-  the in-between ones are made from it, and refreshes a late picture leaves get made pictures too. On a Galaxy S25
-  Ultra with Game Booster's battery-saving profile, about 105-115 a second in a race and 100-110 in the city.
-  **Redrawn** is sharper.
+  motion, for about 1-1.5 ms of GPU instead of almost a whole picture. **Redrawn** is sharper.
 - Generated in-between pictures at 120 never at the cost of the game's own pictures, on every phone: they are made
   only with room on the GPU, and when the game runs slower with them (checked as they start and every 45 s) they
   stop for a while and only the game's own are shown. On a Galaxy S25 Ultra with Game Booster's profile, the same race
   in turns: without this they took the game from 56.8 to 39.7 a second; now 53.7 with them allowed against 52.1 without.
-- On phones with a Snapdragon chip (the system's own GPU driver), the pictures go to the screen from a queue and a
-  thread of their own, so the game no longer waits for them: far fewer stutters at 120 with Generated (the game's
-  lowest 1 % from 20 to 24-26 a second; frames that stay three refreshes or more from 6-7 % to under 1 %).
 - **3D resolution racing** from 25 % to 100 %, with the HUD and the text sharp; bicubic, linear, sharp-pixel or FSR 1
   scaling.
 - **Low-end mode** (Auto, On, Off), and the game's own detail (world detail, car reflections, road reflection, motion
   blur) one by one; **Reflections as on the console** renews the cars' reflection 30 times a second, as on the console,
   for less.
 - Made to run on Mali GPUs as well as Adreno, with phones of 4 GB of RAM in mind: the game's shaders rewritten for a
-  phone's GPU with the same picture, less video memory (about 260 MB less) and memory, the game's code compiled with a
-  profile of how it is played, the Xbox 360's tiled drawing read once, simpler models sooner for far scenery and police
+  phone's GPU with the same picture, less video memory (about 260 MB less) and memory, the game's code and the app's
+  compiled with a profile of how it is played (now also from runs on a moto g06 power, covering the code that draws the
+  game), the Xbox 360's tiled drawing read once, simpler models sooner for far scenery and police
   cars at low 3D resolutions, the rear-view mirror no longer drawn (look back with its button). A moto g06 power runs
   about 40 a second in a race and 49 in the city.
 - On Snapdragon phones the copies of the picture between the game's passes (the scene, the floor reflection, the
@@ -124,6 +119,9 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
 - Generated in-between pictures: where the motion can't be followed (something thin passing very fast, a light strip
   coming into view, a sign rushing past) the made picture shows a brief double outline instead, for one in-between
   picture (8 ms); they add one refresh of delay (about 8 ms). If it bothers you: In-between pictures, **Redrawn**.
+- At 120, generated in-between pictures are made only while they take none of the game's own pictures: on a phone whose
+  GPU is already full (a Galaxy S25 Ultra on Game Booster's battery-saving profile, for one) they are seldom made, and
+  the game's own pictures are shown as they come.
 - On a moto g06 power some wide views over the city (thousands of objects at once) still drop to about 25 a second.
 - Building the code takes 30 to 40 minutes on a 4 GB phone, and needs about 1 GB free besides the game.
 - A GPU driver of your own may close the game, draw wrongly or not start (then the app goes back to the system's).
@@ -161,17 +159,11 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
 - **FPS objetivo:** Auto (60, o 30 si el teléfono se calienta), 30, 60, y 90 o 120 en las pantallas que los tienen, con
   una imagen entre cada dos de los 60 pasos del juego; 90 y 120 se sostienen aunque el teléfono se caliente.
 - **Cuadros intermedios** a 120: **Generados** (de fábrica) arma cada uno con los dos que lo rodean, siguiendo el
-  movimiento, por 1-1,5 ms de GPU en vez de casi una imagen entera; la imagen del juego se suaviza una sola vez, antes
-  de armar las intermedias con ella, y los refrescos que deja una imagen atrasada también llevan intermedias. En un
-  Galaxy S25 Ultra con el perfil de ahorro de batería de Game Booster, unas 105-115 por segundo en carrera y 100-110 en
-  la ciudad. **Recalculados** es más nítido.
+  movimiento, por 1-1,5 ms de GPU en vez de casi una imagen entera. **Recalculados** es más nítido.
 - Los cuadros intermedios generados a 120 nunca le sacan cuadros al juego, en todos los teléfonos: se arman solo con
   lugar en la GPU y, si con ellos el juego va más lento (se fija al empezar y cada 45 s), se dejan de armar un rato y
   se ven solo los del juego. En un Galaxy S25 Ultra con el perfil de Game Booster, la misma carrera por turnos: sin esto
   le bajaban el juego de 56,8 a 39,7 por segundo; ahora 53,7 con ellos permitidos contra 52,1 sin.
-- En los teléfonos con chip Snapdragon (con el driver de la GPU del sistema), las imágenes van a la pantalla desde una
-  cola y un hilo propios, así el juego ya no las espera: muchos menos tirones a 120 con Generados (el 1 % más bajo del
-  juego pasa de 20 a 24-26 por segundo; los cuadros que quedan tres refrescos o más, de 6-7 % a menos de 1 %).
 - **Resolución 3D en carrera** del 25 % al 100 %, con el HUD y los textos nítidos; escalado bicúbico, lineal, de píxeles
   nítidos o FSR 1.
 - **Modo gama baja** (Auto, Sí, No), y el detalle propio del juego (detalle del mundo, reflejos de los autos, reflejo
@@ -179,7 +171,8 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
   por segundo, como en la consola, por menos.
 - Hecho para andar en GPU Mali además de Adreno, pensando en teléfonos de 4 GB de RAM: los shaders del juego reescritos
   para la GPU de un teléfono con la misma imagen, menos memoria de video (unos 260 MB menos) y de la otra, el código del
-  juego compilado con un perfil de cómo se juega, el dibujo en franjas de la Xbox 360 leído una sola vez, modelos más
+  juego y el de la app compilados con un perfil de cómo se juega (ahora también con corridas en un moto g06 power, que
+  cubren el código que dibuja el juego), el dibujo en franjas de la Xbox 360 leído una sola vez, modelos más
   simples antes para el escenario lejano y los patrulleros a resoluciones 3D bajas, el retrovisor que ya no se dibuja
   (para mirar atrás está su botón). Un moto g06 power anda a unos 40 por segundo en carrera y 49 en la ciudad.
 - En los teléfonos Snapdragon las copias de la imagen entre las pasadas del juego (la escena, el reflejo del piso, el
@@ -262,6 +255,9 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
 - Cuadros intermedios generados: donde no se puede seguir el movimiento (algo fino que pasa muy rápido, una cinta de luz
   que aparece, un cartel que pasa al lado) la imagen armada muestra un doble contorno breve, durante un intermedio (8 ms);
   suman un refresco de retraso (unos 8 ms). Si te molesta: Cuadros intermedios, **Recalculados**.
+- A 120, los cuadros intermedios generados se arman solo mientras no le sacan cuadros propios al juego: en un teléfono
+  con la GPU ya llena (por ejemplo, un Galaxy S25 Ultra con el perfil de ahorro de batería de Game Booster) casi no se
+  arman, y se ven los cuadros del juego tal como llegan.
 - En un moto g06 power algunas vistas abiertas sobre la ciudad (miles de objetos a la vez) todavía bajan a unos 25 por
   segundo.
 - Crear el código tarda de 30 a 40 minutos en un teléfono de 4 GB, y pide cerca de 1 GB libre además del juego.
