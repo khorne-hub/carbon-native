@@ -32,6 +32,10 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
   the in-between ones are made from it, and refreshes a late picture leaves get made pictures too. On a Galaxy S25
   Ultra with Game Booster's battery-saving profile, about 105-115 a second in a race and 100-110 in the city.
   **Redrawn** is sharper.
+- Generated in-between pictures at 120 never at the cost of the game's own pictures, on every phone: they are made
+  only with room on the GPU, and when the game runs slower with them (checked as they start and every 45 s) they
+  stop for a while and only the game's own are shown. On a Galaxy S25 Ultra with Game Booster's profile, the same race
+  in turns: without this they took the game from 56.8 to 39.7 a second; now 53.7 with them allowed against 52.1 without.
 - On phones with a Snapdragon chip (the system's own GPU driver), the pictures go to the screen from a queue and a
   thread of their own, so the game no longer waits for them: far fewer stutters at 120 with Generated (the game's
   lowest 1 % from 20 to 24-26 a second; frames that stay three refreshes or more from 6-7 % to under 1 %).
@@ -159,6 +163,10 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
   de armar las intermedias con ella, y los refrescos que deja una imagen atrasada también llevan intermedias. En un
   Galaxy S25 Ultra con el perfil de ahorro de batería de Game Booster, unas 105-115 por segundo en carrera y 100-110 en
   la ciudad. **Recalculados** es más nítido.
+- Los cuadros intermedios generados a 120 nunca le sacan cuadros al juego, en todos los teléfonos: se arman solo con
+  lugar en la GPU y, si con ellos el juego va más lento (se fija al empezar y cada 45 s), se dejan de armar un rato y
+  se ven solo los del juego. En un Galaxy S25 Ultra con el perfil de Game Booster, la misma carrera por turnos: sin esto
+  le bajaban el juego de 56,8 a 39,7 por segundo; ahora 53,7 con ellos permitidos contra 52,1 sin.
 - En los teléfonos con chip Snapdragon (con el driver de la GPU del sistema), las imágenes van a la pantalla desde una
   cola y un hilo propios, así el juego ya no las espera: muchos menos tirones a 120 con Generados (el 1 % más bajo del
   juego pasa de 20 a 24-26 por segundo; los cuadros que quedan tres refrescos o más, de 6-7 % a menos de 1 %).
