@@ -3182,8 +3182,28 @@ namespace gpu::renderer
             uint64_t multiFrame = 0, readFrame = 0, bornFrame = 0;
             bool deadNow = false;
             uint64_t deadDraws = 0;
+            // nfsc-gpu11 (IdemSkip): the stamp of its last write (TargetWritten), and the inputs of the draw that left it
+            // as it is (idemKey), when that draw writes the same values whatever its targets held (idemWritten: the stamp
+            // it left; ~0: none).
+            uint64_t written = 0;
+            const char* writtenBy = "";  // (NFSC_IDEM_WHY: a draw, a clear, the carry, a lend)
+            uint64_t writtenFrame = 0, writtenVs = 0, writtenPs = 0;
+            uint64_t idemWritten = ~0ull;
+            std::vector<uint32_t> idemKey;
         };
         std::unordered_map<uint64_t, std::unique_ptr<RenderTarget>> s_targets;
+        // nfsc-gpu11: every write to a target's image stamps it (a draw, a clear, the 1x picture's carry, a lent image's copy).
+        uint64_t s_targetWrites = 0;
+        void TargetWritten(RenderTarget* rt, const char* by = "", uint64_t vs = 0, uint64_t ps = 0)
+        {
+            if (!rt)
+                return;
+            rt->written = ++s_targetWrites;
+            rt->writtenBy = by;
+            rt->writtenVs = vs;
+            rt->writtenPs = ps;
+            rt->writtenFrame = s_frame;
+        }
 
         struct ShadowResolveTarget
         {
@@ -4030,6 +4050,132 @@ namespace gpu::renderer
             return true;
         }
 
+        // nfsc-gpu11, NFSC_IDEM_SKIP: a draw that writes the same values whatever its targets hold (no blending, no
+        // textures, depth and stencil tests and ops such that drawing it twice leaves what drawing it once does) and
+        // whose every input is what it was at the draw that left its targets as they are now (nothing has written
+        // them since: TargetWritten) changes no bit there, so it is left out: no pass, no load and store. Its inputs
+        // (the key, compared whole): the shaders, the pipeline's state, its targets, scissor and pass area, the draw
+        // registers, the float constants its shaders read, the bool and loop constants, the vertex fetch constants
+        // they read and those vertices' bytes, its indices, and the settings. In a race: the clear of the 640-pitch
+        // 7e3 target and its depth (vs_f90d2313 ps_26cfb055, 640x736 a frame) that nothing reads, from the frame
+        // after its first (the dead pass took it 600 frames after the cinematic: 0.7-3.6 ms of the Moto's GPU a
+        // frame in the first ~13 s after the GO). Android: on by default; 0: off, alt (measurement): odd 120-frame
+        // windows. NFSC_IDEM_CHECK=<n> (measurement): every n-th draw it would leave out is drawn, with its
+        // targets' bytes in its scissor copied before and after it ([idem] check: identical, or the bytes that differ).
+        const int s_idemSkip = [] {
+            const char* v = std::getenv("NFSC_IDEM_SKIP");
+#ifdef __ANDROID__
+            constexpr int kDefault = 1;
+#else
+            constexpr int kDefault = 0;
+#endif
+            return !v ? kDefault : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+        }();
+        const uint32_t s_idemCheck = [] { const char* v = std::getenv("NFSC_IDEM_CHECK"); return v ? uint32_t(std::max(0, std::atoi(v))) : 0u; }();
+        bool IdemOn() { return s_idemSkip == 1 || (s_idemSkip == 2 && s_frame / 120 % 2 == 1); }
+        struct IdemCounts
+        {
+            uint64_t keyed = 0, skipped = 0, would = 0, checks = 0, same = 0, differ = 0, frame = 0;
+        } s_idem;
+        std::vector<uint32_t> s_idemKey;  // the draw being keyed (Draw)
+        // The check's copies: a host-visible buffer, the targets' bytes before at 0, after at kIdemHalf.
+        VkBuffer s_idemBuf = VK_NULL_HANDLE;
+        VkDeviceMemory s_idemMem = VK_NULL_HANDLE;
+        uint8_t* s_idemHost = nullptr;
+        constexpr VkDeviceSize kIdemHalf = 16ull << 20;
+        struct IdemPending
+        {
+            bool on = false;
+            uint64_t frame = 0, vs = 0, ps = 0;
+            VkDeviceSize bytes = 0;  // copied each time
+            std::string what;
+        } s_idemPending;
+        uint32_t IdemTexelBytes(const RenderTarget& rt, int aspect)
+        {
+            if (rt.depth)
+                return aspect == 0 ? 4u : 1u;  // D32_SFLOAT_S8_UINT: depth, stencil
+            switch (rt.vkFormat)
+            {
+            case VK_FORMAT_R16G16B16A16_SFLOAT:
+            case VK_FORMAT_R16G16B16A16_SNORM:
+            case VK_FORMAT_R32G32_SFLOAT: return 8u;
+            default: return 4u;
+            }
+        }
+        // Records copies of the targets' area into the check buffer at `at` (between barriers); their bytes, 0 if
+        // they don't fit.
+        VkDeviceSize IdemCopy(RenderTarget* const t[5], VkRect2D r, VkDeviceSize at)
+        {
+            if (!s_idemBuf)
+            {
+                VkBufferCreateInfo bci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+                bci.size = 2 * kIdemHalf;
+                bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                Check(vkCreateBuffer(s_dev, &bci, nullptr, &s_idemBuf), "vkCreateBuffer(idem check)");
+                VkMemoryRequirements req;
+                vkGetBufferMemoryRequirements(s_dev, s_idemBuf, &req);
+                VkMemoryAllocateInfo mai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+                mai.allocationSize = req.size;
+                mai.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                Check(vkAllocateMemory(s_dev, &mai, nullptr, &s_idemMem), "vkAllocateMemory(idem check)");
+                vkBindBufferMemory(s_dev, s_idemBuf, s_idemMem, 0);
+                void* map = nullptr;
+                Check(vkMapMemory(s_dev, s_idemMem, 0, VK_WHOLE_SIZE, 0, &map), "vkMapMemory(idem check)");
+                s_idemHost = static_cast<uint8_t*>(map);
+            }
+            EndPass();
+            Begin();
+            FullBarrier();
+            VkDeviceSize o = 0;
+            for (int i = 0; i < 5; i++)
+            {
+                RenderTarget* rt = t[i];
+                if (!rt || std::find(t, t + i, rt) != t + i)
+                    continue;
+                const int32_t x0 = std::clamp(r.offset.x, 0, int32_t(rt->width)), y0 = std::clamp(r.offset.y, 0, int32_t(rt->height));
+                const int32_t x1 = std::clamp(r.offset.x + int32_t(r.extent.width), x0, int32_t(rt->width));
+                const int32_t y1 = std::clamp(r.offset.y + int32_t(r.extent.height), y0, int32_t(rt->height));
+                if (x1 <= x0 || y1 <= y0)
+                    continue;
+                for (int a = 0; a < (rt->depth ? 2 : 1); a++)
+                {
+                    const VkDeviceSize size = VkDeviceSize(x1 - x0) * VkDeviceSize(y1 - y0) * IdemTexelBytes(*rt, a);
+                    if (o + size > kIdemHalf)
+                        return 0;
+                    VkBufferImageCopy region{};
+                    region.bufferOffset = at + o;
+                    region.imageSubresource = { rt->depth ? VkImageAspectFlags(a == 0 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT)
+                                                          : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT), 0, 0, 1 };
+                    region.imageOffset = { x0, y0, 0 };
+                    region.imageExtent = { uint32_t(x1 - x0), uint32_t(y1 - y0), 1 };
+                    vkCmdCopyImageToBuffer(s_cmd, rt->image.image, VK_IMAGE_LAYOUT_GENERAL, s_idemBuf, 1, &region);
+                    o += (size + 255) & ~VkDeviceSize(255);
+                }
+            }
+            FullBarrier();
+            return o;
+        }
+        // At a swap: a check's copies (made by then: Flush), compared.
+        void IdemCheckCollect()
+        {
+            if (!s_idemPending.on)
+                return;
+            s_idemPending.on = false;
+            Flush();
+            const VkDeviceSize n = s_idemPending.bytes;
+            uint64_t differ = 0;
+            if (memcmp(s_idemHost, s_idemHost + kIdemHalf, size_t(n)) != 0)
+                for (VkDeviceSize i = 0; i < n; i++)
+                    differ += s_idemHost[i] != s_idemHost[kIdemHalf + i];
+            s_idem.checks++;
+            (differ ? s_idem.differ : s_idem.same)++;
+            const std::string verdict = differ ? std::format("{} bytes DIFFER", differ) : std::string("identical");
+            fprintf(stderr, "[idem] check %llu: frame %llu vs_%016llx ps_%016llx %s: %llu bytes before and after it, %s (checks: %llu identical, %llu differ)\n",
+                (unsigned long long)s_idem.checks, (unsigned long long)s_idemPending.frame, (unsigned long long)s_idemPending.vs,
+                (unsigned long long)s_idemPending.ps, s_idemPending.what.c_str(), (unsigned long long)n, verdict.c_str(),
+                (unsigned long long)s_idem.same, (unsigned long long)s_idem.differ);
+        }
+
         void BeginPass(RenderTarget* const color[4], RenderTarget* depth, VkRect2D area)
         {
             bool sameTargets = s_passActive && depth == s_passDepth && std::equal(color, color + 4, s_passColor);
@@ -4290,6 +4436,7 @@ namespace gpu::renderer
         {
             if (!low || !hi || low == hi || r.x1 <= r.x0 || r.y1 <= r.y0)
                 return;
+            TargetWritten(hi, "the 1x picture's carry");
             DeadPassRead(low, "the 1x picture's carry");
             DeadPassRead(hi, "the 1x picture's carry");
             EndPass();
@@ -7690,6 +7837,7 @@ void main()
         // Clear a rectangle of a target (resolve with clear enabled).
         void ClearRect(RenderTarget* rt, const Rect& r)
         {
+            TargetWritten(rt, "a resolve's clear");
             VkClearAttachment ca{};
             if (rt->depth)
             {
@@ -8219,6 +8367,7 @@ void main()
         // all of it.
         void FreshTargetImage(RenderTarget& rt)
         {
+            TargetWritten(&rt, "a fresh image");
             PooledDepth* d = nullptr;
             auto& pool = DepthPool();
             for (auto it = pool.begin(); it != pool.end(); ++it)
@@ -8255,6 +8404,7 @@ void main()
 
         void LendTargetWrite(RenderTarget* rt, bool whole)
         {
+            TargetWritten(rt, "a lent image's write");
             const bool lent = rt->shared && rt->shared.use_count() > 1;
             const bool directShadowSnapshot = rt->shared && std::any_of(s_shadowTargetsByResolve.begin(), s_shadowTargetsByResolve.end(),
                 [&](const auto& entry) { return entry.second.depth == rt->shared; });
@@ -15965,7 +16115,269 @@ void main()
 #ifdef SB_GAME_CARBON
         HdrGradeSnapshot();  // (the draw after the grade: its target as the grade left it)
 #endif
+        // nfsc-gpu11, NFSC_IDEM_SKIP: a draw that would leave its targets as they are (see s_idemSkip) is left out.
+        RenderTarget* const idemT[5] = { color[0], color[1], color[2], color[3], depth };
+        bool idemKeyed = false, idemCheckNow = false;
+        if (IdemOn() && !zpdCount && !adoptedColor && !adoptedDepth && count <= 64 && !s_vs->info.usesMemExport &&
+            !s_ps->info.usesMemExport && !((s_vs->info.vertexFetchConstants[95 / 32] >> (95 % 32)) & 1) &&
+            !(s_vs->info.texture2DMask | s_vs->info.texture3DMask | s_vs->info.textureCubeMask | s_ps->info.texture2DMask |
+                s_ps->info.texture3DMask | s_ps->info.textureCubeMask)
+#ifdef SB_GAME_CARBON
+            && !s_ps->hdrGrade
+#endif
+            && std::none_of(idemT, idemT + 5, [](const RenderTarget* rt) { return rt && rt->shared; }))
+        {
+            // Drawn twice as once: blending off; a depth test that, with its writes, passes the second time where and
+            // only where it gives the same (any but NOT_EQUAL); a stencil test that always passes, with ops that set
+            // a value (keep, zero, replace) and, with a depth test, its z-fail op keep or the z-pass one.
+            bool twice = true;
+            for (int i = 0; i < 4; i++)
+                twice = twice && (!color[i] || key.blend[i] == ~0u);
+            if (depth)
+            {
+                reg::RB_DEPTHCONTROL dc;
+                dc.value = key.depthControl;
+                const bool zVaries = dc.z_enable && dc.zfunc != xenos::CompareFunction::kAlways && dc.zfunc != xenos::CompareFunction::kNever;
+                twice = twice && !(dc.z_enable && dc.zfunc == xenos::CompareFunction::kNotEqual);
+                auto setOp = [](xenos::StencilOp op) {
+                    return op == xenos::StencilOp::kKeep || op == xenos::StencilOp::kZero || op == xenos::StencilOp::kReplace;
+                };
+                auto face = [&](xenos::CompareFunction f, xenos::StencilOp pass, xenos::StencilOp zfail) {
+                    return f == xenos::CompareFunction::kAlways && setOp(pass) && setOp(zfail) &&
+                        (!zVaries || zfail == xenos::StencilOp::kKeep || zfail == pass);
+                };
+                if (dc.stencil_enable)
+                    twice = twice && face(dc.stencilfunc, dc.stencilzpass, dc.stencilzfail) &&
+                        (!dc.backface_enable || face(dc.stencilfunc_bf, dc.stencilzpass_bf, dc.stencilzfail_bf));
+            }
+            // Its inputs.
+            std::vector<uint32_t>& k = s_idemKey;
+            k.clear();
+            auto put64 = [&](uint64_t v) { k.push_back(uint32_t(v)); k.push_back(uint32_t(v >> 32)); };
+            auto putRect = [&](const VkRect2D& r) { k.insert(k.end(), { uint32_t(r.offset.x), uint32_t(r.offset.y), r.extent.width, r.extent.height }); };
+            auto putRegs = [&](uint32_t a, uint32_t b) { k.insert(k.end(), &s_regs[a], &s_regs[b] + 1); };
+            auto putBytes = [&](uint32_t base, uint32_t size) {
+                k.push_back(base & 3);
+                const size_t at = k.size();
+                k.resize(at + (size + 3) / 4, 0);
+                if (size)
+                    memcpy(k.data() + at, s_sharedHost + base, size);
+            };
+            bool fits = twice;
+            // (NFSC_IDEM_WHY: where each part of the key starts.)
+            static const char* const kIdemPart[] = { "shaders, mode, initiator, count, settings", "pipeline key", "targets",
+                "scissor, draw scissor, pass area", "registers", "float constants", "bool and loop constants", "indices", "vertices" };
+            uint32_t partAt[9] = {};
+            auto part = [&](int i) { partAt[i] = uint32_t(k.size()); };
+            if (fits)
+            {
+                part(0);
+                put64(s_vs->hash);
+                put64(s_ps->hash);
+                // (The DMA size only with indices from memory: an auto-index draw's packet leaves it as it was.)
+                k.insert(k.end(), { uint32_t(edramMode), initiatorValue, src.indexed ? dmaSizeValue : 0u, count, uint32_t(settings::Generation()) });
+#ifdef SB_GAME_CARBON
+                k.push_back(s_hdrScene ? 1u : 0u);
+#endif
+#ifdef __ANDROID__
+                k.push_back((port::P().ps1 ? 1u : 0u) | (port::P().ps1Wobble ? 2u : 0u));
+#endif
+                part(1);
+                const size_t keyAt = k.size();
+                k.resize(keyAt + sizeof(key) / 4);
+                memcpy(&k[keyAt], &key, sizeof(key));
+                part(2);
+                for (const RenderTarget* rt : idemT)
+                    put64(uint64_t(uintptr_t(rt)));
+                part(3);
+                putRect(scissor);
+                putRect(drawScissor);
+                putRect(passArea);
+                part(4);
+                putRegs(0x2000, 0x2005);  // RB_SURFACE_INFO .. RB_COLOR3_INFO
+                putRegs(0x200E, 0x200F);  // the screen scissor
+                putRegs(0x2080, 0x2082);  // the window offset and scissor
+                putRegs(0x2100, 0x2114);  // VGT_MAX_VTX_INDX .. PA_CL_VPORT_ZOFFSET
+                // (Not SQ_PROGRAM_CNTL .. SQ_WRAPPING_1, 0x2180-0x2184: nothing here reads them; a draw before can leave
+                // SQ_INTERPOLATOR_CNTL different each frame.)
+                putRegs(0x2200, 0x220B);  // RB_DEPTHCONTROL .. RB_BLENDCONTROL3
+                putRegs(0x2280, 0x2294);  // PA_SU_POINT_SIZE .. VGT_ENHANCE
+                putRegs(0x2300, 0x2317);  // PA_SC_LINE_CNTL .. VGT_OUT_DEALLOC_CNTL (not the resolve's RB_COPY_*)
+                putRegs(0x2380, 0x239F);  // the polygon offset, points, user clip planes
+                part(5);
+                for (int stage = 0; stage < 2; stage++)
+                {
+                    const auto& info = (stage ? s_ps : s_vs)->info;
+                    const uint32_t* c = &s_regs[XE_GPU_REG_SHADER_CONSTANT_000_X + (stage ? 256u : 0u) * 4];
+                    if (info.constRelative)
+                        k.insert(k.end(), c, c + 256 * 4);
+                    else
+                        for (uint32_t q = 0; q < 4; q++)
+                            for (uint64_t bits = info.constUsed[q]; bits; bits &= bits - 1)
+                            {
+                                const uint32_t* v = c + (q * 64 + uint32_t(__builtin_ctzll(bits))) * 4;
+                                k.insert(k.end(), v, v + 4);
+                            }
+                }
+                part(6);
+                k.insert(k.end(), &s_regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031], &s_regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031] + 8);
+                k.insert(k.end(), &s_regs[XE_GPU_REG_SHADER_CONSTANT_LOOP_00], &s_regs[XE_GPU_REG_SHADER_CONSTANT_LOOP_00] + 32);
+                // Its indices, and the vertices they reach.
+                part(7);
+                const uint32_t first = s_regs[XE_GPU_REG_VGT_INDX_OFFSET];
+                uint64_t vMin = first, vMax = uint64_t(first) + (count ? count - 1 : 0);
+                if (src.indexed)
+                {
+                    if (uint64_t(src.base) + uint64_t(count) * (src.is32 ? 4 : 2) > kSharedSize)
+                        fits = false;
+                    uint64_t lo = ~0ull, hi = 0;
+                    for (uint32_t i = 0; fits && i < count; i++)
+                    {
+                        const uint32_t v = src.Get(i);
+                        k.push_back(v);
+                        if (restartEnabled && v == resetIndex)
+                            continue;
+                        lo = std::min<uint64_t>(lo, v);
+                        hi = std::max<uint64_t>(hi, v);
+                    }
+                    vMin = lo + first;
+                    vMax = hi + first;
+                    if (lo > hi)
+                        vMin = vMax = first;
+                }
+                part(8);
+                constexpr uint32_t kIdemVertexBytes = 4096;
+                for (int stage = 0; fits && stage < 2; stage++)
+                {
+                    const auto& info = (stage ? s_ps : s_vs)->info;
+                    for (uint32_t word = 0; fits && word < 3; word++)
+                        for (uint32_t bits = info.vertexFetchConstants[word]; fits && bits; bits &= bits - 1)
+                        {
+                            const uint32_t constant = word * 32 + uint32_t(__builtin_ctz(bits));
+                            const uint32_t* vf = &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + constant * 2];
+                            k.insert(k.end(), { constant, vf[0] & 3u, vf[1] });  // (not its address: its bytes, below)
+                            const uint32_t base = vf[0] & 0x1FFFFFFC;
+                            if (base >= kSharedSize)
+                            {
+                                fits = false;
+                                break;
+                            }
+                            const uint32_t size = std::min<uint32_t>(((vf[1] >> 2) & 0xFFFFFF) * 4, uint32_t(kSharedSize) - base);
+                            // The vertex shader's records of the draw's vertices (what the snapshots copy: a small buffer
+                            // is often a ring of many draws' vertices), or, where that isn't known, the whole buffer.
+                            const uint32_t stride = info.vertexStride[constant] * 4u, extent = info.vertexExtent[constant] * 4u;
+                            const bool known = stage == 0 && !((info.vertexIndexOther[constant / 32] >> (constant % 32)) & 1) && stride && extent;
+                            const uint64_t lo = known ? vMin * stride : 0, hi = known ? std::min<uint64_t>(vMax * stride + std::max(stride, extent), size) : 0;
+                            if (known && lo < hi && hi - lo <= kIdemVertexBytes)
+                            {
+                                k.push_back(uint32_t(lo));
+                                putBytes(base + uint32_t(lo), uint32_t(hi - lo));
+                            }
+                            else if (size <= kIdemVertexBytes)
+                            {
+                                k.push_back(~0u);
+                                putBytes(base, size);
+                            }
+                            else
+                            {
+                                fits = false;
+                                break;
+                            }
+                        }
+                }
+            }
+            if (!fits)
+                LogOnce((0x47ull << 56) ^ s_vs->hash ^ (s_ps->hash << 1), "[idem] vs_%016llx ps_%016llx not keyed (%s)", (unsigned long long)s_vs->hash,
+                    (unsigned long long)s_ps->hash, twice ? "its vertices or indices" : "drawn twice it could differ: blending, depth or stencil");
+            if (fits)
+            {
+                idemKeyed = true;
+                s_idem.keyed++;
+                bool same = true;
+                for (const RenderTarget* rt : idemT)
+                    if (rt && (rt->idemWritten != rt->written || rt->idemKey != k))
+                        same = false;
+                // NFSC_IDEM_WHY=<n>[,<ps hash>] (measurement): the first n times a keyed draw (with that pixel shader) is
+                // drawn again, why (per target: written since, or the first word of the key that differs and its part).
+                static int whyLeft = [] { const char* v = std::getenv("NFSC_IDEM_WHY"); return v ? std::atoi(v) : 0; }();
+                static const uint64_t whyPs = [] {
+                    const char* v = std::getenv("NFSC_IDEM_WHY");
+                    const char* c = v ? std::strchr(v, ',') : nullptr;
+                    return c ? std::strtoull(c + 1, nullptr, 16) : 0ull;
+                }();
+                static const uint64_t whyFrom = [] {
+                    const char* v = std::getenv("NFSC_IDEM_WHY");
+                    const char* c = v ? std::strchr(v, ',') : nullptr;
+                    c = c ? std::strchr(c + 1, ',') : nullptr;
+                    return c ? std::strtoull(c + 1, nullptr, 10) : 0ull;
+                }();
+                if (!same && whyLeft > 0 && (!whyPs || s_ps->hash == whyPs) && s_frame >= whyFrom)
+                    for (const RenderTarget* rt : idemT)
+                        if (rt && rt->idemWritten != ~0ull && whyLeft > 0)
+                        {
+                            whyLeft--;
+                            if (rt->idemWritten != rt->written)
+                            {
+                                fprintf(stderr, "[idem] why: frame %llu vs_%016llx ps_%016llx b%u f%u p%u%s: written since (stamp %llu, now %llu: "
+                                    "%s at frame %llu, vs_%016llx ps_%016llx)\n", (unsigned long long)s_frame, (unsigned long long)s_vs->hash,
+                                    (unsigned long long)s_ps->hash, rt->base, rt->format, rt->pitch, rt->depth ? " depth" : "",
+                                    (unsigned long long)rt->idemWritten, (unsigned long long)rt->written, rt->writtenBy,
+                                    (unsigned long long)rt->writtenFrame, (unsigned long long)rt->writtenVs, (unsigned long long)rt->writtenPs);
+                                continue;
+                            }
+                            size_t i = 0;
+                            while (i < k.size() && i < rt->idemKey.size() && k[i] == rt->idemKey[i])
+                                i++;
+                            int pi = 0;
+                            for (int j = 0; j < 9; j++)
+                                if (partAt[j] && i >= partAt[j])
+                                    pi = j;
+                            fprintf(stderr, "[idem] why: frame %llu vs_%016llx ps_%016llx b%u f%u p%u%s: key %zu words, was %zu; word %zu differs (%08X, was %08X), "
+                                "in \"%s\" (its word %zu)\n", (unsigned long long)s_frame, (unsigned long long)s_vs->hash, (unsigned long long)s_ps->hash,
+                                rt->base, rt->format, rt->pitch, rt->depth ? " depth" : "", k.size(), rt->idemKey.size(), i, i < k.size() ? k[i] : 0u,
+                                i < rt->idemKey.size() ? rt->idemKey[i] : 0u, kIdemPart[pi], i - partAt[pi]);
+                        }
+                if (s_frame != s_idem.frame && s_frame % 600 == 0)
+                {
+                    s_idem.frame = s_frame;
+                    fprintf(stderr, "[idem] frame %llu: %llu draws keyed, %llu left out (they changed nothing), %llu checks (%llu identical, %llu differ)\n",
+                        (unsigned long long)s_frame, (unsigned long long)s_idem.keyed, (unsigned long long)s_idem.skipped,
+                        (unsigned long long)s_idem.checks, (unsigned long long)s_idem.same, (unsigned long long)s_idem.differ);
+                }
+                if (same)
+                {
+                    s_idem.would++;
+                    if (s_idemCheck && !s_idemPending.on && s_idem.would % s_idemCheck == 0)
+                    {
+                        // Drawn, its targets' bytes copied before (here) and after (at the end of Draw).
+                        const VkDeviceSize n = IdemCopy(idemT, drawScissor, 0);
+                        if (n)
+                        {
+                            idemCheckNow = true;
+                            s_idemPending.bytes = n;
+                        }
+                    }
+                    if (!idemCheckNow)
+                    {
+                        s_idem.skipped++;
+                        LogOnce((0x48ull << 56) ^ s_vs->hash ^ (s_ps->hash << 1), "[idem] frame %llu: vs_%016llx ps_%016llx left out (it would change nothing: "
+                            "its inputs and its targets as its last draw left them)", (unsigned long long)s_frame, (unsigned long long)s_vs->hash,
+                            (unsigned long long)s_ps->hash);
+                        // Counted as the pass it would have begun (the dead pass's bookkeeping, as if drawn).
+                        if (!(s_deadOpen.frame == s_frame && std::equal(idemT, idemT + 5, s_deadOpen.t)))
+                        {
+                            NotePassTargets(color, depth);
+                            std::copy(idemT, idemT + 5, s_deadOpen.t);
+                            s_deadOpen.frame = s_frame;
+                        }
+                        return;
+                    }
+                }
+            }
+        }
         BeginPass(color, depth, passArea);
+        for (RenderTarget* rt : idemT)
+            TargetWritten(rt, "a draw", s_vs->hash, s_ps->hash);  // (nfsc-gpu11: whatever it draws)
 #ifdef SB_GAME_CARBON
         if (s_hdrScene && s_ps->hdrGrade)
         {
@@ -17205,6 +17617,30 @@ void main()
                     vkCmdDraw(s_cmd, vertexCount, 1, 0, 0);
             }
         }
+        // nfsc-gpu11: this draw's targets as it left them (IdemSkip); a check's copies after it (compared at the swap).
+        if (idemKeyed)
+            for (RenderTarget* rt : idemT)
+                if (rt)
+                {
+                    rt->idemKey = s_idemKey;
+                    rt->idemWritten = rt->written;
+                }
+        if (idemCheckNow)
+        {
+            const VkDeviceSize n = IdemCopy(idemT, drawScissor, kIdemHalf);
+            if (n == s_idemPending.bytes)
+            {
+                s_idemPending.on = true;
+                s_idemPending.frame = s_frame;
+                s_idemPending.vs = s_vs->hash;
+                s_idemPending.ps = s_ps->hash;
+                s_idemPending.what.clear();
+                for (int i = 0; i < 5; i++)
+                    if (idemT[i] && std::find(idemT, idemT + i, idemT[i]) == idemT + i)
+                        s_idemPending.what += std::format("{}b{} f{} p{}{} {}x{}", s_idemPending.what.empty() ? "" : ", ", idemT[i]->base,
+                            idemT[i]->format, idemT[i]->pitch, idemT[i]->depth ? " depth" : "", drawScissor.extent.width, drawScissor.extent.height);
+            }
+        }
         if (s_submitAfterDraw)
         {
             s_submitAfterDraw = false;
@@ -17528,8 +17964,140 @@ void main()
         fprintf(stderr, "[zpd] %s: latest END counts:%s\n", what, line.empty() ? " none yet" : line.c_str());
     }
 
+#ifdef __ANDROID__
+    namespace
+    {
+        // nfsc-gpu11, NFSC_MEM_LOG=<s>[,<period s>] (measurement, off by default): from s seconds after the first
+        // present, the process's memory by mapping ([mem] lines, from a thread of its own at a low priority): Rss,
+        // Pss, Swap and private dirty kB of each group (the guest's memory, mapped 3 times; the GPU's mappings; the
+        // native heap; code; the rest), the major and minor page faults since the last report, and the system's
+        // available memory and free swap.
+        void MemReportOnce()
+        {
+            struct Row { uint64_t size = 0, rss = 0, pss = 0, swap = 0, dirty = 0, count = 0; };
+            std::map<std::string, Row> rows;
+            Row* cur = nullptr;
+            Row total;
+            if (FILE* f = fopen("/proc/self/smaps", "r"))
+            {
+                char line[512];
+                while (fgets(line, sizeof(line), f))
+                {
+                    unsigned long long a = 0, b = 0;
+                    char perms[8] = {};
+                    int name = 0;
+                    const bool header = (line[0] >= '0' && line[0] <= '9') || (line[0] >= 'a' && line[0] <= 'f');
+                    if (header && sscanf(line, "%llx-%llx %7s %*s %*s %*s %n", &a, &b, perms, &name) >= 3 && b > a)
+                    {
+                        std::string n = name > 0 ? std::string(line + name) : std::string();
+                        while (!n.empty() && (n.back() == '\n' || n.back() == ' '))
+                            n.pop_back();
+                        if (n.empty())
+                            n = "anon";
+                        if (n.rfind("/data/app/", 0) == 0 || n.rfind("/data/user/", 0) == 0 || n.rfind("/data/data/", 0) == 0)
+                            n = "app/" + n.substr(n.rfind('/') + 1);
+                        if (n == "anon" && (b - a) >= (64ull << 20))
+                            n = std::format("anon {} MB", (b - a) >> 20);
+                        n += perms[2] == 'x' ? " (x)" : "";
+                        cur = &rows[n];
+                        cur->size += (b - a) >> 10;
+                        cur->count++;
+                        total.size += (b - a) >> 10;
+                        continue;
+                    }
+                    if (!cur)
+                        continue;
+                    unsigned long long v = 0;
+                    if (sscanf(line, "Rss: %llu kB", &v) == 1)
+                        cur->rss += v, total.rss += v;
+                    else if (sscanf(line, "Pss: %llu kB", &v) == 1)
+                        cur->pss += v, total.pss += v;
+                    else if (sscanf(line, "Swap: %llu kB", &v) == 1)
+                        cur->swap += v, total.swap += v;
+                    else if (sscanf(line, "Private_Dirty: %llu kB", &v) == 1)
+                        cur->dirty += v, total.dirty += v;
+                }
+                fclose(f);
+            }
+            static unsigned long long lastMaj = 0, lastMin = 0;
+            unsigned long long minflt = 0, majflt = 0;
+            if (FILE* f = fopen("/proc/self/stat", "r"))
+            {
+                char buf[1024];
+                const size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+                buf[n] = 0;
+                fclose(f);
+                if (const char* p = strrchr(buf, ')'))
+                    sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %llu %*u %llu", &minflt, &majflt);
+            }
+            auto meminfo = [](const char* key) {
+                long long v = -1;
+                if (FILE* f = fopen("/proc/meminfo", "r"))
+                {
+                    char line[256];
+                    const size_t n = strlen(key);
+                    while (fgets(line, sizeof(line), f))
+                        if (!strncmp(line, key, n))
+                        {
+                            v = atoll(line + n);
+                            break;
+                        }
+                    fclose(f);
+                }
+                return v >> 10;
+            };
+            fprintf(stderr, "[mem] process: %llu MB mapped, %llu MB resident (%llu MB proportional), %llu MB swapped, %llu MB private dirty; "
+                "faults since the last: %llu major, %llu minor; system: %lld MB available, %lld MB swap free\n",
+                (unsigned long long)(total.size >> 10), (unsigned long long)(total.rss >> 10), (unsigned long long)(total.pss >> 10),
+                (unsigned long long)(total.swap >> 10), (unsigned long long)(total.dirty >> 10), majflt - lastMaj, minflt - lastMin,
+                meminfo("MemAvailable:"), meminfo("SwapFree:"));
+            lastMaj = majflt;
+            lastMin = minflt;
+            std::vector<std::pair<std::string, Row>> sorted(rows.begin(), rows.end());
+            std::sort(sorted.begin(), sorted.end(), [](const auto& x, const auto& y) { return x.second.pss + x.second.swap > y.second.pss + y.second.swap; });
+            for (size_t i = 0; i < sorted.size() && i < 28; i++)
+            {
+                const Row& r = sorted[i].second;
+                if (r.pss + r.swap < 1024)
+                    break;
+                fprintf(stderr, "[mem]   %-48s x%-4llu size %7llu  rss %7llu  pss %7llu  swap %7llu  dirty %7llu kB\n", sorted[i].first.c_str(),
+                    (unsigned long long)r.count, (unsigned long long)r.size, (unsigned long long)r.rss, (unsigned long long)r.pss,
+                    (unsigned long long)r.swap, (unsigned long long)r.dirty);
+            }
+        }
+        void MemReportStart()
+        {
+            static bool started = false;
+            if (started)
+                return;
+            started = true;
+            const char* v = std::getenv("NFSC_MEM_LOG");
+            if (!v)
+                return;
+            const double at = std::atof(v);
+            const char* comma = std::strchr(v, ',');
+            const double period = comma ? std::atof(comma + 1) : 0.0;
+            std::thread([at, period] {
+                setpriority(PRIO_PROCESS, 0, 10);
+                std::this_thread::sleep_for(std::chrono::duration<double>(at));
+                while (true)
+                {
+                    MemReportOnce();
+                    if (period <= 0.0)
+                        break;
+                    std::this_thread::sleep_for(std::chrono::duration<double>(period));
+                }
+            }).detach();
+        }
+    }
+#endif
+
     bool PresentFrontBuffer(const uint32_t fetch[6], uint32_t width, uint32_t height, float between, float shift, int64_t target)
     {
+#ifdef __ANDROID__
+        MemReportStart();  // (nfsc-gpu11, NFSC_MEM_LOG)
+#endif
+        IdemCheckCollect();  // (nfsc-gpu11, NFSC_IDEM_CHECK)
         if (!s_vk || width == 0 || height == 0)
             return false;
         // NFSMW_SHOW_TEXTURE=<hex base>,<width>,<height>: present that tiled
