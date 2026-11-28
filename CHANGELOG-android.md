@@ -108,7 +108,8 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
 
 ### And more
 
-- The settings and the editor pause the game; nothing is saved until **Save**.
+- The settings and the editor pause the game; nothing is saved until **Save**. **Cancel** in the editor asks first when
+  something changed (save, discard or keep editing).
 - If the game closes because of an error, a screen says so and shares the log; the next start is in a safe mode.
 - **Share the log** (Settings, System), **Verify the game's files**, **Clear the shader cache**.
 - **Check for updates:** at most once a day the app asks GitHub for the latest release and tells you at the next start.
@@ -244,7 +245,8 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
 
 ### Y más
 
-- Los ajustes y el editor pausan el juego; nada se guarda hasta **Guardar**.
+- Los ajustes y el editor pausan el juego; nada se guarda hasta **Guardar**. **Cancelar** en el editor pregunta antes si
+  algo cambió (guardar, descartar o seguir editando).
 - Si el juego se cierra por un error, una pantalla lo dice y comparte el registro; el siguiente arranque es en un modo
   seguro.
 - **Compartir registro** (Ajustes, Sistema), **Verificar archivos del juego**, **Borrar caché de shaders**.
