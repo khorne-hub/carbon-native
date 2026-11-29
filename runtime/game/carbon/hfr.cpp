@@ -267,11 +267,36 @@ namespace
     // The player's camera's updates (Camera::SetCameraMatrix) by where they come: outside the render entry, in an
     // in-between picture's render, in the real picture's; and who called the last of each (main loop thread).
     bool s_inRealRender = false;
+    uint32_t s_renderedStep = ~0u;  // the world step count the last render entry ran at
     struct CamUpdates
     {
-        uint64_t outside = 0, between = 0, real = 0;
+        uint64_t outside = 0, between = 0, real = 0, afterRender = 0;
         uint32_t lrOutside = 0, lrBetween = 0, lrReal = 0;
+        uint32_t chainBefore[10] = {}, chainAfter[10] = {};  // return addresses up the guest stack, the last of each
     } s_camUpdates;
+    void GuestChain(uint8_t* base, uint32_t sp, uint32_t (&out)[10])
+    {
+        for (int i = 0; i < 10; i++)
+        {
+            const uint32_t prev = sp ? PPC_LOAD_U32(sp) : 0;
+            if (!prev || prev <= sp || prev - sp > 0x10000)
+            {
+                out[i] = 0;
+                continue;
+            }
+            out[i] = PPC_LOAD_U32(prev - 8);
+            sp = prev;
+        }
+    }
+    std::string ChainText(const uint32_t (&c)[10])
+    {
+        std::string t;
+        char b[16];
+        for (uint32_t a : c)
+            if (a)
+                snprintf(b, sizeof b, " %08X", a), t += b;
+        return t;
+    }
 
     void BeginInBetween(uint8_t* base, float t)
     {
@@ -544,6 +569,9 @@ namespace
                 (unsigned long long)b.watchSame, (unsigned long long)b.watchCut, (unsigned long long)b.watchMissing,
                 (unsigned long long)s_camUpdates.outside, s_camUpdates.lrOutside, (unsigned long long)s_camUpdates.between,
                 s_camUpdates.lrBetween, (unsigned long long)s_camUpdates.real, s_camUpdates.lrReal);
+        if (s_camDiag)
+            fprintf(stderr, "[hfr] the player's camera: %llu updates after the render entry of their step; up the stack before it:%s; after it:%s%c",
+                (unsigned long long)s_camUpdates.afterRender, ChainText(s_camUpdates.chainBefore).c_str(), ChainText(s_camUpdates.chainAfter).c_str(), 10);
         s_camUpdates = {};
         s_stats = {};
         s_blendStats = {};
@@ -698,6 +726,8 @@ namespace
         s_inRealRender = true;
         original(ctx, base);
         s_inRealRender = false;
+        if (renders)
+            s_renderedStep = hc::WorldSteps();
         if (ownFraction < 1.0f)
             EndOwn(base);
 #ifndef SB_CARBON_HFR_CAR_UPDATE
@@ -852,7 +882,16 @@ namespace
             else if (s_inRealRender)
                 s_camUpdates.real++, s_camUpdates.lrReal = uint32_t(ctx.lr);
             else
+            {
                 s_camUpdates.outside++, s_camUpdates.lrOutside = uint32_t(ctx.lr);
+                if (hc::WorldSteps() == s_renderedStep)
+                {
+                    s_camUpdates.afterRender++;
+                    GuestChain(base, ctx.r1.u32, s_camUpdates.chainAfter);
+                }
+                else
+                    GuestChain(base, ctx.r1.u32, s_camUpdates.chainBefore);
+            }
         }
         if (s_enabled && s_inBetween.load(std::memory_order_acquire) && ctx.r3.u32)
         {
