@@ -10,9 +10,10 @@
 //   - fit: the share the costs leave room for (the caller's measure: the GPU's busy share and a made picture's GPU
 //     time, or a frame's costs with and without a redrawn picture), 0-1;
 //   - the cap: in a window with in-between pictures where the game ran under its own rate (its full rate, or the
-//     rate of its last window without any, the lower) by more than a margin, half of what was drawn; up again a step
-//     a window while the game holds its rate, from kHoldNs after a fall (doubled for each fall within kRefallNs, up
-//     to kMaxHoldNs: a scene where they never fit isn't tried twice a second);
+//     rate of its last window without any, the lower) by more than a margin, a step less than what was drawn (half
+//     of it when well under); up again a step a window while the game holds its rate, from kHoldNs after a fall
+//     (doubled for each fall within kRefallNs of the last one's hold, up to kMaxHoldNs: a scene where they never fit
+//     isn't tried twice a second);
 //   - s = the lower of the two.
 // Not thread-safe: one thread updates it and takes from it.
 #pragma once
@@ -52,8 +53,11 @@ namespace video
                 m_fellFrom = m_cap;
                 m_fellRate = w.rate;
                 m_fellOwn = own;
-                m_cap = std::floor(std::min(m_cap, w.drawn) * 0.5 / kStep) * kStep;
-                m_hold = m_lastFall && now - m_lastFall < kRefallNs ? std::min(m_hold * 2, kMaxHoldNs) : kHoldNs;
+                // A little under: a step less than what was drawn; well under: half of it.
+                const double from = std::min(m_cap, w.drawn);
+                m_cap = w.rate >= own - 3.0 * margin ? std::max(0.0, std::floor(from / kStep + 1e-9) * kStep - kStep)
+                                                     : std::floor(from * 0.5 / kStep + 1e-9) * kStep;
+                m_hold = m_lastFall && now - m_lastFall < m_hold + kRefallNs ? std::min(m_hold * 2, kMaxHoldNs) : kHoldNs;
                 m_lastFall = now;
                 m_upAt = now + m_hold;
                 m_falls++;
