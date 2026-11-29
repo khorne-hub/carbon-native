@@ -31,8 +31,9 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
   motion, for about 1-1.5 ms of GPU instead of almost a whole picture. **Redrawn** is sharper.
 - In-between pictures at 90 and 120 (and the made ones at 30 and 60): every one that fits is made, picture by
   picture. They never slow the game down, and nothing drops to 60 by itself for a few seconds. When fewer fit (a hot
-  phone, say), you see fewer. With Generated, a race with the HUD up never draws the scene twice. If the phone gets
-  hot, lower the FPS or the graphics.
+  phone, say), you see fewer. With Generated, a race with the HUD up never draws the scene twice. In the game's pause
+  at 120 on a warm Galaxy S25 Ultra the game used to fall to 30 a second for them (42 shown); now it keeps its own 52.
+  If the phone gets hot, lower the FPS or the graphics.
 - **3D resolution racing** from 25 % to 100 %, with the HUD and the text sharp; bicubic, linear, sharp-pixel or FSR 1
   scaling.
 - **Low-end mode** (Auto, On, Off), and the game's own detail (world detail, car reflections, road reflection, motion
@@ -180,8 +181,9 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
   movimiento, por 1-1,5 ms de GPU en vez de casi una imagen entera. **Recalculados** es más nítido.
 - Los cuadros intermedios a 90 y 120 (y los armados a 30 y a 60): se hacen todos los que entran, cuadro a cuadro.
   Nunca frenan al juego, y nada baja solo a 60 por unos segundos. Si entran menos (un teléfono caliente, por ejemplo),
-  se ven menos. Con Generados, en carrera con el HUD nunca se dibuja la escena dos veces. Si el teléfono se calienta,
-  bajá los FPS o los gráficos.
+  se ven menos. Con Generados, en carrera con el HUD nunca se dibuja la escena dos veces. En la pausa del juego a 120,
+  en un Galaxy S25 Ultra tibio, el juego bajaba a 30 por segundo por ellos (se veían 42); ahora sigue en sus 52. Si el
+  teléfono se calienta, bajá los FPS o los gráficos.
 - **Resolución 3D en carrera** del 25 % al 100 %, con el HUD y los textos nítidos; escalado bicúbico, lineal, de píxeles
   nítidos o FSR 1.
 - **Modo gama baja** (Auto, Sí, No), y el detalle propio del juego (detalle del mundo, reflejos de los autos, reflejo
