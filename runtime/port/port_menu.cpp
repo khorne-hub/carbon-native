@@ -1008,17 +1008,16 @@ namespace port
                     const char* kinds[2] = { L("Generados (más rápido)", "Generated (faster)"), L("Recalculados (más nítido)", "Redrawn (sharper)") };
                     int k = P().frameGen == 1 || (P().frameGen == 0 && FrameGenAutoWanted()) ? 0 : 1;
                     if (Choice(L("Cuadros intermedios", "In-between pictures"), &k, kinds, 2,
-                            L("Cómo se hace el cuadro que va entre cada dos del juego. Generados: se arma de los dos que lo "
-                              "rodean, sin dibujar la escena otra vez: cuesta poco, uno por cada cuadro del juego. Suma 8 ms de "
-                              "retraso y en postes o brillos que pasan rápido puede verse un defecto breve. Solo a 120 Hz y con el "
-                              "HUD de la carrera a la vista. Recalculados: el juego vuelve a dibujar la escena a mitad de camino: "
-                              "más nítido, pero cada uno cuesta casi un cuadro más; si el juego arrancó a 60, desde el próximo "
-                              "arranque (hasta entonces, generados).",
-                                "How the picture between each two of the game's is made. Generated: built from the two around it, "
-                                "without drawing the scene again: cheap, one for each of the game's pictures. It adds 8 ms of delay, "
-                                "and poles or glows passing fast may show a brief flaw. 120 Hz only, with the race HUD up. Redrawn: "
-                                "the game draws the scene again halfway: sharper, but each costs nearly one more frame; if the game "
-                                "started at 60, from the next start (generated ones until then).")))
+                            L("Cómo se arma el cuadro entre cada dos del juego. Generados: con los dos que lo rodean, sin "
+                              "dibujar la escena otra vez: cuesta poco. Suma 8 ms de retraso y en postes o brillos que pasan rápido "
+                              "puede verse un defecto breve. Solo a 120 Hz, con el HUD de la carrera a la vista. Recalculados: el "
+                              "juego dibuja la escena otra vez a mitad de camino: más nítido, pero cuesta casi un cuadro más; si el "
+                              "juego arrancó a 60, desde el próximo arranque.",
+                                "How the picture between each two of the game's is made. Generated: from the two around it, "
+                                "without drawing the scene again: cheap. It adds 8 ms of delay, and poles or glows passing fast may "
+                                "show a brief flaw. 120 Hz only, with the race HUD up. Redrawn: the game draws the scene again "
+                                "halfway: sharper, but it costs nearly one more frame; if the game started at 60, from the next "
+                                "start.")))
                         P().frameGen = k == 0 ? 1 : 2;
                     if (k == 1)  // (redrawn: Smooth Motion, from the next start when the game started without it)
                         RestartMark(L("Cuadros intermedios", "In-between pictures"), RedrawnWaits());
