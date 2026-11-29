@@ -369,6 +369,7 @@ namespace
         // icon it belongs to (the group's child it is or is under), where the game puts it (IconParked).
         uint32_t iconGroup = 0, iconRoot = 0;
         bool mirror = false;  // MIRROR_FADER or under it: the rear-view mirror's frame (RenderObject)
+        uint32_t hash = 0;    // the object's name hash when mapped (another object at its address since: not this)
     };
     struct Top
     {
@@ -381,7 +382,9 @@ namespace
     bool s_inHud = false;           // it is the HUD
     uint32_t s_hudPkg = 0;          // the HUD package last seen
     uint32_t s_hudCount = 0;        // its top-level count when mapped
+    uint32_t s_hudHead = 0;         // and its first top-level object (the HUD made again at the same address: another)
     uint64_t s_frame = 0;           // HUD frames
+    uint64_t s_unmappedMapMs = 0;   // the last time an object of the HUD not mapped (or not the one mapped there) mapped it again
     std::unordered_map<uint32_t, ObjInfo> s_byObject;  // object -> part
     std::unordered_map<uint32_t, int> s_topByData;     // a part's top-level object's data -> part
     game::hud::Place s_live[kPartCount];               // the places this frame uses
@@ -488,7 +491,7 @@ namespace
             }
             const bool b = box && !(root >= 0 && NotBox(hash));
             const bool m = mirror || hash == kMirrorFader;
-            s_byObject[o] = { p, { c[0], c[1], c[2], c[3] }, b, Ptr(icon) ? iconGroup : 0u, Ptr(icon) ? icon : 0u, m };
+            s_byObject[o] = { p, { c[0], c[1], c[2], c[3] }, b, Ptr(icon) ? iconGroup : 0u, Ptr(icon) ? icon : 0u, m, hash };
             if (U32(o + 0x18) == 5 && depth < 8)
             {
                 if (hash == kMinimapIcons && Ptr(U32(o + 0x2C)))
@@ -500,21 +503,40 @@ namespace
         }
     }
 
-    // The HUD package's objects, mapped to their parts (again when its count changes or every few seconds:
-    // objects come and go with the race's mode).
-    void Map(uint32_t pkg)
+    // The HUD package as mapped isn't the one drawn now: another package, its count changed, or the same package
+    // made again at the same address (its first top-level object is another one then). The game makes the HUD again
+    // after its pause, for a restart and for each race, often where the last one was: kept as it was mapped, its
+    // objects weren't found (drawn as the game draws them: the mirror's empty frame came back, the player's places
+    // didn't apply), and with none of them counted as drawn the HUD's frame never went on to map it again.
+    bool MapStale(uint32_t pkg)
     {
-        const uint32_t count = U32(pkg + kPackageObjects + 4);
-        if (pkg == s_hudPkg && count == s_hudCount && s_frame % 240 != 0)
+        return pkg != s_hudPkg || U32(pkg + kPackageObjects + 4) != s_hudCount || U32(pkg + kPackageObjects + 8) != s_hudHead;
+    }
+
+    // The HUD package's objects, mapped to their parts (again when it changes as above, when an object of it drawn
+    // isn't mapped (MapAgain) or every few seconds: objects come and go with the race's mode).
+    void Map(uint32_t pkg, bool force = false)
+    {
+        const uint32_t count = U32(pkg + kPackageObjects + 4), head = U32(pkg + kPackageObjects + 8);
+        if (!force && !MapStale(pkg) && s_frame % 240 != 0)
             return;
-        const bool fresh = pkg != s_hudPkg;
+        const bool fresh = pkg != s_hudPkg, again = !fresh && head != s_hudHead;
         s_hudPkg = pkg;
         s_hudCount = count;
+        s_hudHead = head;
         s_byObject.clear();
         s_topByData.clear();
         s_tops.clear();
         MapTree(pkg + kPackageObjects, -1, { -1, -1, -1, -1 }, 0);
         s_topDrawn.assign(s_tops.size(), Box{});
+        if (again)
+        {
+            s_dirtyFrames = 3;
+            static int logged = 0;
+            if (logged++ < 16)
+                fprintf(stderr, "[hud] package %08X '%s' made again at the same address: mapped again (%u top-level objects, %zu in all)\n", pkg,
+                    Str(U32(pkg + 0xC)).c_str(), count, s_byObject.size());
+        }
         if (fresh)
         {
             s_dirtyFrames = 3;
@@ -529,6 +551,27 @@ namespace
         }
     }
 
+    // An object drawn in the HUD that isn't mapped, or another object at a mapped one's address: the package's objects
+    // changed without its count or first object changing. Mapped again at once (before it is drawn: the mirror's frame
+    // isn't seen), at most every 250 ms (an object outside the package's tree would ask each time).
+    bool MapAgain(uint32_t object, uint32_t hash)
+    {
+        const uint64_t now = NowMs();
+        if (!Ptr(s_pkg) || now - s_unmappedMapMs < 250)
+            return false;
+        s_unmappedMapMs = now;
+        Map(s_pkg, true);
+        static int logged = 0;
+        if (logged++ < 24)
+        {
+            const auto it = s_byObject.find(object);
+            const bool found = it != s_byObject.end() && it->second.hash == hash;
+            fprintf(stderr, "[hud] object %08X (%08X, type %u) of the HUD not mapped: mapped again (%zu objects)%s\n", object, hash,
+                U32(object + 0x18), s_byObject.size(), !found ? ", still not in its tree" : it->second.mirror ? ", the mirror's frame" : "");
+        }
+        return true;
+    }
+
     // The HUD's frame begins (its package is drawn next): last frame's boxes published, this frame's places taken.
     void HudFrame(uint32_t pkg)
     {
@@ -540,8 +583,9 @@ namespace
         const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
         // (A new HUD package always goes on to be mapped: the game makes the HUD again after its pause, at another
         // address, and its objects aren't counted as drawn until they are mapped. Measured on the Galaxy: after a
-        // pause the parts were never seen again, so the player's places and the in-between pictures stopped.)
-        if (s_frame > 0 && pkg == s_hudPkg && (s_rendersSince == 0 || us - lastUs < 4000))
+        // pause the parts were never seen again, so the player's places and the in-between pictures stopped. The same
+        // when it is made again at the same address: MapStale.)
+        if (s_frame > 0 && !MapStale(pkg) && (s_rendersSince == 0 || us - lastUs < 4000))
             return;
         lastUs = us;
         s_rendersSince = 0;
@@ -787,23 +831,33 @@ PPC_FUNC(sub_822FCBE8)
 {
     const uint32_t pkg = ctx.r4.u32;
     __imp__sub_822FCBE8(ctx, base);
-    if (pkg != s_pkg)
+    // (Packages come and go at the same addresses: one where another was, the HUD's too, is another package when its
+    // name differs. Seen in the owner's logs: the pause menu where a race's HUD had been was taken for the HUD; a HUD
+    // where a menu had been, with that menu's top-level count, wouldn't be, and its mirror's frame would be drawn.)
+    const std::string name = Ptr(pkg) ? Str(U32(pkg + 0xC)) : std::string();
+    if (pkg != s_pkg || name != s_pkgName)
     {
         s_pkg = pkg;
-        s_pkgName = Ptr(pkg) ? Str(U32(pkg + 0xC)) : std::string();
+        s_pkgName = name;
         {
             const OffFrameMode& m = OffFrame();
             const bool listed = std::find(m.packages.begin(), m.packages.end(), s_pkgName) != m.packages.end();
             s_pkgOffFrame = !m.none && (m.all || listed);
             s_pkgByCentre = s_pkgOffFrame && !m.all;
         }
-        // Each package's verdict, with its top-level count then (one not the HUD is looked at again when it changes:
-        // a package's objects can come after its first frame).
-        static std::unordered_map<uint32_t, std::pair<bool, uint32_t>> hud;
-        auto it = hud.find(pkg);
-        if (it == hud.end() || (!it->second.first && Ptr(pkg) && U32(pkg + kPackageObjects + 4) != it->second.second))
+        // Each package's verdict, with its top-level count and name then (one not the HUD is looked at again when its
+        // count changes: a package's objects can come after its first frame; any, when its name does).
+        struct Verdict
         {
-            const std::string name = Ptr(pkg) ? Str(U32(pkg + 0xC)) : std::string();
+            bool is;
+            uint32_t count;
+            std::string name;
+        };
+        static std::unordered_map<uint32_t, Verdict> hud;
+        auto it = hud.find(pkg);
+        if (it == hud.end() || it->second.name != name ||
+            (!it->second.is && Ptr(pkg) && U32(pkg + kPackageObjects + 4) != it->second.count))
+        {
             bool is = IsHudPackage(name);
             if (!is && Ptr(pkg))
             {
@@ -817,7 +871,7 @@ PPC_FUNC(sub_822FCBE8)
             const bool again = it != hud.end();  // (looked at again: logged only if it is the HUD now)
             if (hud.size() > 512)
                 hud.clear();
-            hud[pkg] = { is, Ptr(pkg) ? U32(pkg + kPackageObjects + 4) : 0u };
+            hud[pkg] = { is, Ptr(pkg) ? U32(pkg + kPackageObjects + 4) : 0u, name };
             it = hud.find(pkg);
             static int logged = 0;
             if ((!again || is) && logged++ < 64)
@@ -838,7 +892,7 @@ PPC_FUNC(sub_822FCBE8)
                 }
             }
         }
-        s_inHud = it->second.first;
+        s_inHud = it->second.is;
     }
     if (s_inHud)
         HudFrame(pkg);
@@ -872,8 +926,11 @@ PPC_FUNC(sub_82307378)
         __imp__sub_82307378(ctx, base);
         return;
     }
+    const uint32_t hash = U32(object + 0x10);
     auto it = s_byObject.find(object);
-    const ObjInfo* info = it != s_byObject.end() ? &it->second : nullptr;
+    if ((it == s_byObject.end() || it->second.hash != hash) && MapAgain(object, hash))
+        it = s_byObject.find(object);
+    const ObjInfo* info = it != s_byObject.end() && it->second.hash == hash ? &it->second : nullptr;
     if (!info)
     {
         __imp__sub_82307378(ctx, base);
@@ -886,7 +943,6 @@ PPC_FUNC(sub_82307378)
     if (info->mirror && !game::hud::MirrorFromGame())
         return;
     // The minimap's roads (0x572181E6, in the centre group): the minimap's.
-    const uint32_t hash = U32(object + 0x10);
     const int part = hash == 0x572181E6u ? int(game::hud::kMinimap) : info->part;
     if (part < 0 && !Dump())
     {
