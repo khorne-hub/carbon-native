@@ -83,6 +83,10 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
 - Frame generation at 60 now fills every refresh the game misses: while it makes pictures, the game's go two refreshes
   later (about 33 ms more delay than without it), so the one made for a missed refresh is always ready in time. On a
   Galaxy S25 Ultra held back by its battery profile, a race shows 59-60 a second instead of 50-56.
+- At 90/120 the screen now runs at that rate only while in-between pictures are shown (generated ones with the
+  race's HUD up, redrawn ones always): menus, the pause, loads, movies and our settings show 60 a second, and there
+  the screen goes to 60 Hz, which saves battery and heat. Back in the race, the in-between pictures start again within
+  a second (after a change of the screen's rate they used to wait 10 s).
 - When the phone can't keep up, each picture now stays on screen as long as the game time it brings, so the race no
   longer goes at half and double speed in turns around your car (the car that seemed to shake). Closing our settings
   brings the delay from the game to the screen back to normal (it grew with each visit).
@@ -254,6 +258,10 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
   salen dos refrescos después (unos 33 ms más de retraso que sin ella), así la armada para el refresco perdido llega
   siempre a tiempo. En un Galaxy S25 Ultra frenado por su perfil de batería, en carrera se ven 59-60 por segundo en vez
   de 50-56.
+- A 90/120 la pantalla va ahora a esa frecuencia solo mientras hay cuadros intermedios (los generados con el HUD de la
+  carrera arriba, los recalculados siempre): en menús, pausa, cargas, películas y nuestros ajustes se ven 60 por
+  segundo, y ahí la pantalla pasa a 60 Hz, que gasta menos batería y calienta menos. Al volver a la carrera los cuadros
+  intermedios vuelven en menos de un segundo (después de un cambio de frecuencia tardaban 10 s).
 - Cuando el teléfono no llega, cada imagen queda ahora en pantalla tanto como el tiempo de juego que trae: la carrera
   ya no va a media y a doble velocidad alternadas alrededor del auto (el auto que parecía convulsionar). Al cerrar
   nuestros ajustes, el retraso del juego a la pantalla vuelve a lo normal (crecía con cada vuelta).
