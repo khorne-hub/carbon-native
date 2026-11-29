@@ -818,7 +818,9 @@ namespace video
             uint32_t steps = 0;   // the last paced picture's world steps...
             int64_t at = 0;       // ... and its present time
             int64_t spare = 0;    // the least a picture of this window was held past its own refresh (ns; -1: none yet)
-            int64_t windowAt = 0; // the window's start (2 s)
+            int64_t windowAt = 0; // the window's start (2 s, twice as long for each backoff)
+            int64_t soonerAt = 0, lateAt = 0;  // the last time it came a refresh sooner, and a picture was late
+            int backoff = 0;
             uint64_t pictures = 0, held = 0, late = 0, anew = 0, sooner = 0;
             double heldMs = 0;
             int64_t logAt = 0;
@@ -846,10 +848,18 @@ namespace video
                 want = at + int64_t(std::llround(std::round(double(paced - at) / refresh) * refresh));
                 if (want < at)
                 {
+                    // Late for its pace: the pace moves on from it (a refresh or more of delay from here), and a window
+                    // of pictures with a refresh to spare starts again; late within 6 s of coming sooner, the next try
+                    // waits twice as long (up to 32 s: a phone that keeps missing keeps the margin).
                     p.late++;
                     want = at;
+                    if (p.soonerAt && at - p.soonerAt < 6'000'000'000)
+                        p.backoff = std::min(p.backoff + 1, 4);
+                    p.lateAt = at;
+                    p.windowAt = at;
+                    p.spare = -1;
                 }
-                else if (double(want - at) > 4.0 * stepNs)
+                else if (double(want - at) > 4.0 * stepNs * double(GuestVblankDivider()))
                 {
                     p.anew++;  // the world well ahead of the pictures (a load's first frames): from here
                     want = at;
@@ -861,12 +871,18 @@ namespace video
                 }
                 const int64_t spare = want - at;
                 p.spare = p.spare < 0 ? spare : std::min(p.spare, spare);
-                if (want - p.windowAt >= 2'000'000'000)
+                if (p.backoff > 0 && at - p.lateAt > 60'000'000'000)
+                {
+                    p.backoff--;  // a minute without a late picture
+                    p.lateAt = at;
+                }
+                if (want - p.windowAt >= (int64_t(2'000'000'000) << p.backoff))
                 {
                     if (double(p.spare) >= refresh - 100'000.0)
                     {
                         want -= int64_t(std::llround(refresh));
                         p.sooner++;
+                        p.soonerAt = want;
                     }
                     p.windowAt = want;
                     p.spare = -1;
