@@ -20,6 +20,7 @@
 #include <SDL3/SDL.h>
 #include <imgui.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -47,6 +48,7 @@ namespace port
     {
         bool s_menuInModal = false;  // our menu opened from the missing-game screen
         bool s_frozen = false;       // the game frozen under one of our screens (FreezeUnderOurScreens)
+        std::atomic<int64_t> s_ownResumeNs{ 0 };  // OwnScreenResumeNs
         std::chrono::steady_clock::time_point s_last = std::chrono::steady_clock::now();
     }
 
@@ -127,6 +129,7 @@ namespace port
 
     // (Frozen: frames until our screen closes and Update lets the game go, which then presents again.)
     bool WantsFrame() { return touch::Visible() || s_frozen; }
+    int64_t OwnScreenResumeNs() { return s_ownResumeNs.load(std::memory_order_acquire); }
 
     void DrawOverlay()
     {
@@ -163,6 +166,7 @@ namespace port
         else if (preview && s_frozen && !previewing)
         {
             previewing = true;
+            s_ownResumeNs.store(guesttime::RawNs(), std::memory_order_release);
             guesttime::Resume();  // (the sound stays paused: apu::ResumeOutput only when the screen closes)
         }
         else if (!screen && s_frozen)
@@ -170,7 +174,10 @@ namespace port
             s_frozen = false;
             previewing = false;
             if (guesttime::Suspended())
+            {
+                s_ownResumeNs.store(guesttime::RawNs(), std::memory_order_release);
                 guesttime::Resume();
+            }
             apu::ResumeOutput();
             fprintf(stderr, "[port] the game goes on\n");
         }

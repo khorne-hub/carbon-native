@@ -26,6 +26,9 @@ namespace port
     // ui::BeginFrame: whether anything of ours is on screen this frame (the
     // touch controls, the editor), so the UI builds a frame for it.
     bool WantsFrame();
+    // Steady ns of the last time our screens let the frozen game go on (FreezeUnderOurScreens; 0: never): a resume of
+    // the guest clocks after which the world is where it was (game/carbon/hfr.cpp: no cut for it).
+    int64_t OwnScreenResumeNs();
     // ui::BeginFrame, inside the ImGui frame, before the runtime's panels: the
     // touch controls (or their editor).
     void DrawOverlay();

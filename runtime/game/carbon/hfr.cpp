@@ -57,6 +57,7 @@
 #include <gpu/picture_kind.h>
 #ifdef __ANDROID__
 #include <kernel/heap.h>
+#include <port/port.h>
 #include <port/port_adpf.h>
 #include <port/port_settings.h>
 #include <port/port_touch.h>
@@ -323,7 +324,12 @@ namespace
         {
             // The chosen rate: our screens freeze the game whole (no world steps, so no in-between pictures under
             // them), and closing them is no cut; a resume from the background and a new refresh grid are.
-            if (resumed != resumeSeen && SteadyNs() - oursAt < 1'000'000'000)
+            bool quiet = SteadyNs() - oursAt < 1'000'000'000;
+#ifdef __ANDROID__
+            const int64_t own = port::OwnScreenResumeNs();
+            quiet = quiet || (own && resumed >= own && resumed - own < 100'000'000);
+#endif
+            if (resumed != resumeSeen && quiet)
                 s_quietResumeNs = resumed;
             else if (resumed != resumeSeen || (grid && !gridWas))
                 s_load.RequestSixty(kCutHoldNs, 2);
