@@ -36,6 +36,8 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
 - At 120 with Generated, each made picture goes right between two of the game's and nothing holds them back: on a hot
   Galaxy S25 Ultra the game went from 42 to 47 pictures a second, and a picture reaches the screen in about 16 ms
   instead of 40 to 49.
+- After closing our menu the pictures go on as before, with no stretch of judder or extra delay (at 30 with frame
+  generation they used to stutter for 15-30 s).
 - **3D resolution racing** from 25 % to 100 %, with the HUD and the text sharp; bicubic, linear, sharp-pixel or FSR 1
   scaling.
 - **Low-end mode** (Auto, On, Off), and the game's own detail (world detail, car reflections, road reflection, motion
@@ -194,6 +196,8 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
   generar (menús, pausa, películas) se ven los cuadros del juego. Si el teléfono se calienta, baja los FPS o los gráficos.
 - A 120 con Generados, cada cuadro armado va justo entre dos del juego y nada los retiene: en un Galaxy S25 Ultra
   caliente el juego pasó de 42 a 47 cuadros por segundo, y un cuadro llega a la pantalla en unos 16 ms (eran 40 a 49).
+- Al cerrar nuestro menú los cuadros siguen como antes, sin un rato de tirones ni más retraso (a 30 con generación de
+  cuadros tironeaba 15-30 s).
 - **Resolución 3D en carrera** del 25 % al 100 %, con el HUD y los textos nítidos; escalado bicúbico, lineal, de píxeles
   nítidos o FSR 1.
 - **Modo gama baja** (Auto, Sí, No), y el detalle propio del juego (detalle del mundo, reflejos de los autos, reflejo
