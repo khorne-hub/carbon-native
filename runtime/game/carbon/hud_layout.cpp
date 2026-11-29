@@ -43,6 +43,7 @@
 #endif
 
 #include <algorithm>
+#include <bit>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -190,6 +191,12 @@ namespace
         hash(0x00A1A862u, kMinimap);          // its icons (68, put on the map by the game's code)
         hash(0x0F365871u, kMinimap);          // its roads (in the centre group; the route over them: 0x572181E6)
         // (Its roads: 0x572181E6, drawn by the game's code: RenderObject below.)
+        // Every race mode draws this same package (the game's only HUD packages are HUD_SingleRace.fng and the split
+        // screen's HUD_Player1/2.fng); a mode shows its own groups of it. Seen in each on the Galaxy (NFSC_HUD_DUMP):
+        // circuit, sprint and checkpoint use the parts above; drift its score in the messages (7DDA59D4) and the
+        // racers; the canyon duel two groups of the right column besides, named here:
+        hash(0xABA3B16Fu, kLaps);             // the canyon's points bar, under its points and over COMPLETE (laps' column)
+        hash(0x2CBBF14Au, kPosition);         // the canyon's gap to the rival (the dashed steps and the feet), under it
     }
 
     // Development: hud_parts.txt beside nfsc-port.ini, lines "<hash in hex, or an object's name> <part key>"
@@ -254,9 +261,28 @@ namespace
         return -1;
     }
 
+    // The game's HUD packages: HUD_SingleRace.fng (every race mode, the city) and HUD_Player1/2.fng (split screen), in
+    // any case.
     bool IsHudPackage(const std::string& name)
     {
-        return name.rfind("HUD_", 0) == 0 || name.rfind("Hud_", 0) == 0;
+        return name.size() > 4 && (name[0] | 0x20) == 'h' && (name[1] | 0x20) == 'u' && (name[2] | 0x20) == 'd' && name[3] == '_';
+    }
+
+    // The parts found in a package's tree down to depth 3, a bit each (the HUD's parts are its groups at depths 1 to 3:
+    // a package without its name still is the HUD when three of them are in it; no menu has one).
+    uint32_t PartsInTree(uint32_t list, int depth, int& budget)
+    {
+        uint32_t mask = 0;
+        uint32_t n = U32(list + 4), o = U32(list + 8);
+        for (uint32_t i = 0; i < n && i < 512 && Ptr(o) && budget > 0; i++, budget--, o = U32(o + 4))
+        {
+            const int part = PartOfHash(U32(o + 0x10));
+            if (part >= 0)
+                mask |= 1u << part;
+            else if (U32(o + 0x18) == 5 && depth < 3)
+                mask |= PartsInTree(o + 0x5C, depth + 1, budget);
+        }
+        return mask;
     }
 
     // --- Off the console's frame (the menus on a wider screen) ------------------
@@ -466,8 +492,9 @@ namespace
     bool NotBox(uint32_t hash) { return hash == 0x00A1A862u || hash == 0x0F365871u; }
     constexpr uint32_t kMinimapIcons = 0x00A1A862u;  // RACE_ICONS_GROUP_FADER: the minimap's icons
     constexpr uint32_t kMirrorFader = 0x7FAC287Bu;   // MIRROR_FADER: the rear-view mirror's frame, top centre
+    constexpr uint32_t kRightColumn = 0x5C7A5C8Au;   // the right's groups: laps and time, the racers, the gauges, the modes' own
     void MapTree(uint32_t list, int part, const int (&chain)[4], int depth, bool box = true, uint32_t iconGroup = 0,
-        uint32_t iconRoot = 0, bool mirror = false)
+        uint32_t iconRoot = 0, bool mirror = false, uint32_t parent = 0)
     {
         uint32_t n = U32(list + 4), o = U32(list + 8);
         for (uint32_t i = 0; i < n && i < 512 && Ptr(o) && s_byObject.size() < kMaxObjects; i++)
@@ -476,7 +503,15 @@ namespace
             // (The icon group's children are its icons; what is under one belongs to it.)
             const uint32_t icon = iconGroup && !iconRoot ? U32(o + 0x2C) : iconRoot;
             int p = part, root = -1;
-            if (p < 0 && (root = PartOfHash(hash)) >= 0)
+            if (p < 0)
+            {
+                root = PartOfHash(hash);
+                // A group of the right column the table doesn't name (a mode's own: one not seen on a phone yet) is the
+                // rest's, OTHER: kept out of the made pictures' warp and placed like the others, not left behind.
+                if (root < 0 && parent == kRightColumn && hash != 0xFFFFFFFFu)
+                    root = game::hud::kOther;
+            }
+            if (root >= 0)
             {
                 p = root;
                 const uint32_t data = U32(o + 0x2C);
@@ -495,9 +530,9 @@ namespace
             if (U32(o + 0x18) == 5 && depth < 8)
             {
                 if (hash == kMinimapIcons && Ptr(U32(o + 0x2C)))
-                    MapTree(o + 0x5C, p, c, depth + 1, b, U32(o + 0x2C), 0, m);
+                    MapTree(o + 0x5C, p, c, depth + 1, b, U32(o + 0x2C), 0, m, hash);
                 else
-                    MapTree(o + 0x5C, p, c, depth + 1, b, iconGroup, icon, m);
+                    MapTree(o + 0x5C, p, c, depth + 1, b, iconGroup, icon, m, hash);
             }
             o = U32(o + 4);
         }
@@ -639,7 +674,10 @@ namespace
                 if (!at.Identity() && fx > 0.0f && fy > 0.0f && moved < kPartCount)
                     s_moved[moved++] = { (b.x0 / 320.0f - 1.0f) * fx, (b.x1 / 320.0f - 1.0f) * fx, (1.0f - b.y1 / s_halfY) * fy,
                         (1.0f - b.y0 / s_halfY) * fy };
-                if (fx > 0.0f && boxes < kPartCount)
+                // (OTHER, the groups not named: kept out of the warp unless they cover half the front end's width or
+                // height: one that big would hold the world still under it.)
+                const bool keep = p != game::hud::kOther || (b.x1 - b.x0 <= 320.0f && b.y1 - b.y0 <= 240.0f);
+                if (fx > 0.0f && boxes < kPartCount && keep)
                     s_frameBoxes[boxes++] = { (b.x0 / 320.0f - 1.0f) * fx, (b.x1 / 320.0f - 1.0f) * fx, (1.0f - b.y1 / s_halfY) * fy,
                         (1.0f - b.y0 / s_halfY) * fy };
             }
@@ -858,15 +896,15 @@ PPC_FUNC(sub_822FCBE8)
         if (it == hud.end() || it->second.name != name ||
             (!it->second.is && Ptr(pkg) && U32(pkg + kPackageObjects + 4) != it->second.count))
         {
-            bool is = IsHudPackage(name);
+            bool is = IsHudPackage(name), byParts = false;
             if (!is && Ptr(pkg))
             {
-                // (The packages' names aren't kept: the HUD is the one with two of its parts' objects at the top.)
-                int known = 0;
-                uint32_t n = U32(pkg + kPackageObjects + 4), o = U32(pkg + kPackageObjects + 8);
-                for (uint32_t i = 0; i < n && i < 256 && Ptr(o); i++, o = U32(o + 4))
-                    known += PartOfHash(U32(o + 0x10)) >= 0;
-                is = known >= 2;
+                // (By its name, the HUD in every race mode and the city; without one, the package with three of its
+                // parts down its tree. Its parts are groups at depths 1 to 3, none at the top: the two at the top this
+                // asked for before never met.)
+                int budget = 1024;
+                const uint32_t parts = PartsInTree(pkg + kPackageObjects, 0, budget);
+                is = byParts = std::popcount(parts) >= 3;
             }
             const bool again = it != hud.end();  // (looked at again: logged only if it is the HUD now)
             if (hud.size() > 512)
@@ -884,7 +922,8 @@ PPC_FUNC(sub_822FCBE8)
                     if (Ptr(w) && Str(w).size() > 3)
                         raw += "'" + Str(w) + "'";
                 }
-                fprintf(stderr, "[hud] front-end package %08X '%s'%s%s\n", pkg, name.c_str(), is ? ": the HUD" : "", raw.c_str());
+                fprintf(stderr, "[hud] front-end package %08X '%s'%s%s\n", pkg, name.c_str(), byParts ? ": the HUD (by its parts)" : is ? ": the HUD" : "",
+                    raw.c_str());
                 if (Dump() && Ptr(pkg))
                 {
                     int budget = 30;

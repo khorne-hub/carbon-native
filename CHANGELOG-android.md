@@ -98,6 +98,8 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
   icons...), per screen shape, in profiles you can export and import. The editor's toolbar moves too: drag it by its
   title line so it never covers a control (**Bar up** / **Bar down** put it back). The HUD keeps your places after
   restarting a race too, and the rear-view mirror's empty frame no longer comes back at the top.
+- The game's HUD is found in every race mode (circuit, sprint, checkpoint, drift, canyon, the city), so frame generation
+  works in all of them; the canyon's points bar moves with laps and time, its gap to the rival is **Position**.
 - Controllers: mapping, dead zones and vibration; the touch controls hide while one is used. **Face buttons** by position
   or by label, **Map a controller** step by step for one the phone doesn't know, and the keyboard's keys with a keyboard
   connected.
@@ -265,6 +267,9 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
   del editor también se mueve: arrástrala por su título para que no tape ningún control (**Barra arriba** / **Barra
   abajo** la devuelven). El HUD mantiene tus lugares también al reiniciar una carrera, y el marco vacío del retrovisor
   ya no vuelve a aparecer arriba.
+- El HUD del juego se reconoce en todos los modos (circuito, sprint, checkpoint, drift, cañón, la ciudad), así que la
+  generación de cuadros funciona en todos; en el cañón la barra de puntos va con vueltas y tiempo, y la distancia al
+  rival es **Posición**.
 - Mandos: mapeo, zonas muertas y vibración; los controles táctiles se esconden mientras usas uno. **Botones frontales**
   por posición o por etiqueta, **Mapear un mando** paso a paso para uno que el teléfono no conoce, y las teclas del
   teclado con un teclado conectado.
