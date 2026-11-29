@@ -28,8 +28,10 @@
 // A frame that runs no world step (or several: a hitch) draws no in-between
 // picture; the load check (hfr_core.h LoadCheck) drops to an even 60 when
 // two pictures a step don't fit, and comes back. On Android a rate the player
-// chose (Target FPS 90/120) is kept instead (s_fixedRate): no load check and
-// no thermal rule, only the cuts' short holds.
+// chose (Target FPS 90/120) is kept instead (s_fixedRate): no load check, no
+// thermal rule and no even 60 for seconds; the steps that get an in-between
+// picture are all that fit, a half second at a time (video/between_share.h),
+// never at the cost of the game's own pictures.
 //
 // NFSMW_HFR=1 (or Settings > Smooth Motion; on Android, a target above 60
 // in our frame-rate menu): on, where the hooks are connected. Diagnostics, as
@@ -51,6 +53,7 @@
 #include <cpu/guest_time.h>
 #include <video/presenter.h>
 #include <video/vblank_lock.h>
+#include <video/between_share.h>
 #include <gpu/picture_kind.h>
 #ifdef __ANDROID__
 #include <kernel/heap.h>
@@ -182,11 +185,33 @@ namespace
     core::LoadCheck s_load;
     constexpr int64_t kCutHoldNs = core::LoadCheck::kCutHoldNs;
     // Android: the rate the player chose in our menu (90/120) is kept whatever the pictures cost or the phone's
-    // temperature (the owner: "si yo elijo 120 fps que corra siempre así"): no even 60 from the load check or the
-    // thermal rule; a GPU that can't keep up shows what it can, with in-between pictures always. The cuts (our settings
-    // open or just closed, a resume, a refresh grid measured anew) still hold them back for kCutHoldNs (2 s).
+    // temperature (the owner: "si yo elijo 120 fps que corra siempre así"; "que el juego corra a lo que dé el
+    // celular"): no even 60 from the load check, the thermal rule, our settings or the vblank lock's hold moving. The
+    // steps that get an in-between picture are all that fit (s_share), so the pictures shown stay between the game's
+    // own and the chosen rate, as the phone gives, and the in-between pictures never take the game under its own rate
+    // (the owner's Galaxy at 120 with its GPU held at 222 MHz: the pause menu's redrawn pictures took the game from ~50
+    // to 30 a second). Only a refresh grid measured anew (90 Hz) and a resume from the background still hold them back
+    // for kCutHoldNs (2 s), right after it, while the timing is measured again.
     // NFSC_HFR_ADAPTIVE=1 (env.txt): the load check and the thermal rule as before (an A/B switch).
     bool s_fixedRate = false;
+    // The chosen rate's share of steps with an in-between picture (video/between_share.h; main loop thread), from the
+    // frame costs the command processor's thread notes (NoteFrameCost, at each real picture's swap) a half second at a
+    // time: the game's real pictures, those after an in-between one, and their costs (as judged at 80 % of the top
+    // clocks, or at the system's cap).
+    video::BetweenShare s_share;
+    // NFSC_HFR_SHARE=0 (env.txt, an A/B switch): every step its in-between pictures at a chosen rate, whatever they cost the
+    // game (as in the 1.0.0 candidates).
+    const bool s_shareOn = [] { const char* v = std::getenv("NFSC_HFR_SHARE"); return !(v && v[0] == '0'); }();
+    struct ShareWindow
+    {
+        std::atomic<uint64_t> frames{ 0 }, between{ 0 }, withUs{ 0 }, withoutUs{ 0 };
+    } s_shareWin;
+    int64_t s_shareAt = 0, s_shareLogAt = 0;
+    double s_realCostMs = 0.0;  // a real picture's frame cost without an in-between one (ms; the windows' average)
+    uint64_t s_shareLeftOut = 0;
+    // A resume of the guest clocks that was our own screens closing (the settings, the controls' editor): the world
+    // stood still, so no cut and only a short settle after it.
+    int64_t s_quietResumeNs = 0;
 
     int64_t SteadyNs()
     {
@@ -280,14 +305,30 @@ namespace
     {
         if (kApple)
             return;
-        static bool settingsWere = false, gridWas = false;
-        static int64_t resumeSeen = 0;
+        static bool settingsWere = false, gridWas = false, oursWere = false;
+        static int64_t resumeSeen = 0, oursAt = 0;
         const bool settings = ui::SettingsOpen();
+        bool ours = settings;  // one of our screens up (the settings, the controls' editor): the game frozen under it
+#ifdef __ANDROID__
+        ours = ours || port::touch::Editing();
+#endif
         const int64_t resumed = guesttime::LastResumeNs();
         double gp = 0;
         int64_t gg = 0;
         const bool grid = video::HfrGrid(gp, gg);
-        if (settings || settings != settingsWere || resumed != resumeSeen || (grid && !gridWas))
+        if (ours || oursWere)
+            oursAt = SteadyNs();
+        oursWere = ours;
+        if (s_fixedRate)
+        {
+            // The chosen rate: our screens freeze the game whole (no world steps, so no in-between pictures under
+            // them), and closing them is no cut; a resume from the background and a new refresh grid are.
+            if (resumed != resumeSeen && SteadyNs() - oursAt < 1'000'000'000)
+                s_quietResumeNs = resumed;
+            else if (resumed != resumeSeen || (grid && !gridWas))
+                s_load.RequestSixty(kCutHoldNs, 2);
+        }
+        else if (settings || settings != settingsWere || resumed != resumeSeen || (grid && !gridWas))
             s_load.RequestSixty(kCutHoldNs, 2);
 #ifdef __ANDROID__
         // A hot phone (Android's thermal status severe or worse, or the 10 s forecast past the throttling point):
@@ -311,17 +352,97 @@ namespace
         gridWas = grid;
     }
 
+    // The chosen rate's share (s_share), a window at a time (main loop thread): the game's real pictures a second
+    // against its full rate (a guest vblank's step), the share of them after an in-between picture, and what the
+    // frame costs leave room for: a step's two pictures within kShareBudget of its period (a real picture's cost
+    // without one, and an in-between picture's share of it: LoadCheck::BetweenShare).
+    void UpdateShare(int64_t now, double stepNs)
+    {
+        using Share = video::BetweenShare;
+        constexpr double kShareBudget = 0.95;
+        if (!s_shareAt || now - s_shareAt > 3 * Share::kWindowNs)
+        {
+            // (a start, a load or our screens: no window of the game's; what was counted goes)
+            s_shareAt = now;
+            s_shareWin.frames = 0, s_shareWin.between = 0, s_shareWin.withUs = 0, s_shareWin.withoutUs = 0;
+            return;
+        }
+        const int64_t dt = now - s_shareAt;
+        if (dt < Share::kWindowNs)
+            return;
+        s_shareAt = now;
+        const uint64_t frames = s_shareWin.frames.exchange(0), between = std::min<uint64_t>(s_shareWin.between.exchange(0), frames);
+        const double withMs = double(s_shareWin.withUs.exchange(0)) / 1000.0, withoutMs = double(s_shareWin.withoutUs.exchange(0)) / 1000.0;
+        if (frames < 4)
+            return;
+        const double k = std::clamp(double(s_load.BetweenShare()), 0.25, 1.25);
+        double c0 = 0.0;
+        if (frames - between >= 4)
+            c0 = withoutMs / double(frames - between);
+        else if (between >= 4)
+            c0 = withMs / double(between) / (1.0 + k);
+        if (c0 > 0.0)
+            s_realCostMs = s_realCostMs > 0.0 ? 0.6 * s_realCostMs + 0.4 * c0 : c0;
+        const double stepMs = stepNs > 0 ? stepNs / 1e6 : 1000.0 / 60.0;
+        Share::Window w;
+        w.rate = double(frames) * 1e9 / double(dt);
+        w.full = 1000.0 / stepMs;
+        w.drawn = double(between) / double(frames);
+        w.fit = s_realCostMs > 0.0 ? std::clamp((kShareBudget * stepMs / s_realCostMs - 1.0) / k, 0.0, 1.0) : 1.0;
+        if (s_share.Update(now, w))
+        {
+            static int lines = 0;
+            if (lines++ < 200)
+                fprintf(stderr, "[hfr] in-between pictures for fewer steps: the game at %.1f a second with them on %.0f %% of its steps (its own "
+                                "rate %.1f): at most %.0f %% for now, more again after %.0f s at its rate\n",
+                    w.rate, w.drawn * 100.0, s_share.FellOwn(), s_share.Cap() * 100.0, s_share.HoldSeconds());
+        }
+        if (!s_shareLogAt)
+            s_shareLogAt = now;
+        if (now - s_shareLogAt >= 10'000'000'000)
+        {
+            s_shareLogAt = now;
+            uint64_t windows = 0, falls = 0;
+            double average = 0.0;
+            s_share.TakeStats(windows, average, falls);
+            fprintf(stderr, "[hfr] chosen rate, last 10 s: in-between pictures for %.0f %% of the steps on average (now %.0f %%: room in the "
+                            "costs for %.0f %%, a real picture %.1f ms, an in-between one %.2f of it; the cap %.0f %%), %llu falls for the "
+                            "game's rate, %llu steps left out\n",
+                average * 100.0, s_share.Share() * 100.0, s_share.Fit() * 100.0, s_realCostMs, k, s_share.Cap() * 100.0,
+                (unsigned long long)falls, (unsigned long long)s_shareLeftOut);
+            s_shareLeftOut = 0;
+        }
+    }
+
     int StepFractions(float f[4], uint32_t steps)
     {
         if (s_enabled)
             CheckCuts();
         core::FractionInput in;
         in.enabled = s_enabled;
+        in.nowNs = SteadyNs();
         // Generated in-between pictures (video/frame_gen.h): while the presenter makes them from the game's own, none
         // is drawn here (as the load check's even 60). Where it makes none (the HUD down: the free roam's idle
         // camera, a race's end, the menus) Smooth Motion draws them as before.
         in.overloaded = s_load.Overloaded() || video::FrameGenMaking();
+#ifdef __ANDROID__
+        // With generated pictures chosen, never a redrawn scene in a race with the HUD up (the owner: two whole scenes
+        // a step, twice the GPU, more heat): the HUD seen in the last 3 s while racing keeps them off, so a moment
+        // without it (a part hidden, frame generation's own checks) doesn't bring them in. The menus, the pause, the
+        // movies and a race's start and end (no HUD) keep Smooth Motion's.
+        {
+            static int64_t hudSeen = 0;
+            if (video::FrameGenMaking())
+                hudSeen = in.nowNs;
+            if (hudSeen && in.nowNs - hudSeen < 3'000'000'000 && port::FrameGenWanted() && port::touch::RacingUnpaused())
+                in.overloaded = true;
+        }
+#endif
         in.settleOn = !kApple;
+        // A chosen rate: after a hitch (under a second) or our screens closing, only a few steps without in-between
+        // pictures (the world is where it was); a load (a longer gap) keeps the settle's second.
+        in.settleShortSteps = s_fixedRate ? 6 : 0;
+        in.quietResumeNs = s_quietResumeNs;
         in.forcedPictures = s_forcedPictures;
         in.forced = &s_forcedFractions;
         in.picturesPerStep = video::HfrPicturesPerStep();
@@ -329,13 +450,26 @@ namespace
         in.stepNs = video::GuestVblank().PeriodNs();
         in.lastVblankNs = video::LastGuestVblank();
         in.steps = steps;
-        in.nowNs = SteadyNs();
         bool settled = false;
-        const int n = s_fractions.Next(in, f, s_targets, settled);
+        int n = s_fractions.Next(in, f, s_targets, settled);
         if (settled)
         {
             s_stats.settles++;
             s_load.NoteHitch(in.nowNs);
+        }
+        if (s_enabled && s_fixedRate && s_shareOn)
+        {
+            UpdateShare(in.nowNs, in.stepNs);
+            // A step left out of the share: its own picture only, at its own place (a grid's last target).
+            if (n > 1 && !s_share.Take())
+            {
+                f[0] = f[n - 1];
+                s_targets[0] = s_targets[n - 1];
+                for (int i = 1; i < 4; i++)
+                    s_targets[i] = 0;
+                n = 1;
+                s_shareLeftOut++;
+            }
         }
         return n;
     }
@@ -806,8 +940,10 @@ namespace hfr
             const char* adaptive = std::getenv("NFSC_HFR_ADAPTIVE");
             // (Steady frame rate, port::SteadyWanted: the adaptive rule, the player's choice.)
             s_fixedRate = !(adaptive && adaptive[0] == '1') && !port::SteadyWanted();
-            fprintf(stderr, "[hfr] %s\n", s_fixedRate ? "the chosen rate is kept: no going back to 60 for the load or the heat, only 2 s "
-                                                        "at a cut (NFSC_HFR_ADAPTIVE=1: adaptive as before)"
+            fprintf(stderr, "[hfr] %s\n", s_fixedRate ? "the chosen rate is kept: no going back to 60 for the load, the heat or our settings; "
+                                                        "in-between pictures for every step they fit in, never at the cost of the game's own "
+                                                        "(2 s only after a resume or a new refresh grid; NFSC_HFR_ADAPTIVE=1: adaptive as before; "
+                                                        "NFSC_HFR_SHARE=0: every step, whatever they cost)"
                                                       : "adaptive (NFSC_HFR_ADAPTIVE=1): back to 60 while two pictures a step don't fit or "
                                                         "the phone is hot");
         }
@@ -852,6 +988,18 @@ namespace hfr
         if (const double g = port::adpf::GpuClockFactor(kRefShare); g > 0.05 && gpuMs > 0)
             gpuMs *= g;
 #endif
+        if (s_fixedRate)
+        {
+            const uint64_t us = uint64_t(std::max(0.0, std::max(cpMs, gpuMs)) * 1000.0);
+            s_shareWin.frames.fetch_add(1, std::memory_order_relaxed);
+            if (hadBetween)
+            {
+                s_shareWin.between.fetch_add(1, std::memory_order_relaxed);
+                s_shareWin.withUs.fetch_add(us, std::memory_order_relaxed);
+            }
+            else
+                s_shareWin.withoutUs.fetch_add(us, std::memory_order_relaxed);
+        }
         s_load.Note(cpMs, gpuMs, hadBetween, SteadyNs(), [](const std::string& line) { fprintf(stderr, "[hfr] %s\n", line.c_str()); });
     }
     void NotePictureCost(bool between, double cpMs, uint64_t draws, uint64_t passes)
@@ -886,10 +1034,11 @@ namespace hfr
         if (s_enabled && !kApple)
             s_load.NoteLatePicture();
     }
-    // The vblank lock moved new frames to another refresh: a cut of ours.
+    // The vblank lock moved new frames to another refresh: a cut of ours. Not at a chosen rate (on the owner's Galaxy
+    // it came as the HUD went up or down, 2 s at 60 each time): the in-between pictures follow the lock's new hold.
     void NoteHoldChange()
     {
-        if (s_enabled && !kApple)
+        if (s_enabled && !kApple && !s_fixedRate)
             s_load.RequestSixty(kCutHoldNs, 2);
     }
 }

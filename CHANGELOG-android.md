@@ -26,13 +26,13 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
 
 - The game fills your whole screen (20:9, 19.5:9, 16:9, 4:3), with its HUD placed for each shape.
 - **Target FPS:** Auto (60, or 30 when the phone gets hot), 30, 60, and 90 or 120 on screens that have them, with a
-  picture between each two of the game's 60 steps; 90 and 120 hold even when the phone warms up.
+  picture between each two of the game's 60 steps; 90 and 120 never drop to 60 by themselves.
 - **In-between pictures** at 120: **Generated** (the default) builds each one from the two around it, following the
   motion, for about 1-1.5 ms of GPU instead of almost a whole picture. **Redrawn** is sharper.
-- Generated in-between pictures at 120 never at the cost of the game's own pictures, on every phone: they are made
-  only with room on the GPU, and when the game runs slower with them (checked as they start and every 45 s) they
-  stop for a while and only the game's own are shown. On a Galaxy S25 Ultra with Game Booster's profile, the same race
-  in turns: without this they took the game from 56.8 to 39.7 a second; now 53.7 with them allowed against 52.1 without.
+- In-between pictures at 90 and 120 (and the made ones at 30 and 60): every one that fits is made, picture by
+  picture. They never slow the game down, and nothing drops to 60 by itself for a few seconds. When fewer fit (a hot
+  phone, say), you see fewer. With Generated, a race with the HUD up never draws the scene twice. If the phone gets
+  hot, lower the FPS or the graphics.
 - **3D resolution racing** from 25 % to 100 %, with the HUD and the text sharp; bicubic, linear, sharp-pixel or FSR 1
   scaling.
 - **Low-end mode** (Auto, On, Off), and the game's own detail (world detail, car reflections, road reflection, motion
@@ -174,13 +174,13 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
 
 - El juego llena toda tu pantalla (20:9, 19,5:9, 16:9, 4:3), con su HUD ubicado para cada forma.
 - **FPS objetivo:** Auto (60, o 30 si el teléfono se calienta), 30, 60, y 90 o 120 en las pantallas que los tienen, con
-  una imagen entre cada dos de los 60 pasos del juego; 90 y 120 se sostienen aunque el teléfono se caliente.
+  una imagen entre cada dos de los 60 pasos del juego; 90 y 120 nunca bajan solos a 60.
 - **Cuadros intermedios** a 120: **Generados** (de fábrica) arma cada uno con los dos que lo rodean, siguiendo el
   movimiento, por 1-1,5 ms de GPU en vez de casi una imagen entera. **Recalculados** es más nítido.
-- Los cuadros intermedios generados a 120 nunca le sacan cuadros al juego, en todos los teléfonos: se arman solo con
-  lugar en la GPU y, si con ellos el juego va más lento (se fija al empezar y cada 45 s), se dejan de armar un rato y
-  se ven solo los del juego. En un Galaxy S25 Ultra con el perfil de Game Booster, la misma carrera por turnos: sin esto
-  le bajaban el juego de 56,8 a 39,7 por segundo; ahora 53,7 con ellos permitidos contra 52,1 sin.
+- Los cuadros intermedios a 90 y 120 (y los armados a 30 y a 60): se hacen todos los que entran, cuadro a cuadro.
+  Nunca frenan al juego, y nada baja solo a 60 por unos segundos. Si entran menos (un teléfono caliente, por ejemplo),
+  se ven menos. Con Generados, en carrera con el HUD nunca se dibuja la escena dos veces. Si el teléfono se calienta,
+  bajá los FPS o los gráficos.
 - **Resolución 3D en carrera** del 25 % al 100 %, con el HUD y los textos nítidos; escalado bicúbico, lineal, de píxeles
   nítidos o FSR 1.
 - **Modo gama baja** (Auto, Sí, No), y el detalle propio del juego (detalle del mundo, reflejos de los autos, reflejo

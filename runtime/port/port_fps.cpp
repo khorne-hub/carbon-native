@@ -23,8 +23,10 @@
 // display shows pictures between two guest vblanks: 2 at 120 Hz (the guest
 // vblank locked to every 2nd refresh, timed by the driver's reports,
 // VK_GOOGLE_display_timing), 1-2 at 90 Hz (its grid). The chosen rate is kept:
-// no going back to 60 for the load or the heat (the owner's call; only 2 s at a
-// cut: our settings, a resume, a new refresh grid); NFSC_HFR_ADAPTIVE=1 brings
+// no going back to 60 for the load, the heat or our settings (the owner's call);
+// the steps get an in-between picture as far as they fit, never at the cost of
+// the game's own (video/between_share.h; 2 s without only after a resume from
+// the background or a new refresh grid); NFSC_HFR_ADAPTIVE=1 brings
 // back the load check (an even 60 while two pictures a step don't fit, judged
 // as at 80 % of the top clocks) and the thermal rule. Auto stays adaptive (60,
 // or 30 while hot). 144 isn't offered (Smooth Motion doesn't pace it evenly).

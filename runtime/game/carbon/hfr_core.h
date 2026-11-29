@@ -477,6 +477,8 @@ namespace hfr::core
         bool enabled = false;          // Smooth Motion (else the RENDER2 diagnostic: 1/2, 1)
         bool overloaded = false;       // LoadCheck: an even 60 for now
         bool settleOn = true;          // the settle after a load or a long hitch
+        int settleShortSteps = 0;      // > 0: the settle after a hitch (a gap under kLoadGapNs) or a quiet resume, in steps
+        int64_t quietResumeNs = 0;     // the last resume of the guest clocks after which the world is where it was (our screens)
         int forcedPictures = 0;        // NFSMW_HFR_PICTURES (2-4; 0: the display's)
         const std::vector<std::vector<float>>* forced = nullptr;  // NFSMW_HFR_FRACTIONS (DIAGNOSTIC)
         int picturesPerStep = 1;       // video::HfrPicturesPerStep
@@ -494,6 +496,7 @@ namespace hfr::core
     public:
         static constexpr int64_t kSettleGapNs = 100'000'000;  // a render entry this long after the last: a load, a hitch
         static constexpr int kSettleSteps = 60;               // then this many steps without pictures between
+        static constexpr int64_t kLoadGapNs = 1'000'000'000;  // a longer gap: a load (FractionInput::settleShortSteps)
         // How long after the guest vblank that releases a step its last
         // picture is shown on a grid: a step more than the vblank, and the
         // time to draw them.
@@ -517,7 +520,8 @@ namespace hfr::core
             {
                 if (m_settle == 0)
                     settled = true;
-                m_settle = kSettleSteps;
+                const bool quiet = in.quietResumeNs > m_lastEntry || in.nowNs - m_lastEntry < kLoadGapNs;
+                m_settle = in.settleShortSteps > 0 && quiet ? in.settleShortSteps : kSettleSteps;
             }
             m_lastEntry = in.nowNs;
             if (m_settle > 0)
