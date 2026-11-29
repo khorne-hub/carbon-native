@@ -60,4 +60,17 @@ namespace port
     // its profiles ("ALIAS_GG, ALIAS_AAA"), the copy of the saves there were before (save_backups/<backup>; empty:
     // none), the files that failed. The player is told over the game.
     void SavesImported(const std::string& profiles, const std::string& backup, unsigned failed);
+
+    // The credits card (port_credits.cpp, as the MH ports'): the version, the author and the official download, for 8 s.
+    namespace credits
+    {
+        // main.cpp at every start once the game runs (not over the game-missing screen or a startup error), and Settings
+        // > Credits > Show the credits: up from the next frame drawn.
+        void Show();
+        bool Showing();  // up or about to be (port::WantsFrame)
+        // port::ProcessEvent, first, every event: a finger or a click put down closes it (it takes none: the event goes on).
+        void Tap(const SDL_Event& e);
+        // port::DrawOverlay, each frame: over everything (ImGui's foreground draw list).
+        void Draw();
+    }
 }

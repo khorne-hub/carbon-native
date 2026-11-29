@@ -149,6 +149,8 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
 - Every official APK is signed with the same key (its fingerprint is in the README's **Official downloads**); a copy
   signed by someone else says so once when it starts.
 - On Samsung phones, installed with `adb install -r -i com.nfsc.native`, Game Booster shows its panel and profiles.
+- **The credits** at every start, for 8 seconds (a tap closes them): the version, the author and the official
+  download; again from Settings, **Credits**, **Show the credits**.
 - English and Spanish.
 
 ### Known issues
@@ -335,6 +337,8 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
 - Cada APK oficial está firmada con la misma clave (su huella está en **Descargas oficiales** del README); una copia
   firmada por otra persona lo dice una vez al arrancar.
 - En los Samsung, instalada con `adb install -r -i com.nfsc.native`, Game Booster muestra su panel y sus perfiles.
+- **Los créditos** en cada arranque, 8 segundos (un toque los cierra): la versión, el autor y la descarga oficial; de
+  nuevo desde Ajustes, **Créditos**, **Mostrar los créditos**.
 - En inglés y en español.
 
 ### Problemas conocidos

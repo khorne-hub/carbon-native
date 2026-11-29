@@ -93,6 +93,7 @@ namespace port
 
     bool ProcessEvent(const SDL_Event& e)
     {
+        credits::Tap(e);  // (a tap closes the credits card; the event goes on where it went)
         // The app's lifecycle (the runtime suspends the game itself: video/presenter.cpp).
         if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND)
             Pause();
@@ -132,11 +133,12 @@ namespace port
     }
 
     // (Frozen: frames until our screen closes and Update lets the game go, which then presents again.)
-    bool WantsFrame() { return touch::Visible() || s_frozen; }
+    bool WantsFrame() { return touch::Visible() || s_frozen || credits::Showing(); }
     int64_t OwnScreenResumeNs() { return s_ownResumeNs.load(std::memory_order_acquire); }
 
     void DrawOverlay()
     {
+        credits::Draw();  // (the foreground draw list: over the controls and our menu, whatever is drawn after it)
         if (ui::SettingsOpen() && !touch::Editing())
             return;
         touch::Draw();

@@ -2080,8 +2080,11 @@ namespace port
                 jni::OpenUrl(NFSC_DISCORD);
             Section(L("CRÉDITOS", "CREDITS"));
             Note(L("Port para Android: khorne-hub", "Android port: khorne-hub"), kText);
-            Note(L("Aportaron al desarrollo:", "Contributed to development:"));
-            Note("   tabarong\n   Klark231", kText);
+            // (the card every start shows for 8 s: port_credits.cpp; again from here, over this menu)
+            if (ActionRow(L("Mostrar los créditos", "Show the credits"), L("Ver", "Show"),
+                    L("El cartel del inicio: la versión, el autor y la descarga oficial.",
+                      "The start's card: the version, the author and the official download.")))
+                credits::Show();
             Note(L("Basado en SpeedBreaker: Carbon, de project(u), sobre el motor de SpeedBreaker (GPL-3.0-or-later): la "
                    "recompilación del juego, el runtime y el instalador del disco.",
                    "Based on SpeedBreaker: Carbon, by project(u), on SpeedBreaker's engine (GPL-3.0-or-later): the game's "
@@ -2090,12 +2093,10 @@ namespace port
                    "investigación de la consola.",
                    "Thanks also to hedge-dev, for XenonRecomp and Unleashed Recompiled, and to the Xenia project, for its research "
                    "into the console."));
-            Note(L("Armar el código del juego en el teléfono fue idea de Klark231 (github.com/klark231/mh4u-builder). El armador "
-                   "usa XenonRecomp (hedge-dev, MIT) y Zig (MIT; con LLVM, Apache-2.0 con excepciones de LLVM), que la app "
-                   "descarga la primera vez.",
-                   "Building the game's code on the phone was Klark231's idea (github.com/klark231/mh4u-builder). The builder "
-                   "uses XenonRecomp (hedge-dev, MIT) and Zig (MIT; with LLVM, Apache-2.0 with LLVM exceptions), which the app "
-                   "downloads the first time."));
+            Note(L("El armador del código del juego en el teléfono usa XenonRecomp (hedge-dev, MIT) y Zig (MIT; con LLVM, "
+                   "Apache-2.0 con excepciones de LLVM), que la app descarga la primera vez.",
+                   "The builder of the game's code on the phone uses XenonRecomp (hedge-dev, MIT) and Zig (MIT; with LLVM, "
+                   "Apache-2.0 with LLVM exceptions), which the app downloads the first time."));
             Note(L("Usa además FFmpeg (LGPL-2.1), SDL3 (zlib), Dear ImGui (MIT), glslang y SPIRV-Tools (BSD, Apache-2.0), "
                    "toml++, SIMDe y o1heap (MIT), libmspack (LGPL-2.1), FSR 1 (MIT), libadrenotools (BSD-2-Clause, para un "
                    "driver de la GPU propio) y Roboto (Apache-2.0).",

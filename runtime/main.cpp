@@ -748,6 +748,10 @@ int main(int argc, char** argv)
     // iOS: the "needs a controller" notice, a few seconds into the game
     // (not over the installer).
     hid::NoteGameStarting();
+#ifdef __ANDROID__
+    // The credits card at every start, once the game runs (not over the game-missing screen or a startup error).
+    port::credits::Show();
+#endif
     debug::StartFrameTap();  // NFSMW_FRAME_TAP (test tools); nothing when unset
     while (video::RunFrame())
         ;
