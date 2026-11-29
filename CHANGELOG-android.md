@@ -152,6 +152,8 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
 - Frame generation at 30 needs room on the GPU: on a moto g06 power the game falls to about 23 a second with it (about
   47 shown, uneven). Leave it off there (it comes off by default).
 - At 30, a moto g06 power still dips now and then when it's hot (charging, or many races in a row).
+- A moto g06 power keeps the screen at 60 Hz for games, whatever the app asks: with 90 or 120 chosen the game runs as
+  at 60 (no in-between pictures), and the menu says so, with the screen's real rate.
 - On a moto g06 power some wide views over the city (thousands of objects at once) still drop to about 25 a second.
 - Building the code takes 30 to 40 minutes on a 4 GB phone, and needs about 1 GB free besides the game.
 - A GPU driver of your own may close the game, draw wrongly or not start (then the app goes back to the system's).
@@ -320,6 +322,8 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
 - La generación de cuadros a 30 necesita lugar en la GPU: en un moto g06 power el juego baja a unos 23 por segundo con
   ella (unos 47 mostrados, desparejos). Ahí déjala apagada (viene apagada de fábrica).
 - A 30, un moto g06 power todavía tiene algún bajón cuando está caliente (cargando, o muchas carreras seguidas).
+- Un moto g06 power deja la pantalla en 60 Hz para los juegos, pida lo que pida la app: con 90 o 120 el juego va como
+  con 60 (sin cuadros intermedios), y el menú te lo avisa con la frecuencia real de la pantalla.
 - En un moto g06 power algunas vistas abiertas sobre la ciudad (miles de objetos a la vez) todavía bajan a unos 25 por
   segundo.
 - Crear el código tarda de 30 a 40 minutos en un teléfono de 4 GB, y pide cerca de 1 GB libre además del juego.

@@ -2,7 +2,7 @@
 // nfsc-android: the port's options (port_settings.h), as key=value lines.
 #ifdef __ANDROID__
 #include "port_settings.h"
-
+#include "port_fps.h"
 
 #include <SDL3/SDL.h>
 
@@ -322,6 +322,10 @@ namespace port
         }
         if (env >= 0)
             return env == 1;
+        // 90/120 chosen and the system keeping the display at 60 (port_fps.cpp HeldAt60): as at 60, nothing made (with
+        // Steady frame rate the game's even 30 would get one between each two from the 30/60 row, not shown at 90/120).
+        if (P().fps > 60 && fps::HeldAt60())
+            return false;
         return P().frameGen30;
     }
 

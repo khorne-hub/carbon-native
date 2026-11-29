@@ -2,6 +2,8 @@
 // nfsc-android: the frame-rate target (port_fps.cpp says how it maps).
 #pragma once
 
+#include <string>
+
 namespace port::fps
 {
     // After the settings load and whenever the menu changes the rate.
@@ -11,4 +13,15 @@ namespace port::fps
     bool HighRateReady();
     // Whether the display has a mode within 1 Hz of `hz` (Display.getSupportedModes, at the current size).
     bool DisplayHas(int hz);
+    // The display's rates, lowest first ("60, 90, 120").
+    std::string Rates();
+    // The display's rate as the app sees it, once a second (port.cpp Update). 90/120 chosen and the display at 60 Hz
+    // or less for 2 s (sooner once seen in this run): held at 60, logged once, checked again at each change.
+    void NoteDisplayRate(float hz);
+    // 90/120 chosen while the system keeps the display at 60 Hz or less for this app (a moto g06 power: its game
+    // detection caps games at 60, above the app's request): the game runs as at 60, nothing in between, nothing made.
+    // The choice and settings.toml stay as saved. Any thread.
+    bool HeldAt60();
+    // The display's rate at the last check (0: not known yet).
+    float DisplayHz();
 }

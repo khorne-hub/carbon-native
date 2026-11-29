@@ -251,7 +251,10 @@ namespace port
         {
             lastRate = now;
             if (const float hz = jni::CurrentRefreshRate(); hz > 0.0f)
+            {
                 video::SetDisplayRate(hz, jni::PresentationDeadlineNs());
+                fps::NoteDisplayRate(hz);  // (90/120 chosen, the display kept at 60 by the system: as at 60)
+            }
         }
     }
 
