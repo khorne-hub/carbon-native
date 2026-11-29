@@ -89,7 +89,8 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
   controls as an option.
 - **Edit controls:** move, resize, fade or hide every control and the game's own HUD (minimap, tachometer, bars, pursuit
   icons...), per screen shape, in profiles you can export and import. The editor's toolbar moves too: drag it by its
-  title line so it never covers a control (**Bar up** / **Bar down** put it back).
+  title line so it never covers a control (**Bar up** / **Bar down** put it back). The HUD keeps your places after
+  restarting a race too, and the rear-view mirror's empty frame no longer comes back at the top.
 - Controllers: mapping, dead zones and vibration; the touch controls hide while one is used. **Face buttons** by position
   or by label, **Map a controller** step by step for one the phone doesn't know, and the keyboard's keys with a keyboard
   connected.
@@ -242,7 +243,8 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
 - **Editar controles:** mueve, agranda, aclara u oculta cada control y el HUD del propio juego (minimapa, tacómetro,
   barras, íconos de persecución...), para cada forma de pantalla, en perfiles que puedes exportar e importar. La barra
   del editor también se mueve: arrástrala por su título para que no tape ningún control (**Barra arriba** / **Barra
-  abajo** la devuelven).
+  abajo** la devuelven). El HUD mantiene tus lugares también al reiniciar una carrera, y el marco vacío del retrovisor
+  ya no vuelve a aparecer arriba.
 - Mandos: mapeo, zonas muertas y vibración; los controles táctiles se esconden mientras usas uno. **Botones frontales**
   por posición o por etiqueta, **Mapear un mando** paso a paso para uno que el teléfono no conoce, y las teclas del
   teclado con un teclado conectado.
