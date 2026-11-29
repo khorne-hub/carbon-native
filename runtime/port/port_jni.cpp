@@ -254,9 +254,15 @@ namespace port::jni
                     struct tm local{};
                     if (when > 0 && localtime_r(&t, &local))
                         strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &local);
-                    char line[256];
-                    snprintf(line, sizeof(line), "%s%s %s (status %d, %s, memory %lld MB PSS / %lld MB RSS)", out.empty() ? "" : "; ", stamp,
-                        reason >= 0 && reason < int(std::size(reasons)) ? reasons[reason] : "?", status,
+                    char line[288];
+                    char statusText[48];
+                    // (A status over 128 ended on signal status - 128: 139 is SIGSEGV, after our crash handler's report.)
+                    if (status > 128 && status < 128 + 65)
+                        snprintf(statusText, sizeof(statusText), "%d: signal %d", status, status - 128);
+                    else
+                        snprintf(statusText, sizeof(statusText), "%d", status);
+                    snprintf(line, sizeof(line), "%s%s %s (status %s, %s, memory %lld MB PSS / %lld MB RSS)", out.empty() ? "" : "; ", stamp,
+                        reason >= 0 && reason < int(std::size(reasons)) ? reasons[reason] : "?", statusText,
                         importance == 100 ? "in front" : importance <= 200 ? "visible" : importance <= 230 ? "perceptible" : "in the background",
                         (long long)(pss / 1024), (long long)(rss / 1024));
                     out += line;

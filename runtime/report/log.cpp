@@ -690,7 +690,7 @@ namespace report
             return {};
         const uint64_t size = std::filesystem::file_size(s_logPath, ec);
         out << std::format("==== NFS Carbon (Android) log, shared {} at {:.0f} s into the session {} ====\n", detail::TimeStamp(),
-            SessionSeconds(), s_sessionName);
+            SessionSeconds(), std::string(s_sessionName));  // (as a string: a char array is formatted whole, NULs and all)
         out << "In this file: this session's beginning (the phone, the game's code, the settings, what changed), the earlier "
                "sessions below (the one before this, and any with a crash or hang report: each its beginning and its end); "
                "then the app adds builder.txt, java.txt, the crash and hang reports and this session's last 2 MB.\n";
