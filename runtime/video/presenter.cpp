@@ -6946,6 +6946,14 @@ void main()
                 s_fgCounts.gap++;
                 return;
             }
+            // On the game-time pace (GamePaceOn, PaceGamePicture) RunFrame puts the made picture on the pace, never with
+            // or before the last game picture, and the game's own a refresh after it: when the pace held the last game
+            // picture a refresh past its own (the game at 60 on the owner's Galaxy at 120, for seconds at a time), this
+            // picture's own refresh is no later than that one, and every made picture was left out here as too far
+            // apart (60 shown, then 120 when the pace came a refresh sooner). Its place is the refresh after the last
+            // game picture then, as RunFrame will put it.
+            if (!at60 && multiple >= 2 && GamePaceOn() && at < s_fgRealAt + int64_t(std::llround(refresh)) - int64_t(refresh / 2.0))
+                at = s_fgRealAt + int64_t(std::llround(refresh));
             int64_t target = at - VblankLock::kHoldAfterRefreshNs + int64_t(std::llround(refresh));
             for (int k = 0; k < 4 && target - ready < deadline + 1'000'000; k++)
             {
