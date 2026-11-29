@@ -26,6 +26,26 @@ namespace video
             m_sinceExtra = 0;
             m_earlyRun = m_earlyLate = 0;
             std::fill(m_missed, m_missed + kHistory, false);
+            // A lock at another rate (the panel switched between 60 and 120 Hz for what is shown, port/port_fps.cpp):
+            // its chase starts from nothing. Counted across such locks, each one's walk to the new grid's phase (up to
+            // half a refresh) added up, and a few switches inside 10 s took the display for one that follows the vblank
+            // (the lock off for the run). Locks at the same rate still count together (a variable refresh's).
+            // Its frames are judged anew too: the lateness a slip at the other rate accepted (in that rate's refreshes)
+            // and the frames timed on that grid.
+            if (locked && m_display.multiple != m_lockMultiple)
+            {
+                m_chaseSumNs = 0;
+                m_chasingVblanks = 0;
+                if (m_lockMultiple != 0)
+                {
+                    m_acceptedLate = m_lateAtSlip = 0;
+                    m_slipJudged = true;
+                    m_count = 0;
+                    m_lastOnScreen = 0;
+                }
+            }
+            if (locked)
+                m_lockMultiple = m_display.multiple;
         }
         if (!locked)
             return prev + m_fallbackNs;

@@ -1293,6 +1293,11 @@ namespace video
                 refresh.SetMultiple(multiple);
                 vblank.SetDisplay(refresh.Estimate());
             }
+#ifdef __ANDROID__
+            // The mode's rate as the app reports it (SetDisplayRate): the fit is accepted half a second after a switch
+            // of the panel's rate (port/port_fps.cpp), not 10 s (RefreshFit::SetKnownHz).
+            refresh.SetKnownHz(s_hfrModeHz.load(std::memory_order_relaxed));
+#endif
             if (timed)
             {
                 refresh.Add(onScreen);
@@ -1308,6 +1313,9 @@ namespace video
                     checking = gridHz;
                     grid.SetGridHz(gridHz);
                     s_gridFixedSince.store(0, std::memory_order_relaxed);
+#ifdef __ANDROID__
+                    grid.SetKnownHz(gridHz);  // (the app's report, as the lock's fit)
+#endif
                 }
                 if (timed)
                 {
@@ -1790,9 +1798,11 @@ namespace video
             s_gridHz.store(!kApple && hz >= RefreshFit::kMinHz && RefreshFit::MultipleOf(hz) == 0 ? hz : 0.0, std::memory_order_relaxed);
             s_hfrModeHz.store(hz, std::memory_order_relaxed);
             static double loggedHz = -1.0;
-            if (hz == loggedHz)
+            static int lines = 0;
+            if (hz == loggedHz || lines >= 20)
                 return;
             loggedHz = hz;
+            lines++;
             if (const std::string line = policy.Describe(hz, multiple, kApple); !line.empty())
                 fprintf(stderr, "[vblank] %s\n", line.c_str());
         }
@@ -6811,6 +6821,27 @@ void main()
                 floor, (long long)(pause / 1'000'000'000));
         }
 
+        // The panel's rate (port/port_fps.cpp PanelTick): in-between pictures would be shown at 90/120 now, whatever the
+        // panel runs at. Generated ones (chosen, or redrawn ones chosen before Smooth Motion runs): the game's HUD up and
+        // none of our menus open, as FrameGenDecide makes them. Redrawn ones (Smooth Motion): every step, our menus aside.
+        // Each game picture that says so keeps it for 1 s (the panel back at 60 a second after the last).
+        std::atomic<int64_t> s_panelDueUntil{ 0 };
+        void NotePanelWant(bool hdr)
+        {
+            if (port::PeekTargetFps() <= 60 || ui::SettingsOpen() || ui::CapturingInput())
+                return;
+            bool due = true;
+            if (port::FrameGenWanted() || !hfr::Enabled())
+            {
+                game::hud::ClipRect boxes[12];
+                uint64_t age = 0;
+                const int n = game::hud::DrawnBoxes(boxes, 12, &age);
+                due = n > 0 && age <= 150 && !hdr && FrameGen120Allowed();
+            }
+            if (due)
+                s_panelDueUntil.store(NowNs() + 1'000'000'000, std::memory_order_relaxed);
+        }
+
         void FrameGenDecide(uint32_t w, uint32_t h, bool hdr, int64_t vblank, float shift, bool& keep, bool& make, float& t,
             framegen::Hud& hud)
         {
@@ -7460,7 +7491,10 @@ void main()
         float fgT = 0.5f;
         framegen::Hud fgHud;
         if (gpuImage && !upload && frameMade == 0 && frameBetween == 0.0f && frameVblank)
+        {
+            NotePanelWant(floatFrame.image != VK_NULL_HANDLE);
             FrameGenDecide(w, h, floatFrame.image != VK_NULL_HANDLE, frameVblank, frameShift, fgKeep, fgMake, fgT, fgHud);
+        }
 #endif
         s_frameFloat = haveSource && gpuImage ? floatFrame : FloatFrame{};
         const bool uiFrame = s_uiReady && ui::BeginFrame();
@@ -9295,6 +9329,15 @@ void main()
 #endif
     }
 
+    bool BetweenPicturesDue()
+    {
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+        return NowNs() < s_panelDueUntil.load(std::memory_order_relaxed);
+#else
+        return true;
+#endif
+    }
+
     int HfrPicturesPerStep()
     {
         if (GuestVblankDivider() != 1 || s_hfrGridForcedHz > 0)
@@ -9511,7 +9554,9 @@ namespace video
             return;
         s_androidHz = hz;
         s_androidDeadlineNs = deadlineNs;
-        fprintf(stderr, "[vblank] the display runs at %.2f Hz now, presentation deadline %.2f ms (the app's report)\n", hz, double(deadlineNs) / 1e6);
+        static int lines = 0;  // (the panel switches between 60 and 120 Hz for what is shown, port/port_fps.cpp: capped)
+        if (lines++ < 60)
+            fprintf(stderr, "[vblank] the display runs at %.2f Hz now, presentation deadline %.2f ms (the app's report)\n", hz, double(deadlineNs) / 1e6);
         if (s_window)
             UpdateRefreshMultiple(SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(s_window)));
     }

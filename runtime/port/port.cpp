@@ -244,10 +244,12 @@ namespace port
             std::error_code ec;
             std::filesystem::remove(DataDir() / "launch_pending", ec);
         }
-        // The display's rate, once a second: the presenter's guest vblank
-        // multiple and Smooth Motion follow it (SDL keeps the surface's first).
+        // The panel's rate for what is shown (90/120: 60 Hz while nothing is in between, port_fps.cpp).
+        fps::PanelTick();
+        // The display's rate, once a second (ten times a second for 3 s after a rate was asked): the presenter's guest
+        // vblank multiple and Smooth Motion follow it (SDL keeps the surface's first).
         static std::chrono::steady_clock::time_point lastRate{};
-        if (now - lastRate >= std::chrono::seconds(1))
+        if (now - lastRate >= (fps::PanelSwitching() ? std::chrono::milliseconds(100) : std::chrono::milliseconds(1000)))
         {
             lastRate = now;
             if (const float hz = jni::CurrentRefreshRate(); hz > 0.0f)

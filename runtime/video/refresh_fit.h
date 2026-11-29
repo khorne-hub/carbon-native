@@ -70,6 +70,16 @@ namespace video
         // estimate's multiple is 0: never for the guest vblank. A change
         // starts the fit over.
         void SetGridHz(double hz);
+        // The display mode's rate as the system reports it (Android: the
+        // app's, Display.getRefreshRate; 0: unknown, as elsewhere). A line
+        // whose period is within kKnownTolerance of it is accepted after
+        // kKnownSpanNs of refreshes and kKnownSamples completions instead of
+        // kMinSpanNs: the 10 s are for a rate nothing reports (gamescope's
+        // own CVT mode), and on a phone that switches the panel between 60
+        // and 120 Hz for what is shown (port/port_fps.cpp) they left 10 s
+        // after each switch with the lock free-running (no generated
+        // pictures at 120). The window keeps filling and refining as before.
+        void SetKnownHz(double hz) { m_knownHz = hz > 0 ? hz : 0.0; }
 
         // Acceptance limits: a 60 Hz display, give or take 2.5% (the guest
         // runs at the display's rate, and its game time with it), or
@@ -79,6 +89,9 @@ namespace video
         static constexpr double kMaxRmsNs = 500'000;      // 0.5 ms
         static constexpr double kMinSpanNs = 10e9;        // 10 s
         static constexpr double kMaxRejected = 0.1;       // of the window
+        static constexpr double kKnownSpanNs = 0.5e9;     // 0.5 s, the rate known (SetKnownHz)
+        static constexpr uint32_t kKnownSamples = 30;
+        static constexpr double kKnownTolerance = 0.005;  // 0.5 % (the Galaxy's 120.00 Hz mode measures 120.16)
 
     private:
         struct Sample
@@ -109,6 +122,8 @@ namespace video
         int m_multiple = 1;
         double m_rate = 1.0;      // refreshes per 1/60 s: the multiple, or a grid check's hz / 60
         bool m_lineFits = false;  // the last fit was a good line (Acceptable without the span)
+        double m_knownHz = 0.0;   // SetKnownHz
+        bool m_everValid = false; // accepted once in this run (any multiple): SetKnownHz's half second from then on
         RefreshEstimate m_estimate;
         mutable std::vector<double> m_scratch;
     };

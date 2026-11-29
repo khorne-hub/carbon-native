@@ -24,4 +24,10 @@ namespace port::fps
     bool HeldAt60();
     // The display's rate at the last check (0: not known yet).
     float DisplayHz();
+    // Main thread, each frame (port.cpp Update): with 90/120 chosen, the panel at that rate while in-between pictures
+    // are shown (video::BetweenPicturesDue), at 60 Hz otherwise (port_fps.cpp says why).
+    void PanelTick();
+    // A rate asked in the last 3 s: the display's rate is read more often meanwhile (port.cpp), so the guest vblank's
+    // lock follows a switch within a tenth of a second.
+    bool PanelSwitching();
 }

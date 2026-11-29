@@ -974,11 +974,13 @@ namespace port
                 help = std::string(L("Cuántos cuadros por segundo muestra el juego. Auto: se adapta al calor (60, o 30 si el teléfono se "
                                      "calienta). 90/120: el juego sigue en 60 pasos por segundo (misma física y tiempos) y entre cada dos "
                                      "cuadros suyos va uno intermedio, siempre (los recalculados, desde el próximo arranque): nunca baja solo. "
-                                     "Si el teléfono se calienta, bajá los FPS o los gráficos. Sin tope: sin sincronía vertical. Pantalla: ",
+                                     "Sin cuadros intermedios (menús, pausa) la pantalla va a 60 Hz. Si el teléfono se calienta, bajá los FPS o los gráficos. "
+                                     "Sin tope: sin sincronía vertical. Pantalla: ",
                                      "How many pictures a second the game shows. Auto: adapts to the heat (60, or 30 when the phone gets "
                                      "hot). 90/120: the game still runs 60 steps a second (the same physics and timing) and an in-between "
                                      "picture goes between each two of its own, always (redrawn ones from the next start): it never drops by "
-                                     "itself. If the phone gets hot, lower the FPS or the graphics. No cap: no V-Sync. Display: ")) +
+                                     "itself. With nothing in between (menus, the pause) the screen runs at 60 Hz. If the phone gets hot, lower the FPS or "
+                                     "the graphics. No cap: no V-Sync. Display: ")) +
                     fps::Rates() + " Hz";
                 // (and the rate it runs at now)
                 if (const float now = fps::DisplayHz(); now > 0.0f)

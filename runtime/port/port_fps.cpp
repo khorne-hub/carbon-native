@@ -53,6 +53,7 @@
 #include <game/hfr.h>
 #include <game/carbon/hfr_carbon.h>
 #include <user/settings.h>
+#include <video/presenter.h>
 
 #include <algorithm>
 #include <atomic>
@@ -115,6 +116,47 @@ namespace port::fps
         std::atomic<float> s_displayHz{ 0.0f };
         std::chrono::steady_clock::time_point s_lowSince{};
         bool s_heldSeen = false;  // held once in this run: the next time from the first check (no 2 s again)
+
+        // The panel's rate as asked (jni::SetRefreshRate: Apply, PanelTick) and when, and the rate the target asks
+        // while in-between pictures are shown (Apply's).
+        float s_askedHz = 0.0f, s_highHz = 0.0f;
+        std::chrono::steady_clock::time_point s_askedAt{};
+        bool s_panelFollows = false;  // PanelTick decides: 90/120 chosen, no NFSC_PANEL_HZ
+
+        void Ask(float hz, const char* why, bool force = false)
+        {
+            if (hz == s_askedHz && !force)
+                return;
+            s_askedHz = hz;
+            s_askedAt = std::chrono::steady_clock::now();
+            jni::SetRefreshRate(hz);
+            static int lines = 0;
+            if (why && lines < 200)
+            {
+                lines++;
+                fprintf(stderr, "[port] display asked for %s: %s\n", hz >= 1000.0f ? "its fastest rate" : (std::to_string(int(hz)) + " Hz").c_str(), why);
+            }
+        }
+    }
+
+    // The panel follows what is shown (the owner, 2026-11-29: "si el juego da o está a 60 fps, que la pantalla no esté
+    // a 120 Hz", the battery and the heat a 120 Hz panel costs showing 60). With 90/120 chosen, the chosen rate while
+    // in-between pictures are shown (video::BetweenPicturesDue: generated ones with the game's HUD up, redrawn ones
+    // every step, our menus closed), 60 Hz otherwise: menus, the pause, loads, movies, results, our menu. Up at once,
+    // down after a second without any. The game's rate, the target, the in-between pictures and settings.toml are as
+    // before: only the panel changes (the guest vblank's lock follows it in half a second, video/refresh_fit.h
+    // SetKnownHz). Auto, 60 and 30 ask 60 Hz and no cap its fastest, as before. Main thread, each frame.
+    void PanelTick()
+    {
+        if (!s_panelFollows)
+            return;
+        const bool due = video::BetweenPicturesDue();
+        Ask(due ? s_highHz : 60.0f, due ? "in-between pictures shown" : "60 shown (no in-between pictures for a second)");
+    }
+
+    bool PanelSwitching()
+    {
+        return s_askedAt != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() - s_askedAt < std::chrono::seconds(3);
     }
 
     bool DisplayHas(int hz)
@@ -143,8 +185,16 @@ namespace port::fps
         s_displayHz.store(hz, std::memory_order_relaxed);
         const int fps = Chosen();
         const auto now = std::chrono::steady_clock::now();
+        // 60 asked by PanelTick (nothing in between shown): the display at 60 says nothing about the system's hold.
+        if (fps > 60 && hz <= 61.5f && s_askedHz <= 61.5f)
+        {
+            s_lowSince = {};
+            return;
+        }
         // (61.5: the refresh fit's limit for 60 Hz, video/refresh_fit.h. A switch the system grants takes ~0.6 s:
-        // 2 s keep it from counting, at the start or a change in our menu.)
+        // 2 s keep it from counting, at the start or a change in our menu, counted from the ask.)
+        if (fps > 60 && hz <= 61.5f && now - s_askedAt < std::chrono::seconds(2))
+            return;
         if (fps <= 60 || hz > 61.5f)
         {
             s_lowSince = {};
@@ -189,9 +239,14 @@ namespace port::fps
         float hz = fps == 0 ? 1000.0f : fps > 60 ? float(fps) : 60.0f;
         // NFSC_PANEL_HZ=<hz> (env.txt, measurements only): the display asked for that rate instead (the game's own
         // rate as chosen: 60 on a 120 Hz panel, each frame held 2 refreshes).
-        if (const char* v = std::getenv("NFSC_PANEL_HZ"); v && std::atoi(v) >= 30)
-            hz = float(std::atoi(v));
-        jni::SetRefreshRate(hz);
+        const char* panel = std::getenv("NFSC_PANEL_HZ");
+        if (panel && std::atoi(panel) >= 30)
+            hz = float(std::atoi(panel));
+        // 90/120: the chosen rate only while in-between pictures are shown (PanelTick), else 60. (Asked again even
+        // when the same: a resume's new surface needs its own request.)
+        s_highHz = hz;
+        s_panelFollows = fps > 60 && !(panel && std::atoi(panel) >= 30);
+        Ask(s_panelFollows && !video::BetweenPicturesDue() ? 60.0f : hz, nullptr, true);
         jni::SetSustained(P().sustained);
         jni::KeepScreenOn(P().keepOn);
         fprintf(stderr, "[port] frame rate: target %s; the game draws %d a second%s; display asked for %s\n",
@@ -199,7 +254,8 @@ namespace port::fps
             fps > 60 && !HighRateReady() ? " (Smooth Motion for Carbon: its hooks, phase 2)"
             : smooth && !hfr::Enabled() ? ", Smooth Motion from the next start"
             : hfr::Enabled() ? ", and up to as many pictures as the display shows with Smooth Motion" : "",
-            fps == 0 ? "its fastest rate" : std::to_string(int(hz)).append(" Hz").c_str());
+            fps == 0 ? "its fastest rate" : s_panelFollows ? (std::to_string(int(hz)) + " Hz while in-between pictures are shown, 60 Hz otherwise").c_str()
+                                          : std::to_string(int(hz)).append(" Hz").c_str());
     }
 }
 #endif

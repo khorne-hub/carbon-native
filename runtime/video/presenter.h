@@ -85,6 +85,10 @@ namespace video
     // Any thread: chosen, and the presenter made pictures in the last half
     // second (the HUD up): Smooth Motion draws none meanwhile.
     bool FrameGenMaking();
+    // Any thread (Android, Carbon): in-between pictures (generated or redrawn) would be shown now at a Target FPS of
+    // 90/120, whatever the panel runs at (the game's HUD up for generated ones; our menus closed), and were in the
+    // last second: the panel's rate follows it (port/port_fps.cpp PanelTick). Elsewhere always true.
+    bool BetweenPicturesDue();
 #ifdef __ANDROID__
     // Android port, main thread: the display's rate now (the app's report:
     // SDL's mode stays the one the surface was made at), for the guest

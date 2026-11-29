@@ -255,6 +255,7 @@ namespace video
         // change of rate, of the floor or the lock, or NewScene. NFSC_HOLD_RETRY=1 (measuring): tries again later, as before.
         bool m_earlierFailed = false;
         double m_chaseSumNs = 0;  // at a multiple: the lock's steps since 10 s held (variable refresh)
+        int m_lockMultiple = 0;   // the last lock's display multiple (a lock at another starts the chase over)
         // Held frames seen on screen within half a refresh of their present,
         // of the last kHistory held ones (variable refresh).
         bool m_quick[kHistory] = {};

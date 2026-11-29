@@ -87,6 +87,7 @@ namespace video
             }
         }
         m_estimate.valid = Acceptable(line, true);
+        m_everValid |= m_estimate.valid;
         m_lineFits = Acceptable(line, false);
         m_estimate.multiple = m_multiple;
         m_estimate.samples = uint32_t(m_samples.size());
@@ -105,7 +106,15 @@ namespace video
         if (!line.ok || line.rmsNs > kMaxRmsNs || line.rejected > kMaxRejected * double(line.used + line.rejected))
             return false;
         double hz = 1e9 / line.periodNs;
-        return hz >= kMinHz * m_rate && hz <= kMaxHz * m_rate && (!needSpan || line.spanNs >= kMinSpanNs);
+        if (!(hz >= kMinHz * m_rate && hz <= kMaxHz * m_rate))
+            return false;
+        if (!needSpan || line.spanNs >= kMinSpanNs)
+            return true;
+        // The rate known (SetKnownHz) and the line on it: half a second of refreshes is enough, once the display was
+        // measured the long way in this run (the start keeps its 10 s: a lock in the boot's first second, its frames
+        // uneven, could judge a slip there and keep frames a refresh later for the run).
+        const bool known = m_everValid && m_knownHz > 0 && std::abs(hz - m_knownHz) <= kKnownTolerance * m_knownHz;
+        return known && line.spanNs >= kKnownSpanNs && line.used >= kKnownSamples;
     }
 
     RefreshFit::Line RefreshFit::Fit(size_t first) const
