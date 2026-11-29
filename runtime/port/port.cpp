@@ -158,9 +158,13 @@ namespace port
         const video::VblankLock::Status s = video::GuestVblank().GetStatus();
         if (!s.locked)
             return "the vblank free-running";
+        if (s.display.multiple < 2)
+            return std::format("vblank to screen {:.1f} ms (median)", s.latencyNs / 1e6);
         return std::format("vblank to screen {:.1f} ms (median), new frames on the refresh {} after their vblank's, "
             "{} moves of that refresh so far", s.latencyNs / 1e6, s.display.multiple + s.extra, s.extraChanges);
     }
+    // 5 s after our screen closed: the same, with the game's frames on screen again (at the closing there are none yet).
+    static std::chrono::steady_clock::time_point s_vblankNoteAt{};
 
     void FreezeUnderOurScreens()
     {
@@ -197,6 +201,7 @@ namespace port
             }
             apu::ResumeOutput();
             fprintf(stderr, "[port] the game goes on (%s)\n", VblankNote().c_str());
+            s_vblankNoteAt = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         }
     }
 
@@ -217,6 +222,12 @@ namespace port
         menu::Watch();
         padmap::Poll();
         FreezeUnderOurScreens();
+        if (s_vblankNoteAt != std::chrono::steady_clock::time_point{} && std::chrono::steady_clock::now() >= s_vblankNoteAt)
+        {
+            s_vblankNoteAt = {};
+            if (!s_frozen)
+                fprintf(stderr, "[port] 5 s after our screen closed: %s\n", VblankNote().c_str());
+        }
         mods::Update();
         const auto now = std::chrono::steady_clock::now();
         const double dt = std::min(std::chrono::duration<double>(now - s_last).count(), 0.1);

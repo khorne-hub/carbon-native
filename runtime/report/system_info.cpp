@@ -582,6 +582,9 @@ namespace report
     void LogSystemSummary()
     {
         std::string text = SystemSummary();
+        // No NUL in it: a char array formatted whole (VkPhysicalDeviceProperties::deviceName in "GPU", uname's fields)
+        // carries its padding, and the first NUL ended the summary in the log (fputs) and in crash reports.
+        std::erase(text, '\0');
         std::istringstream in(text);
         std::string line;
         std::string logged;
