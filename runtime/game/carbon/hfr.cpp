@@ -466,8 +466,9 @@ namespace
         if (s_enabled && s_fixedRate && s_shareOn)
         {
             UpdateShare(in.nowNs, in.stepNs);
-            // A step left out of the share: its own picture only, at its own place (a grid's last target).
-            if (n > 1 && !s_share.Take())
+            // A step left out of the share: its own picture only, at its own place (a grid's last target). (Only steps
+            // that would draw them take from it: one world step since the last real picture, RenderEntry.)
+            if (n > 1 && steps == 1 && !s_share.Take())
             {
                 f[0] = f[n - 1];
                 s_targets[0] = s_targets[n - 1];
