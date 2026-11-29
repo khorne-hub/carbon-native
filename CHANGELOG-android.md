@@ -77,6 +77,9 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
   picture made between each two: 60 shown) and at 60 (one made only where the game's next picture doesn't reach its
   refresh, at most one between two, and only while the GPU has room: it never takes pictures from the game), both off by
   default (Graphics, Presentation).
+- When the phone can't keep up, each picture now stays on screen as long as the game time it brings, so the race no
+  longer goes at half and double speed in turns around your car (the car that seemed to shake). Closing our settings
+  brings the delay from the game to the screen back to normal (it grew with each visit).
 - **GPU driver** (Graphics, GPU driver): a driver of your own, imported as the emulators' packages are (Turnip and the
   like). If it doesn't start, the app goes back to the system's by itself.
 - Every tab has **Reset this page**, and each section **Reset this section**.
@@ -233,6 +236,9 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
   armada entre cada dos: se ven 60) y a 60 (una armada solo donde la siguiente del juego no llega a su refresco, como
   mucho una entre dos, y solo si la GPU tiene lugar: nunca le saca cuadros al juego), las dos apagadas de fábrica
   (Gráficos, Presentación).
+- Cuando el teléfono no llega, cada imagen queda ahora en pantalla tanto como el tiempo de juego que trae: la carrera
+  ya no va a media y a doble velocidad alternadas alrededor del auto (el auto que parecía convulsionar). Al cerrar
+  nuestros ajustes, el retraso del juego a la pantalla vuelve a lo normal (crecía con cada vuelta).
 - **Driver de la GPU** (Gráficos, Driver de la GPU): un driver propio, importado como los paquetes de los emuladores
   (Turnip y parecidos). Si no arranca, la app vuelve sola al del sistema.
 - Cada pestaña tiene **Restablecer esta página**, y cada sección **Restablecer esta sección**.
