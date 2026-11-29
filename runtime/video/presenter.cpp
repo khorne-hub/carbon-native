@@ -833,9 +833,12 @@ namespace video
             GamePace& p = s_pace;
             const double stepNs = GuestVblank().PeriodNs(), refresh = GuestVblank().RefreshNs();
             const uint32_t d = steps - p.steps;
+            const bool hadLast = p.valid && refresh > 0.0;
+            const int64_t lastAt = p.at;
             p.pictures++;
             int64_t want = at;
-            if (!p.valid || d == 0 || d > 8 || at < p.at || at - p.at > 500'000'000 || !(stepNs > 0.0) || !(refresh > 0.0))
+            // (A picture's own refresh before the last one's pace time is no gap: the last one was held past it.)
+            if (!p.valid || d == 0 || d > 8 || std::llabs(at - p.at) > 500'000'000 || !(stepNs > 0.0) || !(refresh > 0.0))
             {
                 p.anew++;  // the first, a world that stood still or jumped, a gap: the pace starts here
                 p.valid = true;
@@ -889,6 +892,11 @@ namespace video
                     p.spare = -1;
                 }
             }
+            // Never with or before the last game picture (the compositor would show only the newer of two due at one
+            // latch: measured on the Moto g06 at 30, 41 game pictures never shown in 76 s against 1 off the pace, when a
+            // picture's own refresh came before the held one's and it started the pace there).
+            if (hadLast && want <= lastAt)
+                want = lastAt + int64_t(std::llround(refresh));
             p.steps = steps;
             p.at = want;
             const int64_t now = NowNs();
