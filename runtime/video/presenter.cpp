@@ -1611,16 +1611,27 @@ namespace video
                     static const bool shownLog = [] { const char* v = std::getenv("NFSC_SHOWN_LOG"); return v && v[0] == '1'; }();
                     static int64_t secAt = 0;
                     static uint32_t secShown = 0, secMade = 0, secBetween = 0, secGame = 0;
+                    static std::vector<float> secLat;  // vblank to screen (ms) of the pictures with a vblank
                     if (shownLog)
                     {
                         if (!secAt)
                             secAt = onScreen;
                         if (onScreen - secAt >= 1'000'000'000)
                         {
-                            fprintf(stderr, "[shown] %u in the second (the game's %u, made %u, redrawn %u)\n", secShown, secGame, secMade, secBetween);
+                            float lat = 0.0f;
+                            if (!secLat.empty())
+                            {
+                                std::nth_element(secLat.begin(), secLat.begin() + secLat.size() / 2, secLat.end());
+                                lat = secLat[secLat.size() / 2];
+                            }
+                            fprintf(stderr, "[shown] %u in the second (the game's %u, made %u, redrawn %u); vblank to screen %.1f ms\n", secShown, secGame,
+                                secMade, secBetween, double(lat));
                             secAt += (onScreen - secAt) / 1'000'000'000 * 1'000'000'000;
                             secShown = secMade = secBetween = secGame = 0;
+                            secLat.clear();
                         }
+                        if (t.vblank && onScreen > t.vblank && onScreen - t.vblank < 500'000'000)
+                            secLat.push_back(float(double(onScreen - t.vblank) / 1e6));
                         secShown++;
                         secMade += t.made == 1 || t.made == 3;
                         secBetween += t.between != 0.0f;
@@ -8452,11 +8463,50 @@ void main()
                     fprintf(stderr, "[framegen] at 120: %s\n", fgPlain ? "pairs placed as made, no pace and no adaptive hold" : "the pace and the hold as usual");
             }
         }
+        // Frame generation at 30 on a 60 Hz display: the hold at least a refresh past the one right after the vblank's
+        // (VblankLock::SetFloor), where its pairs fit (made on the refresh, the game's on the next), from the start and
+        // after each return from our screens or change of rate, instead of growing to it over 15-30 s of judder.
+        // NFSC_FG30_FLOOR=0 (measuring): as before. NFSC_FG30_PACE=0|alt:<s> (measuring): its pairs off the game-time pace.
+        bool fg30Off = false;
+        {
+            static const bool floorOn = [] { const char* v = std::getenv("NFSC_FG30_FLOOR"); return !(v && v[0] == '0'); }();
+            static double paceAlt = 0.0;
+            static const bool paceOn = [] {
+                const char* v = std::getenv("NFSC_FG30_PACE");
+                if (v && std::strncmp(v, "alt:", 4) == 0)
+                {
+                    paceAlt = std::max(2.0, std::atof(v + 4));
+                    return true;
+                }
+                return !(v && v[0] == '0');
+            }();
+            const bool fg30 = FrameGenChosen() && GuestVblankDivider() == 2 && GuestVblank().HoldMultiple() == 2;
+            static int lastFloor = -1;
+            const int floor = fg30 && floorOn ? 1 : 0;
+            if (floor != lastFloor)
+            {
+                lastFloor = floor;
+                GuestVblank().SetFloor(floor);
+                static int lines = 0;
+                if (lines++ < 20)
+                    fprintf(stderr, "[framegen] at 30: the hold %s\n", floor ? "a refresh past the one right after the vblank's at least" : "from the refresh right after the vblank's");
+            }
+            bool pace30 = paceOn;
+            if (paceAlt > 0.0)
+            {
+                static const int64_t start = NowNs();
+                static int last = -1;
+                pace30 = int64_t(double(NowNs() - start) / (paceAlt * 1e9)) % 2 == 1;
+                if (int(pace30) != last)
+                    fprintf(stderr, "[framegen] at 30: pairs %s (NFSC_FG30_PACE alt)\n", pace30 ? "on the game-time pace" : "off the game-time pace"), last = int(pace30);
+            }
+            fg30Off = fg30 && !pace30 && frameMade != 0;
+        }
 #else
-        const bool fgPlain = false;
+        const bool fgPlain = false, fg30Off = false;
 #endif
         const bool paced = at > 0 && frameHasSteps && frameBetween == 0.0f && frameShift == 0.0f && (frameMade == 0 || frameMade == 1) &&
-            GuestVblank().HoldMultiple() >= 2 && GamePaceOn() && !fgPlain;
+            GuestVblank().HoldMultiple() >= 2 && GamePaceOn() && !fgPlain && !fg30Off;
         if (paced)
         {
             const int64_t when = PaceGamePicture(at, frameSteps);

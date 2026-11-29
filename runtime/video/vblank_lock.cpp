@@ -19,7 +19,7 @@ namespace video
             m_slipLeftNs = 0;
             // AdaptHold starts over with each lock (another display, maybe),
             // at the refresh right after the vblank's.
-            m_extra = locked ? 1 - Multiple() : 0;
+            m_extra = FirstExtra();  // (m_locked just set; the floor, SetFloor)
             m_earlierBackoff = 0;
             m_lastEarlier = false;
             m_sinceExtra = 0;
@@ -84,7 +84,7 @@ namespace video
         static const bool over = [] { const char* v = std::getenv("NFSC_HOLD_RESUME"); return !(v && v[0] == '0'); }();
         if (!over)
             return;
-        const int32_t first = m_locked ? 1 - Multiple() : 0;
+        const int32_t first = FirstExtra();
         if (m_extra != first)
             m_extraChanges++;
         m_extra = first;
@@ -92,6 +92,7 @@ namespace video
         m_lastEarlier = false;
         m_sinceExtra = 0;
         m_earlyRun = m_earlyLate = 0;
+        m_settle = kSettleFrames;
         std::fill(m_missed, m_missed + kHistory, false);
     }
 
@@ -99,6 +100,23 @@ namespace video
     {
         std::lock_guard lock(m_mutex);
         m_hold = on;
+    }
+
+    void VblankLock::SetFloor(int refreshes)
+    {
+        std::lock_guard lock(m_mutex);
+        refreshes = std::max(0, refreshes);
+        if (refreshes == m_floor)
+            return;
+        m_floor = refreshes;
+        if (m_locked && m_extra < FirstExtra())
+        {
+            m_extra = FirstExtra();
+            m_extraChanges++;
+            m_sinceExtra = 0;
+            m_earlyRun = m_earlyLate = 0;
+            std::fill(m_missed, m_missed + kHistory, false);
+        }
     }
 
     void VblankLock::SetAdapt(bool on)
@@ -109,7 +127,7 @@ namespace video
         m_adapt = on;
         if (on)
             return;
-        const int32_t first = m_locked ? 1 - Multiple() : 0;
+        const int32_t first = FirstExtra();
         if (m_extra != first)
             m_extraChanges++;
         m_extra = first;
@@ -117,6 +135,7 @@ namespace video
         m_lastEarlier = false;
         m_sinceExtra = 0;
         m_earlyRun = m_earlyLate = 0;
+        m_settle = kSettleFrames;
         std::fill(m_missed, m_missed + kHistory, false);
     }
 
@@ -129,8 +148,9 @@ namespace video
             return;
         m_divider = divider;
         m_divHold = hold;
-        // AdaptHold over, at the refresh right after the vblank's (as a new lock).
-        m_extra = m_locked ? 1 - Multiple() : 0;
+        // AdaptHold over, at the refresh right after the vblank's (as a new lock; or the floor, SetFloor).
+        m_extra = FirstExtra();
+        m_settle = kSettleFrames;
         m_earlierBackoff = 0;
         m_lastEarlier = false;
         m_sinceExtra = 0;
@@ -241,6 +261,11 @@ namespace video
     // frames at once (variable refresh) let go of. As Observe's arguments.
     void VblankLock::AdaptHold(int64_t vblank, int64_t ready, int64_t presented, int64_t onScreen, int64_t spareNs)
     {
+        if (m_settle > 0)
+        {
+            m_settle--;  // (the late ones of a return or a change of rate: not counted)
+            return;
+        }
         const double period = m_display.periodNs;
         if (presented > ready)  // held (PresentAt)
         {
@@ -267,7 +292,7 @@ namespace video
         m_missed[m_missedNext] = double(onScreen) - target > (double(m_extra) + 0.75) * period;
         m_missedNext = (m_missedNext + 1) % kHistory;
         const double fewerAt = target + double(m_extra - 1) * period - period / 2 - double(kHoldMarginNs);
-        if (m_extra > 1 - Multiple())
+        if (m_extra > FirstExtra())
         {
             // (With the driver's margin: a refresh of it to spare, and kHoldMarginNs.)
             m_earlyLate += spareNs >= 0 ? double(spareNs) < period + double(kHoldMarginNs) : double(ready) > fewerAt;

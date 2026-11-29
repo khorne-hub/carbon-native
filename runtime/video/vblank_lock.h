@@ -149,6 +149,11 @@ namespace video
         // refresh and the game's goes one after on purpose; counted as missed, the hold went two vblanks later, 49 ms
         // from vblank to screen on the owner's Galaxy, and the full swapchain held the game at 40 a second).
         void SetAdapt(bool on);
+        // The least hold, in refreshes past the one right after the vblank's (0: that one). Frame generation at 30 on a
+        // 60 Hz display needs one (its made picture takes the game's refresh, the game's the next): from the refresh
+        // right after, after each change of rate or return from our screens, the made pictures missed theirs and the
+        // hold grew a refresh every 2 s, 15-30 s of judder on the Anbernic (QA of final17).
+        void SetFloor(int refreshes);
         // Vsync thread, before each guest vblank's Next calls: the display's
         // vblanks a guest vblank is (Frame Rate 30: 2). With `hold`, a guest
         // vblank of 2 or more refreshes holds its frames for their refresh as
@@ -223,6 +228,12 @@ namespace video
         bool m_slipJudged = true;
         bool m_hold = true;
         bool m_adapt = true;      // SetAdapt
+        int32_t m_floor = 0;      // SetFloor
+        // Frames AdaptHold leaves out after a resume or a change of rate: the late ones of the return (the owner's
+        // Galaxy at 120: 15 -> 24 -> 32 ms from vblank to screen after our settings, back only with frame generation).
+        uint32_t m_settle = 0;
+        static constexpr uint32_t kSettleFrames = 60;
+        int32_t FirstExtra() const { return m_locked ? 1 - Multiple() + m_floor : 0; }
         int m_divider = 1;        // display vblanks a guest vblank is (SetDivider)
         bool m_divHold = false;   // held at a divider (SetDivider)
         // The refreshes a guest vblank is, for the hold (under the lock).
