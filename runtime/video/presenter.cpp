@@ -633,6 +633,7 @@ namespace video
             int64_t desired = 0;  // macOS: the time it was asked to be shown at (0: when ready)
             int64_t target = 0;   // off Apple's systems: the refresh a Smooth Motion picture is for (0: none)
             uint8_t made = 0;     // Android: 1 a made picture (video/frame_gen.h), 2 the game's picture after it
+            int64_t steps = -1;   // a game picture: the world steps it shows (the game-time pace; -1: not known)
         };
         // Never destroyed: the waiter is detached and blocks on them, and
         // glibc's pthread_cond_destroy waits for blocked waiters, so an exit
@@ -784,7 +785,7 @@ namespace video
         // turns, around a car that stays put in the camera (TEMBLOR.md). So each game picture is shown as many steps
         // after the last one as the world moved between them (its world steps: gpu/imports_video.cpp 'GSTP'), never
         // sooner than its own vblank's refresh: one that comes later than its pace moves the pace on from it, and a pace
-        // a refresh or more past every picture's own refresh for 120 pictures comes a refresh sooner. Only pictures
+        // a refresh or more past every picture's own refresh for 2 s comes a refresh sooner. Only pictures
         // move; the game's speed is its own. NFSC_GAME_PACE=0: as before; alt:<s>: on and off in turns (measuring).
         bool GamePaceOn()
         {
@@ -816,7 +817,7 @@ namespace video
             uint32_t steps = 0;   // the last paced picture's world steps...
             int64_t at = 0;       // ... and its present time
             int64_t spare = 0;    // the least a picture of this window was held past its own refresh (ns; -1: none yet)
-            uint32_t window = 0;
+            int64_t windowAt = 0; // the window's start (2 s)
             uint64_t pictures = 0, held = 0, late = 0, anew = 0, sooner = 0;
             double heldMs = 0;
             int64_t logAt = 0;
@@ -835,7 +836,7 @@ namespace video
                 p.anew++;  // the first, a world that stood still or jumped, a gap: the pace starts here
                 p.valid = true;
                 p.spare = -1;
-                p.window = 0;
+                p.windowAt = at;
             }
             else
             {
@@ -859,14 +860,14 @@ namespace video
                 }
                 const int64_t spare = want - at;
                 p.spare = p.spare < 0 ? spare : std::min(p.spare, spare);
-                if (++p.window >= 120)
+                if (want - p.windowAt >= 2'000'000'000)
                 {
                     if (double(p.spare) >= refresh - 100'000.0)
                     {
                         want -= int64_t(std::llround(refresh));
                         p.sooner++;
                     }
-                    p.window = 0;
+                    p.windowAt = want;
                     p.spare = -1;
                 }
             }
@@ -1287,9 +1288,9 @@ namespace video
             }
             const RefreshEstimate& display = refresh.Estimate();
             if (s_timingLog)
-                fprintf(s_timingLog, "%llu,%lld,%lld,%lld,%d,%d,%.1f,%lld,%.0f,%lld,%d,%.3f,%lld,%d\n", (unsigned long long)t.id, (long long)t.vblank,
+                fprintf(s_timingLog, "%llu,%lld,%lld,%lld,%d,%d,%.1f,%lld,%.0f,%lld,%d,%.3f,%lld,%d,%lld\n", (unsigned long long)t.id, (long long)t.vblank,
                     (long long)t.presented, (long long)onScreen, timed, display.valid, display.periodNs, (long long)display.gridNs,
-                    display.rmsNs, (long long)t.ready, display.multiple, t.between, (long long)t.desired, int(t.made));
+                    display.rmsNs, (long long)t.ready, display.multiple, t.between, (long long)t.desired, int(t.made), (long long)t.steps);
 #if defined(__APPLE__) && !TARGET_OS_IOS
             if (s_pastTiming)
                 ReadDriverReports(t);
@@ -5439,7 +5440,7 @@ void main()
             if (const char* path = std::getenv("NFSMW_VBLANK_LOG"))
                 if ((s_timingLog = fopen(path, "w")))
                 {
-                    fprintf(s_timingLog, "id,vblank,presented,on_screen,timed,fit_valid,period_ns,grid_ns,rms_ns,ready,multiple,between,desired,made\n");
+                    fprintf(s_timingLog, "id,vblank,presented,on_screen,timed,fit_valid,period_ns,grid_ns,rms_ns,ready,multiple,between,desired,made,steps\n");
 #if defined(__APPLE__) && !TARGET_OS_IOS
                     if (s_pastTiming && (s_actualLog = fopen((std::string(path) + ".actual.csv").c_str(), "w")))
                         fprintf(s_actualLog, "# steady_ns %lld uptime_raw_ns %llu\nid,actual_ns\n", (long long)NowNs(),
@@ -8521,6 +8522,7 @@ void main()
                 j.desired = androidTime.desiredPresentTime;
                 j.timing = { id, s_swapchainGeneration, 0, frameBetween != 0.0f || frameMade == 2 || frameMade == 3 ? 0 : frameVblank + pacedShift, ready,
                     frameBetween, frameDesired, frameRefresh, uint8_t(frameMade) };
+                j.timing.steps = frameHasSteps ? int64_t(frameSteps) : -1;
             }
             HandOverPresent(j);
             f.presentSeq = j.seq;
@@ -8574,6 +8576,7 @@ void main()
                 std::lock_guard lock(s_timingMutex);
                 s_timings.push_back({ id, s_swapchainGeneration, presented, frameBetween != 0.0f || frameMade == 2 || frameMade == 3 ? 0 : frameVblank + pacedShift,
                     ready, frameBetween, frameDesired, frameRefresh, uint8_t(frameMade) });
+                s_timings.back().steps = frameHasSteps ? int64_t(frameSteps) : -1;
                 while (s_timings.size() > 64)  // never reported (a dropped buffer): forgotten
                     s_timings.pop_front();
             }
