@@ -1565,6 +1565,28 @@ namespace video
                     fw.between += t.between != 0.0f;
                     fw.game += (t.vblank != 0 && t.made != 1) || t.made == 2;
                 }
+                // NFSC_SHOWN_LOG=1 (env.txt, measuring): the pictures shown in each second, as the driver reports them (the
+                // FPS counter's view of it, a line a second).
+                {
+                    static const bool shownLog = [] { const char* v = std::getenv("NFSC_SHOWN_LOG"); return v && v[0] == '1'; }();
+                    static int64_t secAt = 0;
+                    static uint32_t secShown = 0, secMade = 0, secBetween = 0, secGame = 0;
+                    if (shownLog)
+                    {
+                        if (!secAt)
+                            secAt = onScreen;
+                        if (onScreen - secAt >= 1'000'000'000)
+                        {
+                            fprintf(stderr, "[shown] %u in the second (the game's %u, made %u, redrawn %u)\n", secShown, secGame, secMade, secBetween);
+                            secAt += (onScreen - secAt) / 1'000'000'000 * 1'000'000'000;
+                            secShown = secMade = secBetween = secGame = 0;
+                        }
+                        secShown++;
+                        secMade += t.made == 1 || t.made == 3;
+                        secBetween += t.between != 0.0f;
+                        secGame += (t.vblank != 0 && t.made != 1) || t.made == 2;
+                    }
+                }
                 if (!log)
                     continue;
                 // The gaps between presents shown, in the display's refreshes.
