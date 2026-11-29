@@ -177,6 +177,11 @@ namespace hfr::core
     struct BlendStats
     {
         uint64_t pictures = 0, cars = 0, carCuts = 0, cameras = 0, cameraCuts = 0, particles = 0, particlesBlended = 0;
+        // Cameras left as they are, by why: recorded at this step or later, more than 2 steps ago, not moved since.
+        uint64_t cameraNewer = 0, cameraOld = 0, cameraSame = 0;
+        // One camera watched (the player's view's; 0: none): blended, or why not (not recorded at all).
+        uint32_t watch = 0;
+        uint64_t watchBlended = 0, watchNewer = 0, watchOld = 0, watchSame = 0, watchCut = 0, watchMissing = 0;
     };
 
     // ---------------------------------------------------------------
@@ -266,17 +271,32 @@ namespace hfr::core
                     st.cars++;
                 }
             if (what.cameras)
+            {
+                if (st.watch && !m_cameras.count(st.watch))
+                    st.watchMissing++;
                 for (auto& [camera, last] : m_cameras)
                 {
+                    const bool watched = camera == st.watch;
                     if (last.step >= step || step - last.step > 2)
-                        continue;  // no step since (paused), or too old to be the last picture's
+                    {
+                        // no step since (paused), or too old to be the last picture's
+                        (last.step >= step ? st.cameraNewer : st.cameraOld)++;
+                        if (watched)
+                            (last.step >= step ? st.watchNewer : st.watchOld)++;
+                        continue;
+                    }
                     float now[16], blended[16];
                     m.Matrix(camera, now);
                     if (!memcmp(now, last.m, sizeof(now)))
+                    {
+                        st.cameraSame++;
+                        st.watchSame += watched;
                         continue;
+                    }
                     if (blend::ViewCut(last.m, now, m_limits.cameraMove, m_limits.cameraTurn) || !blend::View(last.m, now, t, blended))
                     {
                         st.cameraCuts++;
+                        st.watchCut += watched;
                         continue;
                     }
                     j.Save(m, camera, std::max<uint32_t>(m_layout.cameraBytes, 64));
@@ -284,7 +304,9 @@ namespace hfr::core
                     m.SetMatrix(camera, blended);
                     BlendFov(m, camera, last.fov, t);
                     st.cameras++;
+                    st.watchBlended += watched;
                 }
+            }
             if (what.particles)
                 for (const ParticleNow& n : m_particlesNow)
                 {

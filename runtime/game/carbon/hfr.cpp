@@ -258,6 +258,21 @@ namespace
             j.Save(M(base), r.address, r.bytes);
     }
 
+    // The player's view's camera (views[1]'s, +64): what the camera diagnostics (NFSC_HFR_CAMDIAG=1) follow.
+    uint32_t PlayerCamera(uint8_t* base)
+    {
+        return kAddr.views ? PPC_LOAD_U32(kAddr.views + kAddr.viewBytes + kAddr.viewCamera) : 0;
+    }
+    const bool s_camDiag = [] { const char* v = std::getenv("NFSC_HFR_CAMDIAG"); return v && v[0] == '1'; }();
+    // The player's camera's updates (Camera::SetCameraMatrix) by where they come: outside the render entry, in an
+    // in-between picture's render, in the real picture's; and who called the last of each (main loop thread).
+    bool s_inRealRender = false;
+    struct CamUpdates
+    {
+        uint64_t outside = 0, between = 0, real = 0;
+        uint32_t lrOutside = 0, lrBetween = 0, lrReal = 0;
+    } s_camUpdates;
+
     void BeginInBetween(uint8_t* base, float t)
     {
         WaitPlayed(base, true);
@@ -265,6 +280,7 @@ namespace
         s_journal.Clear();
         s_savedCameras.clear();
         SavePerRender(base, s_journal);
+        s_blendStats.watch = PlayerCamera(base);
         s_poses.Between(M(base), t, s_step, s_journal, s_savedCameras, s_blend, s_blendStats);
         // RenderFlares writes each car's trail ring once a render.
         if (kAddr.carInfo != 0 && kAddr.trailRingBytes != 0)
@@ -519,6 +535,16 @@ namespace
             s_stats.threaded ? s_stats.waitBeforeMs / double(s_stats.threaded) : 0.0, s_stats.threaded ? s_stats.waitMs / double(s_stats.threaded) : 0.0,
             s_stats.waitMaxMs, (unsigned long long)s_stats.waitTimeouts, double(b.cars) / pics, (unsigned long long)b.carCuts, double(b.cameras) / pics,
             (unsigned long long)b.cameraCuts, double(b.particlesBlended) / pics, double(b.particles) / pics, s_poses.Cars(), s_poses.Cameras());
+        if (s_camDiag)
+            fprintf(stderr, "[hfr] cameras left as they are: %llu recorded at the step or later, %llu older, %llu not moved; the player's camera "
+                            "%08X: %llu blended, %llu at the step or later, %llu older, %llu not moved, %llu cuts, %llu not recorded; its "
+                            "updates %llu outside the render (%08X), %llu in in-between pictures (%08X), %llu in real ones (%08X)\n",
+                (unsigned long long)b.cameraNewer, (unsigned long long)b.cameraOld, (unsigned long long)b.cameraSame, b.watch,
+                (unsigned long long)b.watchBlended, (unsigned long long)b.watchNewer, (unsigned long long)b.watchOld,
+                (unsigned long long)b.watchSame, (unsigned long long)b.watchCut, (unsigned long long)b.watchMissing,
+                (unsigned long long)s_camUpdates.outside, s_camUpdates.lrOutside, (unsigned long long)s_camUpdates.between,
+                s_camUpdates.lrBetween, (unsigned long long)s_camUpdates.real, s_camUpdates.lrReal);
+        s_camUpdates = {};
         s_stats = {};
         s_blendStats = {};
         s_poses.Prune(s_step);
@@ -669,7 +695,9 @@ namespace
                 WaitPlayed(base, true);
             s_target.store(lastTarget, std::memory_order_relaxed);
         }
+        s_inRealRender = true;
         original(ctx, base);
+        s_inRealRender = false;
         if (ownFraction < 1.0f)
             EndOwn(base);
 #ifndef SB_CARBON_HFR_CAR_UPDATE
@@ -817,6 +845,15 @@ namespace
 #ifdef __ANDROID__
         OrbitCamera(ctx, base);
 #endif
+        if (s_camDiag && ctx.r3.u32 && ctx.r3.u32 == PlayerCamera(base))
+        {
+            if (s_inBetween.load(std::memory_order_acquire))
+                s_camUpdates.between++, s_camUpdates.lrBetween = uint32_t(ctx.lr);
+            else if (s_inRealRender)
+                s_camUpdates.real++, s_camUpdates.lrReal = uint32_t(ctx.lr);
+            else
+                s_camUpdates.outside++, s_camUpdates.lrOutside = uint32_t(ctx.lr);
+        }
         if (s_enabled && s_inBetween.load(std::memory_order_acquire) && ctx.r3.u32)
         {
             if (s_savedCameras.insert(ctx.r3.u32).second)
