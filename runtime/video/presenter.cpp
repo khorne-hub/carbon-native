@@ -8464,7 +8464,6 @@ void main()
             if (int(fgPlain) != lastPlain)
             {
                 lastPlain = int(fgPlain);
-                GuestVblank().SetAdapt(!fgPlain);
                 static int lines = 0;
                 if (lines++ < 20)
                     fprintf(stderr, "[framegen] at 120: %s\n", fgPlain ? "pairs placed as made, no pace and no adaptive hold" : "the pace and the hold as usual");
@@ -8510,6 +8509,16 @@ void main()
                     fprintf(stderr, "[framegen] at 30: pairs %s (NFSC_FG30_PACE alt)\n", pace30 ? "on the game-time pace" : "off the game-time pace"), last = int(pace30);
             }
             fg30Off = fg30 && !pace30 && frameMade != 0;
+            // The hold stays where the pairs fit, with frame generation at 120 (FgAt120Plain) and at 30 (its floor): moved
+            // later after a few misses, the made pictures at 30 no longer fit and 30 a second were shown for seconds
+            // (the Anbernic, a race at 30 with frame generation).
+            static int lastAdapt = -1;
+            const bool adapt = !(fgPlain || floor > 0);
+            if (int(adapt) != lastAdapt)
+            {
+                lastAdapt = int(adapt);
+                GuestVblank().SetAdapt(adapt);
+            }
         }
 #else
         const bool fgPlain = false, fg30Off = false;
