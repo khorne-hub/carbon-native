@@ -144,6 +144,11 @@ namespace video
         // NFSMW_PRESENT_HOLD=0: frames are presented when ready at a multiple
         // too (the lock alone, for comparison).
         void SetHold(bool on);
+        // Off: AdaptHold leaves new frames on the refresh right after their vblank's (the hold back there now), and
+        // moves them no later however many miss it (frame generation at 120: its made picture takes the game's
+        // refresh and the game's goes one after on purpose; counted as missed, the hold went two vblanks later, 49 ms
+        // from vblank to screen on the owner's Galaxy, and the full swapchain held the game at 40 a second).
+        void SetAdapt(bool on);
         // Vsync thread, before each guest vblank's Next calls: the display's
         // vblanks a guest vblank is (Frame Rate 30: 2). With `hold`, a guest
         // vblank of 2 or more refreshes holds its frames for their refresh as
@@ -217,6 +222,7 @@ namespace video
         int32_t m_acceptedLate = 0, m_lateAtSlip = 0;
         bool m_slipJudged = true;
         bool m_hold = true;
+        bool m_adapt = true;      // SetAdapt
         int m_divider = 1;        // display vblanks a guest vblank is (SetDivider)
         bool m_divHold = false;   // held at a divider (SetDivider)
         // The refreshes a guest vblank is, for the hold (under the lock).

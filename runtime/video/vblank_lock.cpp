@@ -101,6 +101,25 @@ namespace video
         m_hold = on;
     }
 
+    void VblankLock::SetAdapt(bool on)
+    {
+        std::lock_guard lock(m_mutex);
+        if (on == m_adapt)
+            return;
+        m_adapt = on;
+        if (on)
+            return;
+        const int32_t first = m_locked ? 1 - Multiple() : 0;
+        if (m_extra != first)
+            m_extraChanges++;
+        m_extra = first;
+        m_earlierBackoff = 0;
+        m_lastEarlier = false;
+        m_sinceExtra = 0;
+        m_earlyRun = m_earlyLate = 0;
+        std::fill(m_missed, m_missed + kHistory, false);
+    }
+
     void VblankLock::SetDivider(int divider, bool hold)
     {
         std::lock_guard lock(m_mutex);
@@ -188,7 +207,8 @@ namespace video
             }
             m_lastOnScreen = onScreen;
             m_lastVblank = vblank;
-            AdaptHold(vblank, ready, presented, onScreen, spareNs);
+            if (m_adapt)
+                AdaptHold(vblank, ready, presented, onScreen, spareNs);
             return;  // nothing queues here (the display has spare refreshes): no slips
         }
         // Every frame of the last 2 s showed at least a refresh after its

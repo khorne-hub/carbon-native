@@ -789,6 +789,19 @@ namespace video
         // a refresh or more past every picture's own refresh for 2 s comes a refresh sooner (twice as long after each
         // try a late picture undid within 6 s, up to 32 s; a step back after a minute without one). Only pictures
         // move; the game's speed is its own. NFSC_GAME_PACE=0: as before; alt:<s>: on and off in turns (measuring).
+        // Frame generation making pictures at 120 (a guest vblank of 2 refreshes of a 120 Hz display, the game's HUD
+        // up): its pairs are placed by FrameGenDecide, a made picture on the first refresh the game's picture leaves and
+        // the game's on the next, and nothing holds them longer: neither the game-time pace (PaceGamePicture) nor
+        // AdaptHold (VblankLock::SetAdapt). With both, the owner's Galaxy (final15) showed the game held at 40 a second,
+        // 80 shown, 49 ms from vblank to screen, the swapchain full. Off: NFSC_FG120_PLAIN=0 (measuring).
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+        bool FgAt120Plain()
+        {
+            static const bool on = [] { const char* v = std::getenv("NFSC_FG120_PLAIN"); return !(v && v[0] == '0'); }();
+            return on && NowNs() < s_fgMakingUntil.load(std::memory_order_relaxed) && GuestVblankDivider() == 1 &&
+                GuestVblank().HoldMultiple() >= 2 && GuestVblank().RefreshNs() < 10'500'000.0 && FrameGenChosen();
+        }
+#endif
         bool GamePaceOn()
         {
             static double alt = 0.0;
@@ -6952,7 +6965,8 @@ void main()
             // picture's own refresh is no later than that one, and every made picture was left out here as too far
             // apart (60 shown, then 120 when the pace came a refresh sooner). Its place is the refresh after the last
             // game picture then, as RunFrame will put it.
-            if (!at60 && multiple >= 2 && GamePaceOn() && at < s_fgRealAt + int64_t(std::llround(refresh)) - int64_t(refresh / 2.0))
+            static const bool afterLast = [] { const char* v = std::getenv("NFSC_FG_AFTERLAST"); return !(v && v[0] == '0'); }();  // (=0: measuring)
+            if (afterLast && !at60 && multiple >= 2 && at < s_fgRealAt + int64_t(std::llround(refresh)) - int64_t(refresh / 2.0))
                 at = s_fgRealAt + int64_t(std::llround(refresh));
             int64_t target = at - VblankLock::kHoldAfterRefreshNs + int64_t(std::llround(refresh));
             for (int k = 0; k < 4 && target - ready < deadline + 1'000'000; k++)
@@ -8398,8 +8412,24 @@ void main()
         // The game-time pace (GamePaceOn): a game picture, or the made one in its place, as many steps after the last
         // one as the world moved. `pacedShift`: how much later than its vblank's refresh (the lock judges it by that).
         int64_t pacedShift = 0;
+#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
+        const bool fgPlain = FgAt120Plain();
+        {
+            static int lastPlain = -1;
+            if (int(fgPlain) != lastPlain)
+            {
+                lastPlain = int(fgPlain);
+                GuestVblank().SetAdapt(!fgPlain);
+                static int lines = 0;
+                if (lines++ < 20)
+                    fprintf(stderr, "[framegen] at 120: %s\n", fgPlain ? "pairs placed as made, no pace and no adaptive hold" : "the pace and the hold as usual");
+            }
+        }
+#else
+        const bool fgPlain = false;
+#endif
         const bool paced = at > 0 && frameHasSteps && frameBetween == 0.0f && frameShift == 0.0f && (frameMade == 0 || frameMade == 1) &&
-            GuestVblank().HoldMultiple() >= 2 && GamePaceOn();
+            GuestVblank().HoldMultiple() >= 2 && GamePaceOn() && !fgPlain;
         if (paced)
         {
             const int64_t when = PaceGamePicture(at, frameSteps);
