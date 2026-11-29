@@ -80,6 +80,9 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
   at 120 with Generated, an even 30 with three made pictures between each two) and **Frame generation** at 30 (a
   picture made between each two: 60 shown) and at 60 (one made in each refresh the game's next picture doesn't reach,
   at most one between two), both off by default (Graphics, Presentation).
+- Frame generation at 60 now fills every refresh the game misses: while it makes pictures, the game's go two refreshes
+  later (about 33 ms more delay than without it), so the one made for a missed refresh is always ready in time. On a
+  Galaxy S25 Ultra held back by its battery profile, a race shows 59-60 a second instead of 50-56.
 - When the phone can't keep up, each picture now stays on screen as long as the game time it brings, so the race no
   longer goes at half and double speed in turns around your car (the car that seemed to shake). Closing our settings
   brings the delay from the game to the screen back to normal (it grew with each visit).
@@ -247,6 +250,10 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
   a 120 con Generados, 30 parejos con tres imágenes armadas entre cada dos) y **Generación de cuadros** a 30 (una imagen
   armada entre cada dos: se ven 60) y a 60 (una armada en cada refresco al que no llega el siguiente del juego, como
   mucho una entre dos), las dos apagadas de fábrica (Gráficos, Presentación).
+- La generación de cuadros a 60 ahora rellena cada refresco que el juego pierde: mientras arma imágenes, las del juego
+  salen dos refrescos después (unos 33 ms más de retraso que sin ella), así la armada para el refresco perdido llega
+  siempre a tiempo. En un Galaxy S25 Ultra frenado por su perfil de batería, en carrera se ven 59-60 por segundo en vez
+  de 50-56.
 - Cuando el teléfono no llega, cada imagen queda ahora en pantalla tanto como el tiempo de juego que trae: la carrera
   ya no va a media y a doble velocidad alternadas alrededor del auto (el auto que parecía convulsionar). Al cerrar
   nuestros ajustes, el retraso del juego a la pantalla vuelve a lo normal (crecía con cada vuelta).
