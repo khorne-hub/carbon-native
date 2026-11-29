@@ -103,6 +103,78 @@ namespace
     {
         return vblankMs >= 1000.0 / video::RefreshFit::kMaxHz && vblankMs <= 1000.0 / video::RefreshFit::kMinHz;
     }
+
+    // NFSC_SHAKE_LOG=<file> (measuring only): one line per frame, at the next frame's start, of the player's view
+    // (views[1], its camera at +64: the view matrix at +0, the dt of its last update at +724) and the car nearest to
+    // it (the render connections' list, the matrix as drawn at +480): the car in the camera's space, the steps the
+    // frame ran and the time it was given.
+    FILE* const s_shake = [] {
+        const char* path = std::getenv("NFSC_SHAKE_LOG");
+        FILE* f = path ? fopen(path, "w") : nullptr;
+        if (f)
+            fprintf(f, "t_ms,measured_ms,vblanks,given60,steps,frame_s,cam_dt,cam,car,cx,cy,cz,wx,wy,wz,camx,camy,camz,div,hold,fg,pics\n");
+        return f;
+    }();
+    float GuestFloat(uint32_t a)
+    {
+        const uint32_t bits = ByteSwap(*static_cast<const uint32_t*>(g_memory.Translate(a)));
+        float f;
+        memcpy(&f, &bits, sizeof(f));
+        return f;
+    }
+    uint32_t GuestU32(uint32_t a) { return ByteSwap(*static_cast<const uint32_t*>(g_memory.Translate(a))); }
+    // The frame before this one: what it was measured at and given (main thread only).
+    struct ShakeFrame
+    {
+        double measuredMs = 0;
+        uint64_t vblanks = 0, given = 0;
+        uint32_t stepsAt = 0;
+    } s_shakeLast;
+    void ShakeLine()
+    {
+        constexpr uint32_t kViews = 0x82FD7090, kViewBytes = 112, kCarList = 0x83015BDC;
+        const uint32_t cam = GuestU32(kViews + kViewBytes + 64);
+        float v[16] = {};
+        if (cam)
+            for (int i = 0; i < 16; i++)
+                v[i] = GuestFloat(cam + 4 * i);
+        // The camera's position: the view matrix's inverse translation (rows 0-2 orthonormal).
+        const float camx = -(v[12] * v[0] + v[13] * v[1] + v[14] * v[2]);
+        const float camy = -(v[12] * v[4] + v[13] * v[5] + v[14] * v[6]);
+        const float camz = -(v[12] * v[8] + v[13] * v[9] + v[14] * v[10]);
+        uint32_t best = 0;
+        float bx = 0, by = 0, bz = 0, wx = 0, wy = 0, wz = 0, bd = 1e30f;
+        const uint32_t first = GuestU32(kCarList + 4), count = GuestU32(kCarList + 12);
+        if (cam && first && count <= 64)
+            for (uint32_t i = 0; i < count; i++)
+            {
+                const uint32_t object = GuestU32(first + 4 * i);
+                if (!object)
+                    continue;
+                const float x = GuestFloat(object + 480 + 48), y = GuestFloat(object + 480 + 52), z = GuestFloat(object + 480 + 56);
+                // Row vector times the view matrix (D3D).
+                const float px = x * v[0] + y * v[4] + z * v[8] + v[12];
+                const float py = x * v[1] + y * v[5] + z * v[9] + v[13];
+                const float pz = x * v[2] + y * v[6] + z * v[10] + v[14];
+                const float d = px * px + py * py + pz * pz;
+                if (d < bd)
+                {
+                    bd = d;
+                    best = object;
+                    bx = px, by = py, bz = pz, wx = x, wy = y, wz = z;
+                }
+            }
+        const uint32_t stepsNow = s_worldSteps.load(std::memory_order_relaxed);
+        const double t = double(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()) / 1e3;
+        fprintf(s_shake, "%.3f,%.3f,%llu,%llu,%u,%.6f,%.6f,%08X,%08X,%.4f,%.4f,%.4f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%d,%d,%d,%d\n", t,
+            s_shakeLast.measuredMs, (unsigned long long)s_shakeLast.vblanks, (unsigned long long)s_shakeLast.given, stepsNow - s_shakeLast.stepsAt,
+            GuestFloat(kFrameSeconds), cam ? GuestFloat(cam + 724) : -1.0f, cam, best, bx, by, bz, wx, wy, wz, camx, camy, camz,
+            video::GuestVblankDivider(), video::GuestVblank().HoldMultiple(), int(video::FrameGenMaking()), video::HfrPicturesPerStep());
+        s_shakeLast.stepsAt = stepsNow;
+        static uint32_t lines = 0;
+        if (++lines % 60 == 0)
+            fflush(s_shake);
+    }
 }
 
 namespace hfr::carbon
@@ -137,6 +209,15 @@ void GameFrameTime(PPCRegister& r3)
     static uint64_t last = 0;
     uint64_t now = video::GuestVblanks(), vblanks = now - last;
     last = now;
+    if (s_shake)
+    {
+        ShakeLine();
+        s_shakeLast = { double(int32_t(r3.u32)) / 65536.0, vblanks, 0, s_shakeLast.stepsAt };
+    }
+    struct ShakeGiven
+    {
+        ~ShakeGiven() { s_shakeLast.given = s_givenSixtieths; }
+    } shakeGiven;
     // Of those, the ones fired a refresh early for a late frame (video::VblankShiftOn).
     static uint64_t lastShort = 0;
     const uint64_t shortNow = video::ShortGuestVblanks(), shorts = shortNow - lastShort;
