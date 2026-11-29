@@ -8,6 +8,7 @@
 #include <kernel/function.h>
 #include <kernel/vmem.h>
 #include <game/hfr.h>
+#include <game/frame_time.h>
 #ifdef SB_GAME_CARBON
 #include <game/carbon/hfr_carbon.h>
 #endif
@@ -150,12 +151,21 @@ void VdSwap(be<uint32_t>* buffer, be<uint32_t>* fetch, void* unk2, void* unk3, v
     gpu::picture_kind::SwapWritten();
     // On a grid that isn't a multiple of 60 Hz, also the refresh it is for.
     const int64_t target = hfr::PictureTarget();
-    const uint32_t count = target ? 8 : between || own > 0.0f ? 6 : 4;
+    // A real picture: 'GSTP' and the world steps it shows (game/frame_time.h, TakeRenderSteps), first after the size,
+    // for the presenter's game-time pace.
+    uint32_t gameSteps = 0;
+    const bool haveSteps = !between && game::TakeRenderSteps(gameSteps);
+    const uint32_t count = (target ? 8 : between || own > 0.0f ? 6 : 4) + (haveSteps ? 2 : 0);
     buffer[o++] = (3u << 30) | ((count - 1) << 16) | (0x64 << 8);  // type 3: XE_SWAP
     buffer[o++] = 0x53574150;  // 'SWAP'
     buffer[o++] = frontPhysical;
     buffer[o++] = *width;
     buffer[o++] = *height;
+    if (haveSteps)
+    {
+        buffer[o++] = 0x47535450;  // 'GSTP'
+        buffer[o++] = gameSteps;
+    }
     if (between || own > 0.0f || target)
     {
         const float t = between ? hfr::InBetweenFraction() : own > 0.0f ? own : 1.0f;

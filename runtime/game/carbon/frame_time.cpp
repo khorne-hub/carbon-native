@@ -54,6 +54,9 @@
 #include <video/refresh_fit.h>
 #include <video/vblank_lock.h>
 
+#include <deque>
+#include <mutex>
+
 extern "C" PPC_FUNC(__imp__sub_82529BE0);
 extern "C" PPC_FUNC(__imp__sub_824680C8);
 
@@ -194,6 +197,45 @@ namespace game
     double FrameClockMs()
     {
         return double(s_clock.load(std::memory_order_relaxed)) / 65536.0;
+    }
+
+    // The render entry (game/carbon/hfr.cpp, main loop thread) notes each real picture's world steps; VdSwap takes
+    // them in order (the render thread, or the main loop's where the game renders on one). At most a few wait: the
+    // next render waits for the last one's playback (its VdSwap); older ones (a picture whose swap never came) go.
+    namespace
+    {
+        std::mutex s_renderStepsMutex;
+        struct RenderSteps
+        {
+            uint32_t steps;
+            int64_t ns;
+        };
+        std::deque<RenderSteps> s_renderSteps;
+        int64_t SteadyNowNs()
+        {
+            return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+    }
+
+    void NoteRenderSteps(uint32_t worldSteps)
+    {
+        std::lock_guard lock(s_renderStepsMutex);
+        s_renderSteps.push_back({ worldSteps, SteadyNowNs() });
+        while (s_renderSteps.size() > 4)
+            s_renderSteps.pop_front();
+    }
+
+    bool TakeRenderSteps(uint32_t& worldSteps)
+    {
+        std::lock_guard lock(s_renderStepsMutex);
+        const int64_t now = SteadyNowNs();
+        while (!s_renderSteps.empty() && now - s_renderSteps.front().ns > 500'000'000)
+            s_renderSteps.pop_front();
+        if (s_renderSteps.empty())
+            return false;
+        worldSteps = s_renderSteps.front().steps;
+        s_renderSteps.pop_front();
+        return true;
     }
 }
 

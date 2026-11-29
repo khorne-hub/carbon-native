@@ -103,6 +103,10 @@ namespace game
     {
         return double(s_clock.load(std::memory_order_relaxed)) / 65536.0;
     }
+
+    // (Most Wanted: not noted; its pictures are shown at their vblanks, as before.)
+    void NoteRenderSteps(uint32_t) {}
+    bool TakeRenderSteps(uint32_t&) { return false; }
 }
 
 // GameFrameTime, before `bl 0x823AFE20` at 0x823B0148 in the main loop: r3 is

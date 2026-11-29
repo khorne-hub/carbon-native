@@ -246,6 +246,11 @@ namespace video
         FloatFrame s_pendingFloat, s_betweenFloat;
         int64_t s_pendingVblank = 0;  // the guest vblank the frame followed
         float s_pendingShift = 0.0f;  // shown that much of a vblank early (game/hfr.h: a step's own picture drawn between)
+        // The world steps the pending picture shows (NoteSwapGameSteps; the game-time pace), and whether they are known.
+        uint32_t s_pendingSteps = 0;
+        bool s_pendingHasSteps = false;
+        // The command processor's note for the swap under way (its thread; NoteSwapGameSteps -> SubmitFrontImage).
+        std::atomic<uint64_t> s_swapSteps{ 0 };  // bit 32: known; low 32: the steps
         int64_t s_pendingTarget = 0;  // when to show it (game/hfr.h on a grid that isn't a multiple of 60 Hz; 0: the usual way)
         // An in-between picture (game/hfr.h: drawn between two world steps,
         // presented before the real picture of the later one) from the
@@ -768,6 +773,120 @@ namespace video
         int64_t NowNs()
         {
             return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+
+        // The game-time pace. Held at a multiple of 60 Hz (120 Hz, or a guest vblank of two refreshes at Frame Rate 30),
+        // a game picture was shown on the refresh its guest vblank gave it, while the world in it had run the steps the
+        // main loop gave its frame (game/whole_vblanks.h: whole vblanks from when the frame began, within kSlack of the
+        // vblanks). When the game doesn't hold its rate the two fall apart: on the Galaxy S25 Ultra at 120 (its GPU
+        // held at 222 MHz, the game ~47 a second) 45 of 54 pictures shown 33 ms after the last one brought one step of
+        // the world, and 16 of 97 shown 16.7 ms after it brought two: the scene went at half and at double speed in
+        // turns, around a car that stays put in the camera (TEMBLOR.md). So each game picture is shown as many steps
+        // after the last one as the world moved between them (its world steps: gpu/imports_video.cpp 'GSTP'), never
+        // sooner than its own vblank's refresh: one that comes later than its pace moves the pace on from it, and a pace
+        // a refresh or more past every picture's own refresh for 120 pictures comes a refresh sooner. Only pictures
+        // move; the game's speed is its own. NFSC_GAME_PACE=0: as before; alt:<s>: on and off in turns (measuring).
+        bool GamePaceOn()
+        {
+            static double alt = 0.0;
+            static const bool on = [] {
+                const char* v = std::getenv("NFSC_GAME_PACE");
+                if (v && std::strncmp(v, "alt:", 4) == 0)
+                {
+                    alt = std::max(2.0, std::atof(v + 4));
+                    return true;
+                }
+                return !(v && v[0] == '0');
+            }();
+            if (alt <= 0.0)
+                return on;
+            static const int64_t start = NowNs();
+            static int last = -1;
+            const bool now = int64_t(double(NowNs() - start) / (alt * 1e9)) % 2 == 0;
+            if (int(now) != last)
+            {
+                last = int(now);
+                fprintf(stderr, "[pace] game pictures on the game's time: %s (NFSC_GAME_PACE alt)\n", now ? "on" : "off");
+            }
+            return now;
+        }
+        struct GamePace
+        {
+            bool valid = false;
+            uint32_t steps = 0;   // the last paced picture's world steps...
+            int64_t at = 0;       // ... and its present time
+            int64_t spare = 0;    // the least a picture of this window was held past its own refresh (ns; -1: none yet)
+            uint32_t window = 0;
+            uint64_t pictures = 0, held = 0, late = 0, anew = 0, sooner = 0;
+            double heldMs = 0;
+            int64_t logAt = 0;
+        };
+        GamePace s_pace;  // main thread
+        // A game picture of `steps` world steps due at `at` (its vblank's refresh, VblankLock::PresentAt): when to present it.
+        int64_t PaceGamePicture(int64_t at, uint32_t steps)
+        {
+            GamePace& p = s_pace;
+            const double stepNs = GuestVblank().PeriodNs(), refresh = GuestVblank().RefreshNs();
+            const uint32_t d = steps - p.steps;
+            p.pictures++;
+            int64_t want = at;
+            if (!p.valid || d == 0 || d > 8 || at < p.at || at - p.at > 500'000'000 || !(stepNs > 0.0) || !(refresh > 0.0))
+            {
+                p.anew++;  // the first, a world that stood still or jumped, a gap: the pace starts here
+                p.valid = true;
+                p.spare = -1;
+                p.window = 0;
+            }
+            else
+            {
+                const int64_t paced = p.at + int64_t(std::llround(double(d) * stepNs));
+                // On `at`'s refresh grid (both are a little after a refresh).
+                want = at + int64_t(std::llround(std::round(double(paced - at) / refresh) * refresh));
+                if (want < at)
+                {
+                    p.late++;
+                    want = at;
+                }
+                else if (double(want - at) > 4.0 * stepNs)
+                {
+                    p.anew++;  // the world well ahead of the pictures (a load's first frames): from here
+                    want = at;
+                }
+                else if (want > at)
+                {
+                    p.held++;
+                    p.heldMs += double(want - at) / 1e6;
+                }
+                const int64_t spare = want - at;
+                p.spare = p.spare < 0 ? spare : std::min(p.spare, spare);
+                if (++p.window >= 120)
+                {
+                    if (double(p.spare) >= refresh - 100'000.0)
+                    {
+                        want -= int64_t(std::llround(refresh));
+                        p.sooner++;
+                    }
+                    p.window = 0;
+                    p.spare = -1;
+                }
+            }
+            p.steps = steps;
+            p.at = want;
+            const int64_t now = NowNs();
+            if (!p.logAt)
+                p.logAt = now;
+            else if (now - p.logAt >= 10'000'000'000)
+            {
+                fprintf(stderr, "[pace] %.0f s: %llu game pictures on the game's time: %llu held past their vblank's refresh (%.1f ms on "
+                                "average), %llu late for it (the pace moved on), %llu started it anew, %llu a refresh sooner\n",
+                    double(now - p.logAt) / 1e9, (unsigned long long)p.pictures, (unsigned long long)p.held,
+                    p.held ? p.heldMs / double(p.held) : 0.0, (unsigned long long)p.late, (unsigned long long)p.anew,
+                    (unsigned long long)p.sooner);
+                p.pictures = p.held = p.late = p.anew = p.sooner = 0;
+                p.heldMs = 0;
+                p.logAt = now;
+            }
+            return want;
         }
 #ifdef __ANDROID__
         // NFSC_LATE_SOONER=1 (or alt:<s>, on and off in turns): held at a multiple of 60 Hz (60 on a 120 Hz panel),
@@ -7021,6 +7140,8 @@ void main()
         int frameMade = 0;  // Android, frame generation: 1 a made picture (the game's picture follows), 2 the game's after it,
                             // 3 a fill picture (the pair's own made picture follows)
         int64_t frameFixedAt = 0;  // Android, frame generation: a queued made picture's present time
+        bool frameHasSteps = false;  // a game picture whose world steps are known (the game-time pace)...
+        uint32_t frameSteps = 0;     // ... and they (the world steps run since launch when it was rendered)
         VkImage fgQueuedKept = VK_NULL_HANDLE;  // ... and for the pair's own, the game's picture to follow it
         uint64_t tookSeq = 0;  // a game picture taken from the renderer now (its s_pendingSeq): NFSC_FRONT_WAIT's
         {
@@ -7103,6 +7224,9 @@ void main()
                 frameVblank = s_pendingVblank;
                 frameShift = s_pendingShift;
                 frameTarget = s_pendingTarget;
+                frameHasSteps = s_pendingHasSteps;
+                frameSteps = s_pendingSteps;
+                s_pendingHasSteps = false;
                 tookSeq = s_pendingSeq;
             }
         }
@@ -8193,6 +8317,19 @@ void main()
         // is free meanwhile.
         // (No hold of more than 100 ms: three vblanks are the most it gives.)
         int64_t at = frameVblank ? GuestVblank().PresentAt(frameVblank, frameBetween != 0.0f ? frameBetween : frameShift) : 0;
+        // The game-time pace (GamePaceOn): a game picture, or the made one in its place, as many steps after the last
+        // one as the world moved. `pacedShift`: how much later than its vblank's refresh (the lock judges it by that).
+        int64_t pacedShift = 0;
+        const bool paced = at > 0 && frameHasSteps && frameBetween == 0.0f && frameShift == 0.0f && (frameMade == 0 || frameMade == 1) &&
+            GuestVblank().HoldMultiple() >= 2 && GamePaceOn();
+        if (paced)
+        {
+            const int64_t when = PaceGamePicture(at, frameSteps);
+            pacedShift = when - at;
+            at = when;
+        }
+        else if (at > 0 && frameBetween == 0.0f && frameMade == 0)
+            s_pace.valid = false;  // (a game picture off the pace: the next starts it anew)
 #ifdef __ANDROID__
         // NFSC_LATE_SOONER (LateSooner): a held game frame a whole vblank or more after the last one shown, a refresh
         // sooner (the display's deadline below can still move it back).
@@ -8233,6 +8370,8 @@ void main()
         if (heldGame)
             s_heldLastAt = at;
 #endif
+        if (paced)
+            s_pace.at = at;  // (moved on for the display's deadline: the next picture's pace from where this one goes)
 #ifdef __ANDROID__
         // Frame generation at 60 (a 60 Hz display, where the lock gives no present time): the game's picture and a made
         // one where FrameGenDecide placed them, and the game's after a made one a refresh after it (below).
@@ -8380,7 +8519,7 @@ void main()
                 j.timed = true;
                 j.timingId = androidTime.presentID;
                 j.desired = androidTime.desiredPresentTime;
-                j.timing = { id, s_swapchainGeneration, 0, frameBetween != 0.0f || frameMade == 2 || frameMade == 3 ? 0 : frameVblank, ready,
+                j.timing = { id, s_swapchainGeneration, 0, frameBetween != 0.0f || frameMade == 2 || frameMade == 3 ? 0 : frameVblank + pacedShift, ready,
                     frameBetween, frameDesired, frameRefresh, uint8_t(frameMade) };
             }
             HandOverPresent(j);
@@ -8422,7 +8561,7 @@ void main()
         if (s_presentTiming && (present == VK_SUCCESS || present == VK_SUBOPTIMAL_KHR))
         {
             std::lock_guard lock(s_timingMutex);
-            s_timings.push_back({ id, s_swapchainGeneration, presented, frameBetween != 0.0f ? 0 : frameVblank, ready, frameBetween, frameDesired,
+            s_timings.push_back({ id, s_swapchainGeneration, presented, frameBetween != 0.0f ? 0 : frameVblank + pacedShift, ready, frameBetween, frameDesired,
                 frameRefresh });
             s_timingCv.notify_one();
         }
@@ -8433,7 +8572,7 @@ void main()
         {
             {
                 std::lock_guard lock(s_timingMutex);
-                s_timings.push_back({ id, s_swapchainGeneration, presented, frameBetween != 0.0f || frameMade == 2 || frameMade == 3 ? 0 : frameVblank,
+                s_timings.push_back({ id, s_swapchainGeneration, presented, frameBetween != 0.0f || frameMade == 2 || frameMade == 3 ? 0 : frameVblank + pacedShift,
                     ready, frameBetween, frameDesired, frameRefresh, uint8_t(frameMade) });
                 while (s_timings.size() > 64)  // never reported (a dropped buffer): forgotten
                     s_timings.pop_front();
@@ -8597,6 +8736,11 @@ void main()
         return true;
     }
 
+    void NoteSwapGameSteps(bool have, uint32_t steps)
+    {
+        s_swapSteps.store(have ? (uint64_t(1) << 32) | steps : 0, std::memory_order_release);
+    }
+
     void SubmitFrontImage(VkImage image, uint32_t width, uint32_t height, uint32_t aspectWidth, uint32_t aspectHeight, float between,
         float shift, int64_t target, VkImage hdrImage, VkImageView hdrView, uint32_t components)
     {
@@ -8640,6 +8784,9 @@ void main()
         s_pendingVblank = s_guestVblank.load(std::memory_order_relaxed);
         s_pendingShift = shift;
         s_pendingTarget = target;
+        const uint64_t steps = s_swapSteps.exchange(0, std::memory_order_acq_rel);
+        s_pendingHasSteps = (steps >> 32) & 1;
+        s_pendingSteps = uint32_t(steps);
         }
         (void)mySeq;
 #ifdef __ANDROID__

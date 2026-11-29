@@ -723,6 +723,9 @@ namespace
                 WaitPlayed(base, true);
             s_target.store(lastTarget, std::memory_order_relaxed);
         }
+        // The world steps this picture shows, for its swap (VdSwap takes them: the presenter's game-time pace).
+        if (renders)
+            game::NoteRenderSteps(hc::WorldSteps());
         s_inRealRender = true;
         original(ctx, base);
         s_inRealRender = false;

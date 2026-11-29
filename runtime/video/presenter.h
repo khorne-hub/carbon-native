@@ -48,6 +48,9 @@ namespace video
     void SubmitFrontImage(VkImage image, uint32_t width, uint32_t height, uint32_t aspectWidth = 0, uint32_t aspectHeight = 0,
         float between = 0.0f, float shift = 0.0f, int64_t target = 0, VkImage hdrImage = VK_NULL_HANDLE,
         VkImageView hdrView = VK_NULL_HANDLE, uint32_t components = 0);
+    // The command processor, before the swap's SubmitFrontImage (the same thread): the world steps the game's picture
+    // shows (gpu/imports_video.cpp VdSwap's 'GSTP'; `have` false: none known), for the game-time pace.
+    void NoteSwapGameSteps(bool have, uint32_t steps);
 
     // Any thread: the swapchain is HDR (EDR or HDR10), so a float picture
     // given to SubmitFrontImage is used.

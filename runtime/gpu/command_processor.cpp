@@ -1057,26 +1057,44 @@ namespace gpu
                 // step; a step drawn only between: 'HFRR' and its own picture's.
                 float between = 0.0f, shift = 0.0f;
                 int64_t target = 0;  // the refresh it is for, on a grid that isn't a multiple of 60 Hz
-                if (count >= 6)
+                // A real picture's world steps: 'GSTP' and their count first (VdSwap; the presenter's game-time pace).
+                uint32_t left = count - 4, gameSteps = 0;
+                bool haveSteps = false;
+                if (left >= 2)
                 {
-                    const uint32_t marker = r.Read(), bits = r.Read();
-                    float f = 0.0f;
-                    memcpy(&f, &bits, 4);
-                    if (marker == 0x48465242)
-                        between = f;
-                    else if (marker == 0x48465252 && f > 0.0f && f < 1.0f)
-                        shift = f - 1.0f;
-                    if (count >= 8)
+                    uint32_t marker = r.Read(), bits = r.Read();
+                    left -= 2;
+                    bool pair = true;
+                    if (marker == 0x47535450)
                     {
-                        const uint64_t hi = r.Read(), lo = r.Read();
-                        target = int64_t((hi << 32) | lo);
-                        r.Skip(count - 8);
+                        gameSteps = bits;
+                        haveSteps = true;
+                        pair = left >= 2;
+                        if (pair)
+                        {
+                            marker = r.Read();
+                            bits = r.Read();
+                            left -= 2;
+                        }
                     }
-                    else
-                        r.Skip(count - 6);
+                    if (pair)
+                    {
+                        float f = 0.0f;
+                        memcpy(&f, &bits, 4);
+                        if (marker == 0x48465242)
+                            between = f;
+                        else if (marker == 0x48465252 && f > 0.0f && f < 1.0f)
+                            shift = f - 1.0f;
+                        if (left >= 2)
+                        {
+                            const uint64_t hi = r.Read(), lo = r.Read();
+                            target = int64_t((hi << 32) | lo);
+                            left -= 2;
+                        }
+                    }
                 }
-                else
-                    r.Skip(count - 4);
+                r.Skip(left);
+                video::NoteSwapGameSteps(haveSteps, gameSteps);
                 // VdSwap wrote the front buffer's fetch constant into fetch slot 0.
                 // Presented from the GPU without waiting; frame dumps (and the
                 // headless case) take the CPU path, which needs the GPU idle

@@ -24,4 +24,11 @@ namespace game
     // (1/60 s each). It moves once a frame, at the frame's start, paused or
     // not; the game draws the frame after (the nitrous trails, game/light_trails.h).
     double FrameClockMs();
+
+    // The game's pictures on its own time (video/presenter.cpp, the game-time pace): the main loop notes the world
+    // steps run since launch as it renders a picture of the world (NoteRenderSteps), and VdSwap takes them, in the same
+    // order, for the swap that shows it (TakeRenderSteps; false: none waiting, a swap of no rendered frame, e.g. a
+    // movie's). The presenter then shows each picture as many steps' time after the last one as the world moved.
+    void NoteRenderSteps(uint32_t worldSteps);
+    bool TakeRenderSteps(uint32_t& worldSteps);
 }
