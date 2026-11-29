@@ -10,9 +10,12 @@ namespace game
     // Since launch, for the [perf] line: game frames (main loop iterations),
     // those whose world ran no step or two and more, and those given whole
     // vblanks of time.
+    // heldOne / extra (Carbon): frames whose guest vblanks and given steps disagree, the pairing behind a picture
+    // the display holds 33 ms showing one step and the next 16.7 ms showing two (the car "shaking": TEMBLOR.md):
+    // frames that saw 2+ vblanks and were given one, and frames that saw 0-1 and were given 2+.
     struct FrameTimeStats
     {
-        uint64_t frames, noStep, multiStep, snapped;
+        uint64_t frames, noStep, multiStep, snapped, heldOne = 0, extra = 0;
     };
     FrameTimeStats GetFrameTimeStats();
 

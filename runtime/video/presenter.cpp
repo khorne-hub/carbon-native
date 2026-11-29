@@ -6904,8 +6904,32 @@ void main()
                 if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED)
                     fprintf(stderr, "[video] window pixels %dx%d%s%s\n", e.window.data1, e.window.data2,
                         s_background.load(std::memory_order_acquire) ? " (app inactive: checked after the resume)" : "", GeometryNote().c_str());
+#elif defined(__ANDROID__)
+                // (A bug report: the surface the phone gave the game, as it changes: a split screen, a fold, a rotation.)
+                if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED)
+                    fprintf(stderr, "[video] window pixels %dx%d%s\n", e.window.data1, e.window.data2,
+                        s_background.load(std::memory_order_acquire) ? " (app inactive)" : "");
 #endif
             }
+#ifdef __ANDROID__
+            // Events a bug report needs and nothing else logs (rare: no frame pays for them).
+            if (e.type == SDL_EVENT_LOW_MEMORY)
+            {
+                long long availableKb = -1;
+                if (FILE* f = fopen("/proc/meminfo", "r"))
+                {
+                    char line[128];
+                    while (fgets(line, sizeof(line), f))
+                        if (sscanf(line, "MemAvailable: %lld kB", &availableKb) == 1)
+                            break;
+                    fclose(f);
+                }
+                fprintf(stderr, "[memory] Android says memory is low (%lld MB available)\n", availableKb / 1024);
+            }
+            else if (e.type == SDL_EVENT_AUDIO_DEVICE_ADDED || e.type == SDL_EVENT_AUDIO_DEVICE_REMOVED)
+                fprintf(stderr, "[audio] %s device %s (id %u)\n", e.adevice.recording ? "a recording" : "an output",
+                    e.type == SDL_EVENT_AUDIO_DEVICE_ADDED ? "added" : "removed", unsigned(e.adevice.which));
+#endif
             if (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED)
                 UpdateRefreshMultiple(SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(s_window)));
             if (e.type == SDL_EVENT_WINDOW_RESIZED)

@@ -13,6 +13,9 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace port
 {
@@ -388,6 +391,62 @@ namespace port
         return Prefs{}.fps;
     }
 
+    namespace
+    {
+        std::string PrefsText();  // (SavePrefs' file, below)
+        std::vector<std::pair<std::string, std::string>> s_loggedPrefs;  // key, value as the log last said them
+
+        // The options as the log tells them: all of them once (after the start read the file), then each change,
+        // before -> after, whenever they are saved (our menu's Save, the editor, a change applied once). A bug that
+        // starts "after I changed something" finds what and when. A touch profile's own name stays out of it.
+        void NotePrefs(const char* why)
+        {
+            std::vector<std::pair<std::string, std::string>> now;
+            std::istringstream in(PrefsText());
+            for (std::string line; std::getline(in, line);)
+                if (const size_t eq = line.find('='); !line.empty() && line[0] != '#' && eq != std::string::npos)
+                {
+                    std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+                    if (k == "profile" && v != "default" && !v.empty())
+                        v = "(a profile of the player's)";
+                    now.push_back({ std::move(k), std::move(v) });
+                }
+            std::string text;
+            auto flush = [&](const char* head) {
+                if (!text.empty())
+                    fprintf(stderr, "[port] %s: %s\n", head, text.c_str());
+                text.clear();
+            };
+            if (s_loggedPrefs.empty())
+            {
+                for (const auto& [k, v] : now)
+                {
+                    text += (text.empty() ? "" : " ") + k + "=" + v;
+                    if (text.size() > 700)
+                        flush("options");
+                }
+                flush("options");
+            }
+            else
+            {
+                for (const auto& [k, v] : now)
+                {
+                    auto it = std::find_if(s_loggedPrefs.begin(), s_loggedPrefs.end(), [&](const auto& e) { return e.first == k; });
+                    const std::string before = it == s_loggedPrefs.end() ? std::string("(none)") : it->second;
+                    if (before != v)
+                        text += (text.empty() ? "" : ", ") + k + " " + before + " -> " + v;
+                }
+                for (const auto& [k, v] : s_loggedPrefs)
+                    if (std::none_of(now.begin(), now.end(), [&](const auto& e) { return e.first == k; }))
+                        text += (text.empty() ? "" : ", ") + k + " " + v + " -> (none)";
+                if (!text.empty())
+                    text += std::string(" (") + why + ")";
+                flush("options changed");
+            }
+            s_loggedPrefs = std::move(now);
+        }
+    }
+
     void LoadPrefs()
     {
         s_loaded = true;
@@ -398,6 +457,7 @@ namespace port
             fprintf(stderr, "[port] no %s yet: defaults (language %s, the phone's)\n", File().string().c_str(),
                 s_prefs.lang == Lang::Es ? "es" : "en");
             s_prefs.pedalButtonsApplied = true;
+            NotePrefs("defaults");
             return;
         }
         Prefs& p = s_prefs;
@@ -498,6 +558,7 @@ namespace port
         }
         fprintf(stderr, "[port] %s: %d values\n", File().string().c_str(), n);
         s_fpsFile = p.fps;
+        NotePrefs("read again from the file");
         if (s_fpsEnv != -2)
         {
             p.fps = s_fpsEnv;
@@ -521,8 +582,10 @@ namespace port
         }
     }
 
-    bool SavePrefs()
+    namespace
     {
+        std::string PrefsText()
+        {
         const Prefs& p = s_prefs;
         std::ostringstream o;
         static const char* steer[] = { "wheel", "buttons", "slider", "tilt" };
@@ -552,17 +615,26 @@ namespace port
         for (int t = 0; t < kPadButtons; t++)
             if (p.padMap[t] != t)
                 o << "pad_" << t << "=" << int(p.padMap[t]) << "\n";
+        return o.str();
+        }
+    }
+
+    bool SavePrefs()
+    {
+        const std::string text = PrefsText();
         std::error_code ec;
         std::filesystem::create_directories(DataDir(), ec);
         const std::filesystem::path tmp = File().string() + ".tmp";
         {
             std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-            if (!(out << o.str()))
+            if (!(out << text))
                 return false;
         }
         std::filesystem::rename(tmp, File(), ec);
         if (ec)
             fprintf(stderr, "[port] saving %s: %s\n", File().string().c_str(), ec.message().c_str());
+        else
+            NotePrefs("saved");
         return !ec;
     }
 }

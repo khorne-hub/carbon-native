@@ -11,9 +11,11 @@
 // A/B in one run ("[adpf] alt: session on/off at frame N").
 #ifdef __ANDROID__
 #include "port_adpf.h"
+#include "port_jni.h"
 #include <gpu/command_processor.h>
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -158,6 +160,71 @@ namespace
         return tids;
     }
 
+    // Event lines from this thread's 2 s tick, for a bug report about heat, stutter or a closed game: no frame pays
+    // for them. The thermal status as it changes; the GPU's top clock the system allows now (kgsl devfreq max_freq,
+    // Adreno) and the CPU clusters' (cpufreq scaling_max_freq) when they move; the battery every 5 % or 2 C, and
+    // when it's plugged or unplugged (asked every 30 s); and, once, how Android says the app's last runs ended.
+    void NoteSystem(int tick)
+    {
+        static int status = -100;
+        if (const int now = s_status.load(std::memory_order_relaxed); now != status)
+        {
+            static const char* names[] = { "none", "light", "moderate", "severe", "critical", "emergency", "shutdown" };
+            if (status != -100 || now > 0)
+                fprintf(stderr, "[thermal] status %d -> %d (%s), headroom %.2f\n", status == -100 ? 0 : status, now,
+                    now >= 0 && now <= 6 ? names[now] : "unknown", double(s_headroom.load(std::memory_order_relaxed)));
+            status = now;
+        }
+        static uint64_t gpuCap = 0;
+        if (const uint64_t cap = ReadU64("/sys/class/kgsl/kgsl-3d0/devfreq/max_freq"); cap && cap != gpuCap)
+        {
+            fprintf(stderr, "[thermal] the GPU's top clock allowed now: %llu MHz (was %llu, the GPU's own top %llu)\n",
+                (unsigned long long)(cap / 1000000), (unsigned long long)(gpuCap / 1000000),
+                (unsigned long long)(port::adpf::GpuMaxHz() / 1000000));
+            gpuCap = cap;
+        }
+        static std::string cpuCaps;
+        std::string caps;
+        for (int policy = 0; policy < 16; policy++)
+        {
+            char path[96];
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpufreq/policy%d/scaling_max_freq", policy);
+            if (const uint64_t khz = ReadU64(path))
+            {
+                char part[48];
+                snprintf(part, sizeof(part), "%spolicy%d %.2f GHz", caps.empty() ? "" : ", ", policy, double(khz) / 1e6);
+                caps += part;
+            }
+        }
+        if (caps != cpuCaps)
+        {
+            fprintf(stderr, "[thermal] the CPU clusters' top clocks allowed%s: %s\n", cpuCaps.empty() ? "" : " now", caps.c_str());
+            cpuCaps = caps;
+        }
+        if (tick % 15 == 1)
+        {
+            static int lastLevel = -100, lastPlugged = -100;
+            static float lastTemp = -100.0f;
+            const port::jni::Battery b = port::jni::BatteryState();
+            if (b.level >= 0 && (std::abs(b.level - lastLevel) >= 5 || b.plugged != lastPlugged || std::abs(b.tempC - lastTemp) >= 2.0f))
+            {
+                fprintf(stderr, "[battery] %d %%, %s%s, %.1f C\n", b.level,
+                    b.plugged == 0 ? "on battery" : b.plugged == 1 ? "plugged in (AC)" : b.plugged == 2 ? "plugged in (USB)"
+                        : b.plugged == 4 ? "on a wireless charger" : "plugged in",
+                    b.status == 2 ? ", charging" : b.status == 5 ? ", full" : b.status == 4 ? ", not charging" : "", double(b.tempC));
+                lastLevel = b.level;
+                lastPlugged = b.plugged;
+                lastTemp = b.tempC;
+            }
+        }
+        if (tick == 1)
+        {
+            const std::string ends = port::jni::ExitHistory(5);
+            fprintf(stderr, "[exit] how Android says this app's last runs ended, newest first: %s\n",
+                ends.empty() ? "nothing kept (or Android 10 and older)" : ends.c_str());
+        }
+    }
+
     void Loop()
     {
         pthread_setname_np(pthread_self(), "nfsmw-adpf");
@@ -199,6 +266,7 @@ namespace
                 if (s_api.thermalStatus)
                     s_status.store(s_api.thermalStatus(s_thermal), std::memory_order_relaxed);
             }
+            NoteSystem(tick);
             if (!manager)
                 continue;
             std::string names;

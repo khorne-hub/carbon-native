@@ -1207,6 +1207,10 @@ namespace gpu
                     platform::thermal::State thermal = platform::thermal::Current();
                     std::string tailText = (thermal == platform::thermal::State::Unknown ? std::string()
                         : std::format(" | thermal {}", platform::thermal::Name(thermal))) + video::AutoFrameRatePerfText();
+                    // Game frames whose steps and guest vblanks disagreed (game/frame_time.h: the car "shaking").
+                    if (world.heldOne != lastWorld.heldOne || world.extra != lastWorld.extra)
+                        tailText += std::format(" | steps against vblanks: {} frames of 2+ vblanks given 1, {} of 0-1 given 2+",
+                            world.heldOne - lastWorld.heldOne, world.extra - lastWorld.extra);
                     // NFSMW_WATCH_SUBPAGES in use: its snapshots (write_watch.cpp).
                     // Pool-full evictions, whole-page fallbacks and guest pages
                     // marked for a GPU read are where it loses its gain (which,

@@ -7,6 +7,10 @@
 #include <jni.h>
 
 #include <SDL3/SDL_timer.h>
+#include <android/api-level.h>
+
+#include <ctime>
+#include <iterator>
 
 #include <algorithm>
 #include <cstdio>
@@ -163,6 +167,112 @@ namespace port::jni
         float c = -1.0f;
         WithActivity("batteryTemperature", "()F", [&](JNIEnv* env, jobject a, jmethodID m) { c = env->CallFloatMethod(a, m); });
         return c;
+    }
+
+    Battery BatteryState()
+    {
+        Battery out;
+        WithActivity("registerReceiver", "(Landroid/content/BroadcastReceiver;Landroid/content/IntentFilter;)Landroid/content/Intent;",
+            [&](JNIEnv* env, jobject a, jmethodID m) {
+                jclass filterClass = env->FindClass("android/content/IntentFilter");
+                if (!filterClass)
+                    return;
+                jmethodID make = env->GetMethodID(filterClass, "<init>", "(Ljava/lang/String;)V");
+                jstring action = env->NewStringUTF("android.intent.action.BATTERY_CHANGED");
+                jobject filter = make ? env->NewObject(filterClass, make, action) : nullptr;
+                jobject intent = filter ? env->CallObjectMethod(a, m, nullptr, filter) : nullptr;
+                if (intent && !env->ExceptionCheck())
+                {
+                    jclass intentClass = env->GetObjectClass(intent);
+                    jmethodID get = env->GetMethodID(intentClass, "getIntExtra", "(Ljava/lang/String;I)I");
+                    auto extra = [&](const char* name) {
+                        jstring key = env->NewStringUTF(name);
+                        const int v = get ? env->CallIntMethod(intent, get, key, jint(-1)) : -1;
+                        env->DeleteLocalRef(key);
+                        return v;
+                    };
+                    const int level = extra("level"), scale = extra("scale"), temp = extra("temperature");
+                    out.level = level >= 0 && scale > 0 ? level * 100 / scale : -1;
+                    out.plugged = extra("plugged");
+                    out.status = extra("status");
+                    out.tempC = temp > -1000 && temp != -1 ? float(temp) / 10.0f : -1.0f;
+                    env->DeleteLocalRef(intentClass);
+                }
+                if (env->ExceptionCheck())
+                    env->ExceptionClear();
+                if (intent)
+                    env->DeleteLocalRef(intent);
+                if (filter)
+                    env->DeleteLocalRef(filter);
+                env->DeleteLocalRef(action);
+                env->DeleteLocalRef(filterClass);
+            });
+        return out;
+    }
+
+    std::string ExitHistory(int max)
+    {
+        std::string out;
+        if (android_get_device_api_level() < 30)
+            return out;
+        WithActivity("getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;", [&](JNIEnv* env, jobject a, jmethodID m) {
+            jstring name = env->NewStringUTF("activity");
+            jobject am = env->CallObjectMethod(a, m, name);
+            env->DeleteLocalRef(name);
+            if (!am || env->ExceptionCheck())
+                return;
+            jclass amClass = env->GetObjectClass(am);
+            jmethodID history = env->GetMethodID(amClass, "getHistoricalProcessExitReasons", "(Ljava/lang/String;II)Ljava/util/List;");
+            jobject list = history ? env->CallObjectMethod(am, history, nullptr, jint(0), jint(max)) : nullptr;
+            if (list && !env->ExceptionCheck())
+            {
+                jclass listClass = env->GetObjectClass(list);
+                jmethodID size = env->GetMethodID(listClass, "size", "()I"), get = env->GetMethodID(listClass, "get", "(I)Ljava/lang/Object;");
+                const int n = size ? env->CallIntMethod(list, size) : 0;
+                static const char* reasons[] = { "unknown", "it ended itself", "a signal", "low memory (the system closed it)",
+                    "a Java crash", "a native crash", "not responding (ANR)", "it failed to start", "a permission changed",
+                    "too many resources", "the user (swiped away or stopped)", "the user stopped it", "something it needs died",
+                    "other", "frozen", "the app's state changed", "the app was updated" };
+                for (int i = 0; i < n && get; i++)
+                {
+                    jobject info = env->CallObjectMethod(list, get, jint(i));
+                    if (!info)
+                        continue;
+                    jclass infoClass = env->GetObjectClass(info);
+                    auto callInt = [&](const char* f) {
+                        jmethodID id = env->GetMethodID(infoClass, f, "()I");
+                        return id ? int(env->CallIntMethod(info, id)) : -1;
+                    };
+                    auto callLong = [&](const char* f) {
+                        jmethodID id = env->GetMethodID(infoClass, f, "()J");
+                        return id ? int64_t(env->CallLongMethod(info, id)) : int64_t(-1);
+                    };
+                    const int reason = callInt("getReason"), status = callInt("getStatus"), importance = callInt("getImportance");
+                    const int64_t when = callLong("getTimestamp"), pss = callLong("getPss"), rss = callLong("getRss");
+                    char stamp[32] = "?";
+                    const time_t t = time_t(when / 1000);
+                    struct tm local{};
+                    if (when > 0 && localtime_r(&t, &local))
+                        strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", &local);
+                    char line[256];
+                    snprintf(line, sizeof(line), "%s%s %s (status %d, %s, memory %lld MB PSS / %lld MB RSS)", out.empty() ? "" : "; ", stamp,
+                        reason >= 0 && reason < int(std::size(reasons)) ? reasons[reason] : "?", status,
+                        importance == 100 ? "in front" : importance <= 200 ? "visible" : importance <= 230 ? "perceptible" : "in the background",
+                        (long long)(pss / 1024), (long long)(rss / 1024));
+                    out += line;
+                    env->DeleteLocalRef(infoClass);
+                    env->DeleteLocalRef(info);
+                }
+                env->DeleteLocalRef(listClass);
+            }
+            if (env->ExceptionCheck())
+                env->ExceptionClear();
+            if (list)
+                env->DeleteLocalRef(list);
+            env->DeleteLocalRef(amClass);
+            env->DeleteLocalRef(am);
+        });
+        return out;
     }
 
     int64_t PresentationDeadlineNs()

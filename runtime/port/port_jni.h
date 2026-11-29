@@ -54,6 +54,19 @@ namespace port::jni
     float CurrentRefreshRate();
     // The battery's temperature in degrees C (Android's battery broadcast), or a negative value when unknown.
     float BatteryTemperature();
+    // The battery as Android's sticky broadcast tells it (the activity's registerReceiver(null, ...), as
+    // batteryTemperature does; no Java of ours): level 0-100 (-1: unknown), plugged (0: on battery, 1 AC, 2 USB,
+    // 4 wireless, 8 dock), status (2 charging, 3 discharging, 4 not charging, 5 full), temperature in C.
+    struct Battery
+    {
+        int level = -1, plugged = -1, status = -1;
+        float tempC = -1.0f;
+    };
+    Battery BatteryState();
+    // Android's record of how the app's last processes ended (ActivityManager.getHistoricalProcessExitReasons,
+    // Android 11 and later; "" before): "2026-11-28 21:19:06 the user (status 0, ...); ..." newest first, at most
+    // `max`. Reasons and numbers only: no description text (it can name other apps).
+    std::string ExitHistory(int max);
     // How long before a refresh a frame must be queued to be shown on it
     // (Display.getPresentationDeadlineNanos; 0 without the activity).
     int64_t PresentationDeadlineNs();

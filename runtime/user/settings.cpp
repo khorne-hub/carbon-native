@@ -1762,6 +1762,7 @@ namespace settings
                 values[i] = s_stored[i].load(std::memory_order_relaxed);
         }
         std::string error = WriteAtomically(path, Serialize(values));
+        std::vector<std::pair<size_t, double>> changed;  // what this save changed in the file: option, value before
         {
             std::lock_guard lock(s_mutex);
             if (!error.empty())
@@ -1769,6 +1770,9 @@ namespace settings
             else
             {
                 LastErrorText().clear();
+                for (size_t i = 0; i < kCount; i++)
+                    if (values[i] != s_baseline[i])
+                        changed.push_back({ i, s_baseline[i] });
                 std::copy(values.begin(), values.end(), s_baseline);
                 if (LoadedPath().empty())
                     LoadedPath() = path;
@@ -1782,6 +1786,14 @@ namespace settings
             return false;
         }
         fprintf(stderr, "[settings] saved %s\n", path.string().c_str());
+        // Each change, before -> after, and whether it waits for the next launch: a bug report that starts "after I
+        // changed a setting" finds which one and when.
+        for (const auto& [i, before] : changed)
+        {
+            const Option& o = kOptions[i];
+            fprintf(stderr, "[settings] changed %s.%s: %s -> %s%s\n", o.table, o.key, FormatValue(o.id, before).c_str(),
+                FormatValue(o.id, values[i]).c_str(), RestartPending(o.id) ? " (from the next launch)" : "");
+        }
         return true;
     }
 

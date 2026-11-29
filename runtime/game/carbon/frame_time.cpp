@@ -66,7 +66,7 @@ namespace
             fprintf(stderr, "[game] game time as measured (NFSMW_GAME_TIME=0)\n");
         return on;
     }();
-    std::atomic<uint64_t> s_frames{ 0 }, s_snapped{ 0 }, s_noStep{ 0 }, s_multiStep{ 0 };
+    std::atomic<uint64_t> s_frames{ 0 }, s_snapped{ 0 }, s_noStep{ 0 }, s_multiStep{ 0 }, s_heldOne{ 0 }, s_extra{ 0 };
     std::atomic<uint64_t> s_clock{ 0 };  // game time handed to the frames (ms, 16.16)
     // World steps run since launch (each frame's k): Smooth Motion's step
     // count (game/carbon/hfr.cpp; Most Wanted reads its stepper's).
@@ -115,7 +115,8 @@ namespace game
     FrameTimeStats GetFrameTimeStats()
     {
         return { s_frames.load(std::memory_order_relaxed), s_noStep.load(std::memory_order_relaxed),
-            s_multiStep.load(std::memory_order_relaxed), s_snapped.load(std::memory_order_relaxed) };
+            s_multiStep.load(std::memory_order_relaxed), s_snapped.load(std::memory_order_relaxed),
+            s_heldOne.load(std::memory_order_relaxed), s_extra.load(std::memory_order_relaxed) };
     }
 
     double FrameClockMs()
@@ -165,6 +166,10 @@ void GameFrameTime(PPCRegister& r3)
     if (shorts && divider == 2)
         s_whole.ahead = std::min(s_whole.ahead + 0.5 * double(shorts), game::WholeVblanks::kSlack);
     uint64_t given = s_whole.Give(measuredMs, vblanks, refreshMs * divider);
+    if (vblanks >= 2 && given == 1)
+        s_heldOne.fetch_add(1, std::memory_order_relaxed);  // (counted for the [perf] line: FrameTimeStats)
+    else if (vblanks <= 1 && given >= 2)
+        s_extra.fetch_add(1, std::memory_order_relaxed);
     if (!given)
         return;
     r3.u64 = uint32_t(std::llround(double(given * divider) * (1000.0 / 60.0) * 65536.0));

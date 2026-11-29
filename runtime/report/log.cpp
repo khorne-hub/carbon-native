@@ -16,8 +16,13 @@
 #include <cpu/guest_thread.h>
 #include <user/paths.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <ctime>
+#include <fstream>
+#include <set>
+#include <string>
+#include <vector>
 
 #include <fcntl.h>
 #ifndef _WIN32
@@ -588,6 +593,133 @@ namespace report
     {
         return s_logPath;
     }
+
+#ifdef __ANDROID__
+    namespace
+    {
+        // The app's part of a shared log (NfscActivity.shareFile): the newest session log's last 2 MB (this
+        // session's), builder.txt's last MB, java.txt, the newest crash and hang reports (4).
+        constexpr uint64_t kAppTail = 2ull << 20;
+        // Ours, so that the whole stays under Discord's 10 MB: this session's beginning up to the app's tail (the
+        // summary, the options, what changed: ~20 minutes at 120 fps), and the earlier sessions' beginnings and ends.
+        constexpr uint64_t kCurrentHead = 2560ull << 10;
+        constexpr uint64_t kBeforeHead = 256ull << 10, kBeforeTail = 1280ull << 10;
+        constexpr uint64_t kOtherHead = 128ull << 10, kOtherTail = 512ull << 10;
+
+        // The "[  612.3]" a line of the log starts with, at or after `at` (the next line's when `at` is inside one).
+        std::string StampAt(const std::string& text, size_t at)
+        {
+            if (at > 0 && at < text.size() && text[at - 1] != '\n')
+                at = text.find('\n', at) == std::string::npos ? text.size() : text.find('\n', at) + 1;
+            if (at >= text.size() || text[at] != '[')
+                return "?";
+            const size_t close = text.find(']', at);
+            return close == std::string::npos || close - at > 12 ? "?" : text.substr(at, close - at + 1);
+        }
+
+        std::string ReadRange(const std::filesystem::path& path, uint64_t from, uint64_t size)
+        {
+            std::ifstream in(path, std::ios::binary);
+            std::string text;
+            if (!in)
+                return text;
+            in.seekg(std::streamoff(from));
+            text.resize(size_t(size));
+            in.read(text.data(), std::streamsize(size));
+            text.resize(size_t(in.gcount()));
+            return text;
+        }
+
+        // `path` whole, or its first `head` bytes and its last `tail` (both at line ends) with a line between saying
+        // what was left out. tail 0: only the beginning, up to `end`.
+        void AppendParts(std::ofstream& out, const std::filesystem::path& path, uint64_t end, uint64_t head, uint64_t tail)
+        {
+            if (end <= head + tail)
+            {
+                out << ReadRange(path, 0, end);
+                return;
+            }
+            std::string first = ReadRange(path, 0, head);
+            if (const size_t nl = first.rfind('\n'); nl != std::string::npos)
+                first.resize(nl + 1);
+            std::string last = tail ? ReadRange(path, end - tail, tail) : std::string();
+            if (const size_t nl = last.find('\n'); nl != std::string::npos)
+                last.erase(0, nl + 1);
+            const uint64_t leftOut = end - first.size() - last.size();
+            out << first;
+            out << std::format("\n[export] ... {:.1f} MB of this log left out here (from {}{}) ...\n\n", double(leftOut) / 1048576.0,
+                StampAt(ReadRange(path, first.size(), 64), 0),
+                tail ? " to " + StampAt(last, 0) : std::string(" on: its last 2 MB come below, under \"==== " + path.filename().string() + " ====\""));
+            out << last;
+        }
+    }
+
+    std::filesystem::path ComposeShareFile()
+    {
+        if (s_logPath.empty())
+            return {};
+        const std::filesystem::path dir = LogDirectory();
+        std::error_code ec;
+        // The earlier sessions, newest first (their names are their start times), and the ones a crash or hang
+        // report names.
+        std::vector<std::string> sessions;
+        std::set<std::string> reported;
+        for (std::filesystem::directory_iterator it(dir, ec), stop; !ec && it != stop; it.increment(ec))
+        {
+            const std::string name = it->path().filename().string();
+            if (name.ends_with(".log") && it->path() != s_logPath)
+                sessions.push_back(name.substr(0, name.size() - 4));
+            else if ((name.starts_with("crash-") || name.starts_with("hang-")) && name.ends_with(".txt"))
+            {
+                std::string session = name.substr(name.find('-') + 1);
+                session.resize(session.size() - 4);
+                if (name.starts_with("hang-") && session.rfind('-') != std::string::npos)
+                    session.resize(session.rfind('-'));  // (hang-<session>-<n>.txt)
+                reported.insert(session);
+            }
+        }
+        std::sort(sessions.rbegin(), sessions.rend());
+        std::vector<std::string> before;  // the session before this one, and up to two more with a report
+        for (size_t i = 0; i < sessions.size(); i++)
+            if (i == 0 || (reported.count(sessions[i]) && before.size() < 3))
+                before.push_back(sessions[i]);
+
+        const std::filesystem::path path = dir / "share.txt";
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        if (!out)
+            return {};
+        const uint64_t size = std::filesystem::file_size(s_logPath, ec);
+        out << std::format("==== NFS Carbon (Android) log, shared {} at {:.0f} s into the session {} ====\n", detail::TimeStamp(),
+            SessionSeconds(), s_sessionName);
+        out << "In this file: this session's beginning (the phone, the game's code, the settings, what changed), the earlier "
+               "sessions below (the one before this, and any with a crash or hang report: each its beginning and its end); "
+               "then the app adds builder.txt, java.txt, the crash and hang reports and this session's last 2 MB.\n";
+        out << "Earlier sessions here: ";
+        for (size_t i = 0; i < before.size(); i++)
+            out << (i ? ", " : "") << before[i] << (reported.count(before[i]) ? " (with a report)" : "");
+        out << (before.empty() ? "none" : "") << "\n\n";
+        out << "==== " << s_logPath.filename().string() << " (this session: its beginning) ====\n";
+        if (size > kAppTail)
+            AppendParts(out, s_logPath, size - kAppTail, kCurrentHead, 0);
+        else
+            out << "[export] this session is short: the app puts all of it below, under \"==== " << s_logPath.filename().string() << " ====\"\n";
+        for (size_t i = 0; i < before.size(); i++)
+        {
+            const std::filesystem::path log = dir / (before[i] + ".log");
+            const uint64_t logSize = std::filesystem::file_size(log, ec);
+            if (ec)
+                continue;
+            out << "\n==== " << before[i] << ".log (" << (i == 0 ? "the session before this one" : "an earlier session") << ", "
+                << std::format("{:.1f} MB", double(logSize) / 1048576.0) << ") ====\n";
+            AppendParts(out, log, logSize, i == 0 ? kBeforeHead : kOtherHead, i == 0 ? kBeforeTail : kOtherTail);
+        }
+        out << "\n==== the end of our part ====\n";
+        out.close();
+        fprintf(stderr, "[log] shared: %s (%.1f MB: this session's beginning and %zu earlier session%s)\n", path.filename().string().c_str(),
+            double(std::filesystem::file_size(path, ec)) / 1048576.0, before.size(), before.size() == 1 ? "" : "s");
+        return path;
+    }
+#endif
 
     double SessionSeconds()
     {

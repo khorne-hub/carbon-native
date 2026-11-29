@@ -16,6 +16,7 @@
 #include <ui/ui.h>
 #include <video/gpu_driver.h>
 #include <video/presenter.h>
+#include <video/vblank_lock.h>
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
@@ -24,6 +25,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <format>
+#include <string>
 #include <string_view>
 
 // The version of the APK's side this code goes with: the APK checks it when the code is imported
@@ -146,6 +149,18 @@ namespace port
     // the clocks: they are stopped again here.
     // The editor's game-HUD layer lets it run a moment after a part moved (touch::HudPreviewRuns), its sound still
     // paused and nothing logged: the game draws its HUD where the part now goes.
+    // The vblank's lock as our screens open and close: how long from a vblank to its picture on screen, and the
+    // refresh new frames wait for. In a log of the car "shaking" (TEMBLOR.md) that latency rose with each visit to
+    // our menu (15 -> 24 -> 40-49 ms) and came back only with a suspension; noted at each opening and closing.
+    static std::string VblankNote()
+    {
+        const video::VblankLock::Status s = video::GuestVblank().GetStatus();
+        if (!s.locked)
+            return "the vblank free-running";
+        return std::format("vblank to screen {:.1f} ms (median), new frames on the refresh {} after their vblank's, "
+            "{} moves of that refresh so far", s.latencyNs / 1e6, s.display.multiple + s.extra, s.extraChanges);
+    }
+
     void FreezeUnderOurScreens()
     {
         const bool screen = !s_menuInModal && (ui::SettingsOpen() || touch::Editing());
@@ -158,7 +173,8 @@ namespace port
             {
                 apu::SuspendOutput();
                 if (!s_frozen)
-                    fprintf(stderr, "[port] the game frozen under our %s\n", touch::Editing() ? "controls' editor" : "settings");
+                    fprintf(stderr, "[port] the game frozen under our %s (%s)\n", touch::Editing() ? "controls' editor" : "settings",
+                        VblankNote().c_str());
                 s_frozen = true;
                 previewing = false;
             }
@@ -179,7 +195,7 @@ namespace port
                 guesttime::Resume();
             }
             apu::ResumeOutput();
-            fprintf(stderr, "[port] the game goes on\n");
+            fprintf(stderr, "[port] the game goes on (%s)\n", VblankNote().c_str());
         }
     }
 

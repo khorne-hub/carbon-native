@@ -24,6 +24,12 @@
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
+#ifdef __ANDROID__
+#include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
+#include <sys/system_properties.h>
+#endif
 
 #ifndef _WIN32
 extern char** environ;
@@ -59,6 +65,16 @@ namespace report
             size_t start = s.find_first_not_of(" \t");
             return start == std::string::npos ? std::string() : s.substr(start);
         }
+
+#ifdef __ANDROID__
+        // An Android system property ("" when unset).
+        std::string Prop(const char* name)
+        {
+            char value[PROP_VALUE_MAX] = "";
+            __system_property_get(name, value);
+            return Trim(value);
+        }
+#endif
 
         // KEY=value or KEY="value" from an os-release file.
         std::string OsReleaseValue(const std::string& text, const char* key)
@@ -252,7 +268,15 @@ namespace report
         {
             struct utsname u{};
             uname(&u);
-            std::string kernel = std::format("{} {} {}", u.sysname, u.release, u.machine);
+            // As strings up to their NUL: std::format takes a char array whole, NULs and all, and the NUL after
+            // "Linux" ended the summary there in the log (fputs) and the crash reports (nfsc-registro, 2026-11-28).
+            std::string kernel = std::format("{} {} {}", std::string_view(u.sysname), std::string_view(u.release), std::string_view(u.machine));
+#ifdef __ANDROID__
+            // The phone's Android, from its build properties (no serials, no account: the release, the API level,
+            // the security patch and the firmware's build name, the same for every phone of that model and update).
+            return std::format("Android {} (API {}, security patch {}, build {}), {}", Prop("ro.build.version.release"),
+                Prop("ro.build.version.sdk"), Prop("ro.build.version.security_patch"), Prop("ro.build.display.id"), kernel);
+#endif
 #if defined(__APPLE__) && TARGET_OS_IOS
             return std::format("{} {} ({}), {}", Sysctl("hw.machine").starts_with("iPad") ? "iPadOS" : "iOS",
                 Sysctl("kern.osproductversion"), Sysctl("kern.osversion"), kernel);
@@ -272,6 +296,18 @@ namespace report
 
         std::string MachineText()
         {
+#ifdef __ANDROID__
+            // The model and its chip (SoC) as Android names them: "samsung SM-S938U1 (pa3q), SoC Qualcomm SM8750 (sun)".
+            {
+            std::string text = Prop("ro.product.manufacturer") + " " + Prop("ro.product.model") + " (" + Prop("ro.product.device") + ")";
+            std::string soc = Trim(Prop("ro.soc.manufacturer") + " " + Prop("ro.soc.model"));
+            std::string board = Prop("ro.board.platform");
+            if (board.empty())
+                board = Prop("ro.hardware");
+            text += ", SoC " + (soc.empty() ? std::string("?") : soc) + (board.empty() ? "" : " (" + board + ")");
+            return text;
+            }
+#endif
 #if defined(__APPLE__) && TARGET_OS_IOS
             return Sysctl("hw.machine");  // e.g. iPad14,6 (hw.model is the board name)
 #elif defined(__APPLE__)
@@ -320,6 +356,21 @@ namespace report
                 else if (key == "core id")
                     cores.insert({ physical, value });
             }
+#ifdef __ANDROID__
+            // ARM's /proc/cpuinfo names no model: the clusters and their top clocks say which chip it is.
+            std::string clusters;
+            for (int policy = 0; policy < 16; policy++)
+            {
+                const std::string dir = std::format("/sys/devices/system/cpu/cpufreq/policy{}/", policy);
+                const std::string cpus = Trim(ReadFile((dir + "related_cpus").c_str(), 256));
+                const std::string top = Trim(ReadFile((dir + "cpuinfo_max_freq").c_str(), 64));
+                if (cpus.empty() || top.empty())
+                    continue;
+                clusters += std::format("{}cpus {} up to {:.2f} GHz", clusters.empty() ? "" : ", ", cpus, std::atof(top.c_str()) / 1e6);
+            }
+            if (!clusters.empty())
+                return std::format("{} cores ({})", logical, clusters);
+#endif
             if (cores.empty())
                 return std::format("{}, {} threads", model.empty() ? "unknown CPU" : model, logical);
             return std::format("{}, {} cores / {} threads", model.empty() ? "unknown CPU" : model, cores.size(), logical);
@@ -397,7 +448,7 @@ namespace report
             }
 #else
             for (char** e = environ; e && *e; e++)
-                if (strncmp(*e, "NFSMW_", 6) == 0)
+                if (strncmp(*e, "NFSMW_", 6) == 0 || strncmp(*e, "NFSC_", 5) == 0)  // (NFSC_: the Android port's own)
                     vars.push_back(*e);
 #endif
             std::sort(vars.begin(), vars.end());
@@ -428,6 +479,63 @@ namespace report
         }
     }
 
+#ifdef __ANDROID__
+    namespace
+    {
+        // This library's GNU build id (its .note.gnu.build-id: the same id as the unstripped copy whose symbols name
+        // a crash report's frames) and the kit it was built from on the phone (files/libspeedbreaker.id, the
+        // builder's: "<kit id> <default.xex SHA-256>").
+        std::string LibraryText()
+        {
+            Dl_info self{};
+            if (!dladdr(reinterpret_cast<const void*>(&LibraryText), &self) || !self.dli_fbase)
+                return "?";
+            struct Found
+            {
+                const void* base;
+                std::string id;
+            } found{ self.dli_fbase, {} };
+            dl_iterate_phdr([](dl_phdr_info* info, size_t, void* data) -> int {
+                Found& f = *static_cast<Found*>(data);
+                for (int i = 0; i < info->dlpi_phnum; i++)
+                {
+                    const ElfW(Phdr)& ph = info->dlpi_phdr[i];
+                    if (ph.p_type != PT_LOAD || ph.p_offset != 0 || reinterpret_cast<const void*>(info->dlpi_addr + ph.p_vaddr) != f.base)
+                        continue;
+                    for (int j = 0; j < info->dlpi_phnum; j++)
+                    {
+                        const ElfW(Phdr)& note = info->dlpi_phdr[j];
+                        if (note.p_type != PT_NOTE)
+                            continue;
+                        const uint8_t* at = reinterpret_cast<const uint8_t*>(info->dlpi_addr + note.p_vaddr);
+                        const uint8_t* end = at + note.p_memsz;
+                        while (at + sizeof(ElfW(Nhdr)) <= end)
+                        {
+                            const auto* n = reinterpret_cast<const ElfW(Nhdr)*>(at);
+                            const uint8_t* name = at + sizeof(ElfW(Nhdr));
+                            const uint8_t* desc = name + ((n->n_namesz + 3) & ~3u);
+                            if (n->n_type == NT_GNU_BUILD_ID && n->n_namesz == 4 && memcmp(name, "GNU", 4) == 0 && desc + n->n_descsz <= end)
+                                for (uint32_t k = 0; k < n->n_descsz; k++)
+                                    f.id += std::format("{:02x}", desc[k]);
+                            at = desc + ((n->n_descsz + 3) & ~3u);
+                        }
+                    }
+                    return 1;
+                }
+                return 0;
+            }, &found);
+            std::string file = self.dli_fname ? self.dli_fname : "?";
+            if (size_t slash = file.rfind('/'); slash != std::string::npos)
+                file = file.substr(slash + 1);
+            std::string text = std::format("{}, build id {}", file, found.id.empty() ? "?" : found.id);
+            const char* home = std::getenv("HOME");
+            std::string built = home ? Trim(ReadFile((std::string(home) + "/libspeedbreaker.id").c_str(), 512)) : std::string();
+            text += built.empty() ? ", not built on this phone" : ", built on this phone from kit " + built.substr(0, built.find(' '));
+            return text;
+        }
+    }
+#endif
+
     void SetSystemItem(const char* key, std::string value)
     {
         std::lock_guard lock(s_mutex);
@@ -449,6 +557,9 @@ namespace report
             text += "Machine: " + machine + "\n";
         text += "CPU: " + CpuText() + "\n";
         text += "RAM: " + MemoryText() + "\n";
+#ifdef __ANDROID__
+        text += "Library: " + LibraryText() + "\n";
+#endif
 #ifdef _WIN32
         text += "Power: " + PowerText() + "\n";
 #endif

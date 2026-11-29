@@ -1976,7 +1976,13 @@ namespace port
                       "without it, it can't be looked into). It carries nothing of the game and no data of yours.")))
             {
                 report::FlushLog();
-                const std::string log = LatestLog();
+                // Our part (report::ComposeShareFile: this session's beginning, the earlier sessions a bug may be in),
+                // then the app's; without a session log, the newest log as before.
+                std::string log = report::ComposeShareFile().string();
+                if (log.empty())
+                    log = LatestLog();
+                else
+                    report::FlushLog();  // (its "[log] shared" line in the app's copy of this session's end)
                 if (!log.empty())
                     jni::ShareFile(log, "text/plain");
             }

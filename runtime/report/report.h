@@ -69,6 +69,11 @@ namespace report
     // Waits (a quarter of a second at most) until what was written to
     // stderr so far has been copied out. Async-signal-safe.
     void FlushLog();
+#ifdef __ANDROID__
+    // Android: the file Settings > System > Share the log hands the app (log.cpp says what it holds; the app adds
+    // builder.txt, java.txt, the crash and hang reports and this session's end). Empty: no session log.
+    std::filesystem::path ComposeShareFile();
+#endif
 
     // --- Build identity (build_info.cpp) ---
 
