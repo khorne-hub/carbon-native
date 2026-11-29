@@ -8352,7 +8352,7 @@ void main()
         // The game-time pace (GamePaceOn): a game picture, or the made one in its place, as many steps after the last
         // one as the world moved. `pacedShift`: how much later than its vblank's refresh (the lock judges it by that).
         int64_t pacedShift = 0;
-        bool paced = at > 0 && frameHasSteps && frameBetween == 0.0f && frameShift == 0.0f && (frameMade == 0 || frameMade == 1) &&
+        const bool paced = at > 0 && frameHasSteps && frameBetween == 0.0f && frameShift == 0.0f && (frameMade == 0 || frameMade == 1) &&
             GuestVblank().HoldMultiple() >= 2 && GamePaceOn();
         if (paced)
         {
@@ -8360,29 +8360,6 @@ void main()
             pacedShift = when - at;
             at = when;
         }
-#if defined(__ANDROID__) && defined(SB_GAME_CARBON)
-        // At 60 on a 60 Hz display (nothing held: PresentAt gives 0), a game picture's own refresh is the first one the
-        // compositor can still show it on, presented now (the display's deadline, as below); the pace holds it from
-        // there (its desired present time), and one on its pace goes as before. Not with frame generation at 60 (its
-        // made pictures are timed by FrameGenDecide).
-        else if (at == 0 && frameVblank && frameHasSteps && frameBetween == 0.0f && frameShift == 0.0f && frameMade == 0 && s_androidTiming &&
-            GuestVblank().Locked() && GuestVblank().HoldMultiple() == 1 && GuestVblankDivider() == 1 && !FrameGen60Now() && GamePaceOn())
-        {
-            const double refresh = GuestVblank().RefreshNs();
-            const int64_t deadline = s_androidDeadlineNs > 0 ? s_androidDeadlineNs : int64_t(refresh) + 1'000'000;
-            if (const int64_t first = GuestVblank().RefreshAtOrAfter(ready + deadline); first > 0 && refresh > 0.0)
-            {
-                const int64_t own = first - int64_t(std::llround(refresh)) + VblankLock::kHoldAfterRefreshNs;
-                const int64_t when = PaceGamePicture(own, frameSteps);
-                paced = true;
-                if (when > own)
-                {
-                    pacedShift = when - own;
-                    at = when;
-                }
-            }
-        }
-#endif
         else if (at > 0 && frameBetween == 0.0f && frameMade == 0)
             s_pace.valid = false;  // (a game picture off the pace: the next starts it anew)
 #ifdef __ANDROID__
@@ -8425,7 +8402,7 @@ void main()
         if (heldGame)
             s_heldLastAt = at;
 #endif
-        if (paced && at > 0)
+        if (paced)
             s_pace.at = at;  // (moved on for the display's deadline: the next picture's pace from where this one goes)
 #ifdef __ANDROID__
         // Frame generation at 60 (a 60 Hz display, where the lock gives no present time): the game's picture and a made
