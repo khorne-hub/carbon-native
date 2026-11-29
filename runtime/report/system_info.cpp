@@ -29,6 +29,9 @@
 #include <elf.h>
 #include <link.h>
 #include <sys/system_properties.h>
+#ifndef NT_GNU_BUILD_ID
+#define NT_GNU_BUILD_ID 3
+#endif
 #endif
 
 #ifndef _WIN32
