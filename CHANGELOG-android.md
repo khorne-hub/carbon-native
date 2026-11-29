@@ -33,6 +33,8 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
   step, always. Nothing changes how many by itself, so the frame rate doesn't swing. With Generated the scene is never
   drawn twice: where none can be generated (menus, the pause, movies) you see the game's own. At 60, frame generation
   fills every refresh the game misses. If the phone gets hot, lower the FPS or the graphics.
+- With Generated, each generated picture goes right between two of the game's and nothing holds them back: the game
+  runs at what the GPU gives and the picture reaches the screen in about 16 ms (it was held at 40 a second with 49 ms).
 - **3D resolution racing** from 25 % to 100 %, with the HUD and the text sharp; bicubic, linear, sharp-pixel or FSR 1
   scaling.
 - **Low-end mode** (Auto, On, Off), and the game's own detail (world detail, car reflections, road reflection, motion
@@ -188,6 +190,8 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
   por paso, siempre. Nada cambia la cantidad solo, así los FPS no oscilan. Con Generados la escena nunca se dibuja dos
   veces: donde no se puede generar (menús, pausa, películas) se ven los cuadros del juego. A 60, la generación rellena
   cada refresco que el juego pierde. Si el teléfono se calienta, bajá los FPS o los gráficos.
+- Con Generados, cada cuadro generado va justo entre dos del juego y nada los retiene: el juego va a lo que da la GPU
+  y el cuadro llega a la pantalla en unos 16 ms (antes quedaba trabado en 40 por segundo con 49 ms).
 - **Resolución 3D en carrera** del 25 % al 100 %, con el HUD y los textos nítidos; escalado bicúbico, lineal, de píxeles
   nítidos o FSR 1.
 - **Modo gama baja** (Auto, Sí, No), y el detalle propio del juego (detalle del mundo, reflejos de los autos, reflejo
