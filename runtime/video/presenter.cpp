@@ -798,13 +798,34 @@ namespace video
         bool FgAt120Plain()
         {
             static const bool on = [] { const char* v = std::getenv("NFSC_FG120_PLAIN"); return !(v && v[0] == '0'); }();
-            // At 30 on a 60 Hz display (a made picture between each two of the game's) the same: NFSC_FG30_PLAIN=0 keeps
-            // the pace and the hold there (measuring; the Moto g06 with final15: 49-65 ms from vblank to screen with it).
-            static const bool at30 = [] { const char* v = std::getenv("NFSC_FG30_PLAIN"); return !(v && v[0] == '0'); }();
+            // At 30 on a 60 Hz display (a made picture between each two of the game's) the pace and the hold stay: off
+            // them there (733f70a) the Anbernic showed 1.69 made pictures for each of the game's, 32 ms from vblank to
+            // screen, against 2.00 on the pace. NFSC_FG30_PLAIN=1|alt:<s> (measuring): off them, for the start or in turns.
+            static double alt30 = 0.0;
+            static const bool at30 = [] {
+                const char* v = std::getenv("NFSC_FG30_PLAIN");
+                if (v && std::strncmp(v, "alt:", 4) == 0)
+                {
+                    alt30 = std::max(2.0, std::atof(v + 4));
+                    return true;
+                }
+                return v && v[0] == '1';
+            }();
             if (NowNs() >= s_fgMakingUntil.load(std::memory_order_relaxed) || !FrameGenChosen())
                 return false;
             if (GuestVblankDivider() == 2)
-                return at30 && GuestVblank().HoldMultiple() == 2;
+            {
+                bool plain30 = at30;
+                if (alt30 > 0.0)
+                {
+                    static const int64_t start = NowNs();
+                    static int last = -1;
+                    plain30 = int64_t(double(NowNs() - start) / (alt30 * 1e9)) % 2 == 0;
+                    if (int(plain30) != last)
+                        fprintf(stderr, "[framegen] at 30: %s (NFSC_FG30_PLAIN alt)\n", plain30 ? "plain" : "on the pace and the hold"), last = int(plain30);
+                }
+                return plain30 && GuestVblank().HoldMultiple() == 2;
+            }
             return on && GuestVblankDivider() == 1 && GuestVblank().HoldMultiple() >= 2 && GuestVblank().RefreshNs() < 10'500'000.0;
         }
 #endif
