@@ -798,8 +798,14 @@ namespace video
         bool FgAt120Plain()
         {
             static const bool on = [] { const char* v = std::getenv("NFSC_FG120_PLAIN"); return !(v && v[0] == '0'); }();
-            return on && NowNs() < s_fgMakingUntil.load(std::memory_order_relaxed) && GuestVblankDivider() == 1 &&
-                GuestVblank().HoldMultiple() >= 2 && GuestVblank().RefreshNs() < 10'500'000.0 && FrameGenChosen();
+            // At 30 on a 60 Hz display (a made picture between each two of the game's) the same: NFSC_FG30_PLAIN=0 keeps
+            // the pace and the hold there (measuring; the Moto g06 with final15: 49-65 ms from vblank to screen with it).
+            static const bool at30 = [] { const char* v = std::getenv("NFSC_FG30_PLAIN"); return !(v && v[0] == '0'); }();
+            if (NowNs() >= s_fgMakingUntil.load(std::memory_order_relaxed) || !FrameGenChosen())
+                return false;
+            if (GuestVblankDivider() == 2)
+                return at30 && GuestVblank().HoldMultiple() == 2;
+            return on && GuestVblankDivider() == 1 && GuestVblank().HoldMultiple() >= 2 && GuestVblank().RefreshNs() < 10'500'000.0;
         }
 #endif
         bool GamePaceOn()
