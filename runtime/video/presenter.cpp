@@ -634,6 +634,7 @@ namespace video
             int64_t target = 0;   // off Apple's systems: the refresh a Smooth Motion picture is for (0: none)
             uint8_t made = 0;     // Android: 1 a made picture (video/frame_gen.h), 2 the game's picture after it
             int64_t steps = -1;   // a game picture: the world steps it shows (the game-time pace; -1: not known)
+            int64_t paced = -1;   // ... how much later than its vblank's refresh the pace put it (ns; -1: off the pace)
         };
         // Never destroyed: the waiter is detached and blocks on them, and
         // glibc's pthread_cond_destroy waits for blocked waiters, so an exit
@@ -1288,9 +1289,9 @@ namespace video
             }
             const RefreshEstimate& display = refresh.Estimate();
             if (s_timingLog)
-                fprintf(s_timingLog, "%llu,%lld,%lld,%lld,%d,%d,%.1f,%lld,%.0f,%lld,%d,%.3f,%lld,%d,%lld\n", (unsigned long long)t.id, (long long)t.vblank,
+                fprintf(s_timingLog, "%llu,%lld,%lld,%lld,%d,%d,%.1f,%lld,%.0f,%lld,%d,%.3f,%lld,%d,%lld,%lld\n", (unsigned long long)t.id, (long long)t.vblank,
                     (long long)t.presented, (long long)onScreen, timed, display.valid, display.periodNs, (long long)display.gridNs,
-                    display.rmsNs, (long long)t.ready, display.multiple, t.between, (long long)t.desired, int(t.made), (long long)t.steps);
+                    display.rmsNs, (long long)t.ready, display.multiple, t.between, (long long)t.desired, int(t.made), (long long)t.steps, (long long)t.paced);
 #if defined(__APPLE__) && !TARGET_OS_IOS
             if (s_pastTiming)
                 ReadDriverReports(t);
@@ -5440,7 +5441,7 @@ void main()
             if (const char* path = std::getenv("NFSMW_VBLANK_LOG"))
                 if ((s_timingLog = fopen(path, "w")))
                 {
-                    fprintf(s_timingLog, "id,vblank,presented,on_screen,timed,fit_valid,period_ns,grid_ns,rms_ns,ready,multiple,between,desired,made,steps\n");
+                    fprintf(s_timingLog, "id,vblank,presented,on_screen,timed,fit_valid,period_ns,grid_ns,rms_ns,ready,multiple,between,desired,made,steps,paced\n");
 #if defined(__APPLE__) && !TARGET_OS_IOS
                     if (s_pastTiming && (s_actualLog = fopen((std::string(path) + ".actual.csv").c_str(), "w")))
                         fprintf(s_actualLog, "# steady_ns %lld uptime_raw_ns %llu\nid,actual_ns\n", (long long)NowNs(),
@@ -8523,6 +8524,7 @@ void main()
                 j.timing = { id, s_swapchainGeneration, 0, frameBetween != 0.0f || frameMade == 2 || frameMade == 3 ? 0 : frameVblank + pacedShift, ready,
                     frameBetween, frameDesired, frameRefresh, uint8_t(frameMade) };
                 j.timing.steps = frameHasSteps ? int64_t(frameSteps) : -1;
+                j.timing.paced = paced ? pacedShift : -1;
             }
             HandOverPresent(j);
             f.presentSeq = j.seq;
@@ -8577,6 +8579,7 @@ void main()
                 s_timings.push_back({ id, s_swapchainGeneration, presented, frameBetween != 0.0f || frameMade == 2 || frameMade == 3 ? 0 : frameVblank + pacedShift,
                     ready, frameBetween, frameDesired, frameRefresh, uint8_t(frameMade) });
                 s_timings.back().steps = frameHasSteps ? int64_t(frameSteps) : -1;
+                s_timings.back().paced = paced ? pacedShift : -1;
                 while (s_timings.size() > 64)  // never reported (a dropped buffer): forgotten
                     s_timings.pop_front();
             }
