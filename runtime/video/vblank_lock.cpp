@@ -75,25 +75,35 @@ namespace video
         m_count = 0;
         m_lastOnScreen = 0;
         m_chaseSumNs = 0;
-        // AdaptHold over, at the refresh right after the vblank's (as a new lock): the frames that came late around the
-        // gap (our screens over the game, the app in the background) had moved new frames a refresh later each time, and
-        // a GPU that never has a refresh to spare didn't bring them back (the Galaxy S25 Ultra at 120, the owner's log:
-        // vblank to screen 15 -> 24 -> 40-49 ms after our settings were opened, back only with a suspension, which
-        // relocks). It moves them later again after 2 s if frames still miss theirs. NFSC_HOLD_RESUME=0 (measuring):
-        // kept as it was.
-        static const bool over = [] { const char* v = std::getenv("NFSC_HOLD_RESUME"); return !(v && v[0] == '0'); }();
-        if (!over)
+        // The hold as it was before the gap, and the frames of the return left out of AdaptHold (kSettleFrames): those
+        // came late and had moved new frames a refresh later each time (the owner's Galaxy at 120: 15 -> 24 -> 40-49 ms
+        // from vblank to screen after our settings), while starting the hold over at the refresh right after the vblank's
+        // made frame generation at 30 judder for 15-30 s until it grew back (QA of final17, the Anbernic). It still
+        // moves later after 2 s if frames miss theirs, and earlier when they come in time. NFSC_HOLD_RESUME=1
+        // (measuring): over at the refresh right after the vblank's (or the floor) as in final17; =0: kept, every frame
+        // counted.
+        static const int mode = [] { const char* v = std::getenv("NFSC_HOLD_RESUME"); return v ? std::atoi(v) : 2; }();
+        if (mode == 0)
             return;
+        m_earlyRun = m_earlyLate = 0;
+        m_sinceExtra = 0;
+        m_settle = kSettleFrames;
+        std::fill(m_missed, m_missed + kHistory, false);
+        if (mode != 1)
+        {
+            if (m_extra < FirstExtra())
+            {
+                m_extra = FirstExtra();
+                m_extraChanges++;
+            }
+            return;
+        }
         const int32_t first = FirstExtra();
         if (m_extra != first)
             m_extraChanges++;
         m_extra = first;
         m_earlierBackoff = 0;
         m_lastEarlier = false;
-        m_sinceExtra = 0;
-        m_earlyRun = m_earlyLate = 0;
-        m_settle = kSettleFrames;
-        std::fill(m_missed, m_missed + kHistory, false);
     }
 
     void VblankLock::SetHold(bool on)
