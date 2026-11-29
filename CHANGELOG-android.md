@@ -29,12 +29,13 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
   picture between each two of the game's 60 steps; 90 and 120 never drop to 60 by themselves.
 - **In-between pictures** at 120: **Generated** (the default) builds each one from the two around it, following the
   motion, for about 1-1.5 ms of GPU instead of almost a whole picture. **Redrawn** is sharper.
-- Generated doubles the game's pictures: one generated for each of its own, always (and at 30 too). Redrawn: one a
-  step, always. Nothing changes how many by itself, so the frame rate doesn't swing. With Generated the scene is never
-  drawn twice: where none can be generated (menus, the pause, movies) you see the game's own. At 60, frame generation
-  fills every refresh the game misses. If the phone gets hot, lower the FPS or the graphics.
-- With Generated, each generated picture goes right between two of the game's and nothing holds them back: the game
-  runs at what the GPU gives and the picture reaches the screen in about 16 ms (it was held at 40 a second with 49 ms).
+- Generated doubles the game's pictures: one generated for each of its own, always. Frame generation at 30 does the
+  same (60 shown), and at 60 it fills every refresh the game misses. Redrawn: one a step, always. Nothing changes how
+  many by itself, so the frame rate doesn't swing. With Generated the scene is never drawn twice: where none can be
+  generated (menus, the pause, movies) you see the game's own. If the phone gets hot, lower the FPS or the graphics.
+- At 120 with Generated, each made picture goes right between two of the game's and nothing holds them back: on a hot
+  Galaxy S25 Ultra the game went from 42 to 47 pictures a second, and a picture reaches the screen in about 16 ms
+  instead of 40 to 49.
 - **3D resolution racing** from 25 % to 100 %, with the HUD and the text sharp; bicubic, linear, sharp-pixel or FSR 1
   scaling.
 - **Low-end mode** (Auto, On, Off), and the game's own detail (world detail, car reflections, road reflection, motion
@@ -75,9 +76,8 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
   screen during the race any more.
 - At 30 on a 60 Hz screen every frame now lasts exactly two refreshes. **Steady frame rate** (an even 60 or an even 30;
   at 120 with Generated, an even 30 with three made pictures between each two) and **Frame generation** at 30 (a
-  picture made between each two: 60 shown) and at 60 (one made only where the game's next picture doesn't reach its
-  refresh, at most one between two, and only while the GPU has room: it never takes pictures from the game), both off by
-  default (Graphics, Presentation).
+  picture made between each two: 60 shown) and at 60 (one made in each refresh the game's next picture doesn't reach,
+  at most one between two), both off by default (Graphics, Presentation).
 - When the phone can't keep up, each picture now stays on screen as long as the game time it brings, so the race no
   longer goes at half and double speed in turns around your car (the car that seemed to shake). Closing our settings
   brings the delay from the game to the screen back to normal (it grew with each visit).
@@ -145,9 +145,11 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
 - Generated in-between pictures: where the motion can't be followed (something thin passing very fast, a light strip
   coming into view, a sign rushing past) the made picture shows a brief double outline instead, for one in-between
   picture (8 ms); they add one refresh of delay (about 8 ms). If it bothers you: In-between pictures, **Redrawn**.
-- At 120, generated in-between pictures are made only while they take none of the game's own pictures: on a phone whose
-  GPU is already full (a Galaxy S25 Ultra on Game Booster's battery-saving profile, for one) they are seldom made, and
-  the game's own pictures are shown as they come.
+- Making generated pictures costs GPU, so the game's own pictures drop a little: a hot Galaxy S25 Ultra, with its GPU
+  capped by the system, shows about 92 a second in a race at 120 with Generated, 47 of them its own.
+- Frame generation at 30 needs room on the GPU: on a moto g06 power the game falls to about 23 a second with it (about
+  47 shown, uneven). Leave it off there (it comes off by default).
+- At 30, a moto g06 power still dips now and then when it's hot (charging, or many races in a row).
 - On a moto g06 power some wide views over the city (thousands of objects at once) still drop to about 25 a second.
 - Building the code takes 30 to 40 minutes on a 4 GB phone, and needs about 1 GB free besides the game.
 - A GPU driver of your own may close the game, draw wrongly or not start (then the app goes back to the system's).
@@ -186,12 +188,12 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
   una imagen entre cada dos de los 60 pasos del juego; 90 y 120 nunca bajan solos a 60.
 - **Cuadros intermedios** a 120: **Generados** (de fábrica) arma cada uno con los dos que lo rodean, siguiendo el
   movimiento, por 1-1,5 ms de GPU en vez de casi una imagen entera. **Recalculados** es más nítido.
-- Generados duplica los cuadros del juego: uno generado por cada uno propio, siempre (también a 30). Recalculados: uno
-  por paso, siempre. Nada cambia la cantidad solo, así los FPS no oscilan. Con Generados la escena nunca se dibuja dos
-  veces: donde no se puede generar (menús, pausa, películas) se ven los cuadros del juego. A 60, la generación rellena
-  cada refresco que el juego pierde. Si el teléfono se calienta, bajá los FPS o los gráficos.
-- Con Generados, cada cuadro generado va justo entre dos del juego y nada los retiene: el juego va a lo que da la GPU
-  y el cuadro llega a la pantalla en unos 16 ms (antes quedaba trabado en 40 por segundo con 49 ms).
+- Generados duplica los cuadros del juego: uno generado por cada uno propio, siempre. La generación de cuadros a 30 hace
+  lo mismo (se ven 60), y a 60 rellena cada refresco que el juego pierde. Recalculados: uno por paso, siempre. Nada
+  cambia la cantidad solo, así los FPS no oscilan. Con Generados la escena nunca se dibuja dos veces: donde no se puede
+  generar (menús, pausa, películas) se ven los cuadros del juego. Si el teléfono se calienta, baja los FPS o los gráficos.
+- A 120 con Generados, cada cuadro armado va justo entre dos del juego y nada los retiene: en un Galaxy S25 Ultra
+  caliente el juego pasó de 42 a 47 cuadros por segundo, y un cuadro llega a la pantalla en unos 16 ms (eran 40 a 49).
 - **Resolución 3D en carrera** del 25 % al 100 %, con el HUD y los textos nítidos; escalado bicúbico, lineal, de píxeles
   nítidos o FSR 1.
 - **Modo gama baja** (Auto, Sí, No), y el detalle propio del juego (detalle del mundo, reflejos de los autos, reflejo
@@ -235,9 +237,8 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
   queda en pantalla, durante la carrera, una copia quieta y brillante de la largada.
 - A 30 en una pantalla de 60 Hz cada cuadro dura ahora exactamente dos refrescos. **Ritmo parejo** (60 o 30 parejos;
   a 120 con Generados, 30 parejos con tres imágenes armadas entre cada dos) y **Generación de cuadros** a 30 (una imagen
-  armada entre cada dos: se ven 60) y a 60 (una armada solo donde la siguiente del juego no llega a su refresco, como
-  mucho una entre dos, y solo si la GPU tiene lugar: nunca le saca cuadros al juego), las dos apagadas de fábrica
-  (Gráficos, Presentación).
+  armada entre cada dos: se ven 60) y a 60 (una armada en cada refresco al que no llega el siguiente del juego, como
+  mucho una entre dos), las dos apagadas de fábrica (Gráficos, Presentación).
 - Cuando el teléfono no llega, cada imagen queda ahora en pantalla tanto como el tiempo de juego que trae: la carrera
   ya no va a media y a doble velocidad alternadas alrededor del auto (el auto que parecía convulsionar). Al cerrar
   nuestros ajustes, el retraso del juego a la pantalla vuelve a lo normal (crecía con cada vuelta).
@@ -295,7 +296,7 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
 - Si el juego se cierra por un error, una pantalla lo dice y comparte el registro; el siguiente arranque es en un modo
   seguro.
 - **Compartir registro** (Ajustes, Sistema), **Verificar archivos del juego**, **Borrar caché de shaders**.
-- El registro que compartís trae lo necesario para revisar un problema sin preguntarte: el teléfono y su chip, el
+- El registro que compartes trae lo necesario para revisar un problema sin preguntarte: el teléfono y su chip, el
   código del juego, cada ajuste y cada cambio que hiciste, el calor y la batería, cómo terminaron las últimas veces y la
   sesión anterior (donde suele estar un cierre). Nada tuyo ni del juego; menos de 10 MB.
 - **Buscar actualizaciones:** una vez por día como mucho la app le pregunta a GitHub por la última release y te avisa en
@@ -310,9 +311,11 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
 - Cuadros intermedios generados: donde no se puede seguir el movimiento (algo fino que pasa muy rápido, una cinta de luz
   que aparece, un cartel que pasa al lado) la imagen armada muestra un doble contorno breve, durante un intermedio (8 ms);
   suman un refresco de retraso (unos 8 ms). Si te molesta: Cuadros intermedios, **Recalculados**.
-- A 120, los cuadros intermedios generados se arman solo mientras no le sacan cuadros propios al juego: en un teléfono
-  con la GPU ya llena (por ejemplo, un Galaxy S25 Ultra con el perfil de ahorro de batería de Game Booster) casi no se
-  arman, y se ven los cuadros del juego tal como llegan.
+- Armar cuadros generados cuesta GPU, así que los cuadros propios del juego bajan algo: un Galaxy S25 Ultra caliente,
+  con la GPU topeada por el sistema, muestra unos 92 por segundo en carrera a 120 con Generados, 47 de ellos propios.
+- La generación de cuadros a 30 necesita lugar en la GPU: en un moto g06 power el juego baja a unos 23 por segundo con
+  ella (unos 47 mostrados, desparejos). Ahí déjala apagada (viene apagada de fábrica).
+- A 30, un moto g06 power todavía tiene algún bajón cuando está caliente (cargando, o muchas carreras seguidas).
 - En un moto g06 power algunas vistas abiertas sobre la ciudad (miles de objetos a la vez) todavía bajan a unos 25 por
   segundo.
 - Crear el código tarda de 30 a 40 minutos en un teléfono de 4 GB, y pide cerca de 1 GB libre además del juego.
