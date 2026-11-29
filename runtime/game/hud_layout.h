@@ -24,7 +24,7 @@ namespace game::hud
         kTach,        // tachometer, speed and gear
         kNitro,       // nitrous and Speedbreaker meters
         kMinimap,     // the minimap
-        kPosition,    // the race's position
+        kPosition,    // the race's position (the canyon duel's gap to the rival)
         kLaps,        // laps and times
         kLeader,      // the racers' list
         kHeat,        // the pursuit's heat and the cops (open world)
@@ -32,7 +32,7 @@ namespace game::hud
         kMessage,     // the game's centred messages (KEEP MOVING!, the countdown, events)
         kMilestone,   // milestones, bounty, infractions
         kCrew,        // the wingman's meter
-        kOther,       // the rest
+        kOther,       // the rest (a mode's own groups of the right column not named)
         kPartCount
     };
     const char* Key(int part);                // "tach", ... (the profile files)
