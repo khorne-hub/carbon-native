@@ -33,9 +33,9 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
   same (60 shown), and at 60 it fills every refresh the game misses. Redrawn: one a step, always. Nothing changes how
   many by itself, so the frame rate doesn't swing. With Generated the scene is never drawn twice: where none can be
   generated (menus, the pause, movies) you see the game's own. If the phone gets hot, lower the FPS or the graphics.
-- At 120 with Generated, each made picture goes right between two of the game's and nothing holds them back: on a hot
-  Galaxy S25 Ultra the game went from 42 to 47 pictures a second, and a picture reaches the screen in about 16 ms
-  instead of 40 to 49.
+- At 120 with Generated, each made picture goes right between two of the game's and nothing holds them back: on a
+  Galaxy S25 Ultra held back by its battery profile the game went from 42 to 47 pictures a second, and a picture
+  reaches the screen in about 16 ms instead of 40 to 49.
 - After closing our menu the pictures go on as before, with no stretch of judder or extra delay (at 30 with frame
   generation they used to stutter for 15-30 s).
 - **3D resolution racing** from 25 % to 100 %, with the HUD and the text sharp; bicubic, linear, sharp-pixel or FSR 1
@@ -156,8 +156,12 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
 - Generated in-between pictures: where the motion can't be followed (something thin passing very fast, a light strip
   coming into view, a sign rushing past) the made picture shows a brief double outline instead, for one in-between
   picture (8 ms); they add one refresh of delay (about 8 ms). If it bothers you: In-between pictures, **Redrawn**.
-- Making generated pictures costs GPU, so the game's own pictures drop a little: a hot Galaxy S25 Ultra, with its GPU
-  capped by the system, shows about 92 a second in a race at 120 with Generated, 47 of them its own.
+- Making generated pictures costs GPU, so the game's own pictures drop a little. On a Galaxy S25 Ultra with the game in
+  Game Booster's battery-saving profile (from about 12 s after the start Samsung limits its CPU and GPU, even with the
+  phone cool), a race at 120 with Generated shows about 90 a second, 45 of them its own: the game can't keep 60 of its
+  own there. For an even 60 in that profile, choose 60 with **Frame generation**.
+- Frame generation at 60 adds about 33 ms of delay while it makes pictures. On an Anbernic RG406V its GPU has no room
+  for it at 60 (gaps are left); 30 with frame generation gives an even 60 there.
 - Frame generation at 30 needs room on the GPU: on a moto g06 power the game falls to about 23 a second with it (about
   47 shown, uneven). Leave it off there (it comes off by default).
 - At 30, a moto g06 power still dips now and then when it's hot (charging, or many races in a row).
@@ -206,7 +210,8 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
   cambia la cantidad solo, así los FPS no oscilan. Con Generados la escena nunca se dibuja dos veces: donde no se puede
   generar (menús, pausa, películas) se ven los cuadros del juego. Si el teléfono se calienta, baja los FPS o los gráficos.
 - A 120 con Generados, cada cuadro armado va justo entre dos del juego y nada los retiene: en un Galaxy S25 Ultra
-  caliente el juego pasó de 42 a 47 cuadros por segundo, y un cuadro llega a la pantalla en unos 16 ms (eran 40 a 49).
+  frenado por su perfil de batería el juego pasó de 42 a 47 cuadros por segundo, y un cuadro llega a la pantalla en
+  unos 16 ms (eran 40 a 49).
 - Al cerrar nuestro menú los cuadros siguen como antes, sin un rato de tirones ni más retraso (a 30 con generación de
   cuadros tironeaba 15-30 s).
 - **Resolución 3D en carrera** del 25 % al 100 %, con el HUD y los textos nítidos; escalado bicúbico, lineal, de píxeles
@@ -337,8 +342,12 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
 - Cuadros intermedios generados: donde no se puede seguir el movimiento (algo fino que pasa muy rápido, una cinta de luz
   que aparece, un cartel que pasa al lado) la imagen armada muestra un doble contorno breve, durante un intermedio (8 ms);
   suman un refresco de retraso (unos 8 ms). Si te molesta: Cuadros intermedios, **Recalculados**.
-- Armar cuadros generados cuesta GPU, así que los cuadros propios del juego bajan algo: un Galaxy S25 Ultra caliente,
-  con la GPU topeada por el sistema, muestra unos 92 por segundo en carrera a 120 con Generados, 47 de ellos propios.
+- Armar cuadros generados cuesta GPU, así que los cuadros propios del juego bajan algo. En un Galaxy S25 Ultra con el
+  juego en el perfil de ahorro de energía de Game Booster (desde unos 12 s después de abrirlo Samsung le limita la CPU y
+  la GPU, aunque el teléfono esté frío), en carrera a 120 con Generados se ven unos 90 por segundo, 45 de ellos propios:
+  ahí el juego no llega a 60 propios. Para 60 parejos con ese perfil, elige 60 con **Generación de cuadros**.
+- La generación de cuadros a 60 suma unos 33 ms de retraso mientras arma imágenes. En una Anbernic RG406V la GPU no
+  tiene lugar para ella a 60 (quedan huecos); a 30 con generación de cuadros ahí se ven 60 parejos.
 - La generación de cuadros a 30 necesita lugar en la GPU: en un moto g06 power el juego baja a unos 23 por segundo con
   ella (unos 47 mostrados, desparejos). Ahí déjala apagada (viene apagada de fábrica).
 - A 30, un moto g06 power todavía tiene algún bajón cuando está caliente (cargando, o muchas carreras seguidas).
