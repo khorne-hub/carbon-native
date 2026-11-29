@@ -979,41 +979,46 @@ namespace port
                                      "hot). 90/120: the game still runs 60 steps a second (the same physics and timing) and an in-between "
                                      "picture goes between each two of its own, always (redrawn ones from the next start): it never drops by "
                                      "itself. If the phone gets hot, lower the FPS or the graphics. No cap: no V-Sync. Display: ")) +
-                    jni::RefreshRates() + " Hz.";
+                    fps::Rates() + " Hz";
+                // (and the rate it runs at now)
+                if (const float now = fps::DisplayHz(); now > 0.0f)
+                    help += std::string(L(" (ahora ", " (now ")) + std::to_string(int(now + 0.5f)) + ")";
+                help += ".";
                 if (Choice(L("FPS objetivo", "Target FPS"), &cur, names, count, help.c_str()))
                 {
                     P().fps = values[cur];
                     fps::Apply();
                 }
+                // 90/120 chosen, but the system keeps the display at 60 for this app (port_fps.cpp HeldAt60): it says so,
+                // with the display's rate. The choice stays (settings.toml as saved): it applies where the display allows.
+                const bool held = P().fps > 60 && fps::HeldAt60();
+                if (held)
+                {
+                    static std::string note;
+                    const std::string hz = std::to_string(int(fps::DisplayHz() + 0.5f));
+                    note = std::string(L("El sistema del teléfono deja la pantalla en 60 Hz para este juego: va como con 60, sin "
+                                         "cuadros intermedios. Pantalla ahora: ",
+                                         "The phone's system keeps the screen at 60 Hz for this game: it runs as at 60, with no "
+                                         "in-between pictures. Screen now: ")) + hz + " Hz.";
+                    Note(note.c_str(), pal::WARM);
+                }
                 // 90/120: how the in-between pictures are made (video/frame_gen.h or Smooth Motion). Live.
-                if (P().fps > 60)
+                if (P().fps > 60 && !held)
                 {
                     const char* kinds[2] = { L("Generados (más rápido)", "Generated (faster)"), L("Recalculados (más nítido)", "Redrawn (sharper)") };
                     int k = P().frameGen == 1 || (P().frameGen == 0 && FrameGenAutoWanted()) ? 0 : 1;
                     if (Choice(L("Cuadros intermedios", "In-between pictures"), &k, kinds, 2,
-                            L("Cómo se hace el cuadro que va entre cada dos del juego a 90/120. Generados: el juego dibuja solo sus "
-                              "cuadros y cada intermedio se arma de los dos que lo rodean, siguiendo el movimiento, sin dibujar la "
-                              "escena otra vez: cuesta poco. Duplica los cuadros del juego: uno generado por cada uno propio, siempre. "
-                              "En objetos finos que pasan muy rápido (postes, palmeras) y en los brillos de la ciudad puede verse un "
-                              "defecto breve, y suma 8 ms de retraso. El HUD, los controles táctiles y los menús no se deforman; "
-                              "solo se generan con el HUD del juego a la vista (en menús, películas, pausa y la cámara de espera se "
-                              "ven los cuadros del juego, sin intermedios). Solo a 120 Hz (a 90, los del juego). Recalculados: el juego "
-                              "vuelve a dibujar la escena "
-                              "entera a mitad de camino, uno por paso, siempre: más nítido, pero cuesta casi un cuadro más cada uno; "
-                              "empiezan con el juego "
-                              "(si el juego arrancó a 60, desde el próximo arranque; hasta entonces, generados).",
-                                "How the picture between each two of the game's is made at 90/120. Generated: the game draws only its "
-                                "own pictures and each in-between one is built from the two around it, following the motion, without "
-                                "drawing the scene again: cheap. It doubles the game's pictures: one generated for each of its own, "
-                                "always. Thin things passing "
-                                "very fast (poles, palms) and the city's glows may show a brief flaw, and it adds 8 ms of delay. The "
-                                "HUD, the touch controls and the menus are never warped; they are made only with the game's HUD up "
-                                "(in menus, movies, the pause and the idle camera the game's own pictures show, none between). 120 Hz "
-                                "only (at 90, the game's own). Redrawn: the game draws the whole scene again halfway: sharper, but each "
-                                "costs nearly one "
-                                "more frame (one a step, always); they start with the game (if it started at 60, from the next start; "
-                                "generated ones until "
-                                "then).")))
+                            L("Cómo se hace el cuadro que va entre cada dos del juego. Generados: se arma de los dos que lo "
+                              "rodean, sin dibujar la escena otra vez: cuesta poco, uno por cada cuadro del juego. Suma 8 ms de "
+                              "retraso y en postes o brillos que pasan rápido puede verse un defecto breve. Solo a 120 Hz y con el "
+                              "HUD de la carrera a la vista. Recalculados: el juego vuelve a dibujar la escena a mitad de camino: "
+                              "más nítido, pero cada uno cuesta casi un cuadro más; si el juego arrancó a 60, desde el próximo "
+                              "arranque (hasta entonces, generados).",
+                                "How the picture between each two of the game's is made. Generated: built from the two around it, "
+                                "without drawing the scene again: cheap, one for each of the game's pictures. It adds 8 ms of delay, "
+                                "and poles or glows passing fast may show a brief flaw. 120 Hz only, with the race HUD up. Redrawn: "
+                                "the game draws the scene again halfway: sharper, but each costs nearly one more frame; if the game "
+                                "started at 60, from the next start (generated ones until then).")))
                         P().frameGen = k == 0 ? 1 : 2;
                     if (k == 1)  // (redrawn: Smooth Motion, from the next start when the game started without it)
                         RestartMark(L("Cuadros intermedios", "In-between pictures"), RedrawnWaits());

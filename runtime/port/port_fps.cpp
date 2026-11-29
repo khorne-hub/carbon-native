@@ -31,6 +31,19 @@
 // back the load check (an even 60 while two pictures a step don't fit, judged
 // as at 80 % of the top clocks) and the thermal rule. Auto stays adaptive (60,
 // or 30 while hot). 144 isn't offered (Smooth Motion doesn't pace it evenly).
+//
+// The system may keep the display at 60 for the app whatever it asks
+// (HeldAt60). On the moto g06 power (Android 15, MediaTek) the system's game
+// detection ("[GameDetection] ... flag: game" in the logcat) sets the user's
+// peak refresh rate to 60 while a game is in front (back to 120 when it
+// closes): DisplayModeDirector's PRIORITY_USER_SETTING_PEAK_REFRESH_RATE vote
+// (0-60 Hz) outranks the app's mode request (preferredDisplayModeId at 90 Hz,
+// PRIORITY_APP_REQUEST_BASE_MODE_REFRESH_RATE) and SurfaceFlinger's policy is
+// 0-60 Hz, so no request of the app's (the window's mode, the surface's
+// setFrameRate) gets 90 or 120 there (nfsc-hz, 2026-11-29). Then the game runs
+// as at 60: nothing in between (the presenter's refresh multiple is 1 already),
+// nothing made, logged once; our menu says so and shows the display's rate.
+// What the player chose and settings.toml stay as saved.
 #ifdef __ANDROID__
 #include "port.h"
 #include "port_fps.h"
@@ -41,9 +54,13 @@
 #include <game/carbon/hfr_carbon.h>
 #include <user/settings.h>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 namespace port
 {
@@ -61,35 +78,96 @@ namespace port::fps
         return hfr::carbon::kHooksReady && !(v && v[0] == '0') && !SafeMode();
     }
 
+    namespace
+    {
+        // The display's rates (Display.getSupportedModes at the current size, each once), lowest first.
+        const std::vector<int>& RateList()
+        {
+            static std::vector<int> rates;
+            static bool read = false;
+            if (!read)
+            {
+                const std::string text = jni::RefreshRates();
+                read = !text.empty();
+                rates.clear();
+                for (const char* p = text.c_str(); *p;)
+                {
+                    char* end = nullptr;
+                    const long r = std::strtol(p, &end, 10);
+                    if (end == p)
+                    {
+                        p++;
+                        continue;
+                    }
+                    if (r > 0 && std::find(rates.begin(), rates.end(), int(r)) == rates.end())
+                        rates.push_back(int(r));
+                    p = end;
+                }
+                std::sort(rates.begin(), rates.end());
+            }
+            return rates;
+        }
+
+        // The target in effect: safe mode, 60 at most, for this start only (the choice stays saved).
+        int Chosen() { return SafeMode() && (P().fps == 0 || P().fps > 60) ? 60 : P().fps; }
+
+        std::atomic<bool> s_held{ false };
+        std::atomic<float> s_displayHz{ 0.0f };
+        std::chrono::steady_clock::time_point s_lowSince{};
+        bool s_heldSeen = false;  // held once in this run: the next time from the first check (no 2 s again)
+    }
+
     bool DisplayHas(int hz)
     {
-        static std::string rates;
-        static bool read = false;
-        if (!read)
-        {
-            rates = jni::RefreshRates();
-            read = !rates.empty();
-        }
-        for (const char* p = rates.c_str(); *p;)
-        {
-            char* end = nullptr;
-            const long r = std::strtol(p, &end, 10);
-            if (end == p)
-            {
-                p++;
-                continue;
-            }
-            if (std::labs(r - hz) <= 1)
+        for (const int r : RateList())
+            if (std::abs(r - hz) <= 1)
                 return true;
-            p = end;
-        }
         return false;
+    }
+
+    std::string Rates()
+    {
+        std::string s;
+        for (const int r : RateList())
+            s += (s.empty() ? "" : ", ") + std::to_string(r);
+        return s;
+    }
+
+    bool HeldAt60() { return s_held.load(std::memory_order_relaxed); }
+    float DisplayHz() { return s_displayHz.load(std::memory_order_relaxed); }
+
+    void NoteDisplayRate(float hz)
+    {
+        if (!(hz > 0.0f))
+            return;
+        s_displayHz.store(hz, std::memory_order_relaxed);
+        const int fps = Chosen();
+        const auto now = std::chrono::steady_clock::now();
+        // (61.5: the refresh fit's limit for 60 Hz, video/refresh_fit.h. A switch the system grants takes ~0.6 s:
+        // 2 s keep it from counting, at the start or a change in our menu.)
+        if (fps <= 60 || hz > 61.5f)
+        {
+            s_lowSince = {};
+            if (s_held.exchange(false, std::memory_order_relaxed))
+                fprintf(stderr, "[port] frame rate: the display runs at %.0f Hz now, target %s: no longer held at 60\n", hz,
+                    fps > 0 ? std::to_string(fps).c_str() : fps < 0 ? "auto" : "no cap");
+            return;
+        }
+        if (s_lowSince == std::chrono::steady_clock::time_point{})
+            s_lowSince = now;
+        if (s_held.load(std::memory_order_relaxed) || (!s_heldSeen && now - s_lowSince < std::chrono::seconds(2)))
+            return;
+        s_held.store(true, std::memory_order_relaxed);
+        s_heldSeen = true;
+        fprintf(stderr, "[port] frame rate: target %d, but the display stays at %.0f Hz: the system keeps it there for this app "
+                        "(its own limit, above the app's request for %d Hz); the game runs as at 60: nothing in between, nothing "
+                        "made (the choice and settings.toml as saved)\n",
+            fps, hz, fps);
     }
 
     void Apply()
     {
-        // Safe mode: 60 at most, for this start only (the choice stays saved).
-        const int fps = SafeMode() && (P().fps == 0 || P().fps > 60) ? 60 : P().fps;
+        const int fps = Chosen();
         // The game's rate (the runtime's Frame Rate: 30, 60 or Auto).
         // Steady frame rate (SteadyWanted): 60, or 90/120 with generated in-between pictures, as Auto (an even 30
         // when 60 isn't held; at 120 the presenter then makes three pictures between each two of the game's).
@@ -103,7 +181,9 @@ namespace port::fps
             settings::Set(settings::Id::VSync, vsync ? 1.0 : 0.0);
         // Smooth Motion above 60 (from the next start), where it is connected.
         const bool smooth = fps > 60 && HighRateReady();
-        if (settings::GetBool(settings::Id::SmoothMotion) != smooth && !std::getenv("NFSC_FPS"))  // (NFSC_FPS: settings.toml left as saved)
+        // (The stored value, what settings.toml gets: GetBool is the one in effect, the start's. Compared with it,
+        // 120 -> 60 -> 120 in one run left smooth_motion=false saved, and Redrawn asked for a restart.)
+        if ((settings::GetStoredValue(settings::Id::SmoothMotion) != 0.0) != smooth && !std::getenv("NFSC_FPS"))  // (NFSC_FPS: settings.toml left as saved)
             settings::Set(settings::Id::SmoothMotion, smooth ? 1.0 : 0.0);
         // The display: the chosen rate (0: the fastest it has), or 60.
         float hz = fps == 0 ? 1000.0f : fps > 60 ? float(fps) : 60.0f;
