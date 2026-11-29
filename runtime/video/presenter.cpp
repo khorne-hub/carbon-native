@@ -7379,6 +7379,13 @@ void main()
                     s_firstGameFrame = s_flowingSince = now;
                 else if (now - s_lastGameFrame > std::chrono::duration<double, std::milli>(RefreshNotice::kGapMs))
                     s_flowingSince = now;
+                // A new scene (the game's pictures back after more than 1.5 s without a resume of ours or of the app:
+                // a load, a new race): the hold may try an earlier refresh again once (VblankLock::NewScene).
+                static int64_t lastGameNs = 0;
+                const int64_t gameNs = NowNs();
+                if (lastGameNs && gameNs - lastGameNs > 1'500'000'000 && guesttime::LastResumeNs() < lastGameNs)
+                    GuestVblank().NewScene();
+                lastGameNs = gameNs;
                 s_lastGameFrame = now;
             }
             ui::NoteGameFrame();

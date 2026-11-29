@@ -20,6 +20,7 @@ namespace video
             // AdaptHold starts over with each lock (another display, maybe),
             // at the refresh right after the vblank's.
             m_extra = FirstExtra();  // (m_locked just set; the floor, SetFloor)
+            m_earlierFailed = false;
             m_earlierBackoff = 0;
             m_lastEarlier = false;
             m_sinceExtra = 0;
@@ -112,6 +113,13 @@ namespace video
         m_hold = on;
     }
 
+    void VblankLock::NewScene()
+    {
+        std::lock_guard lock(m_mutex);
+        m_earlierFailed = false;
+        m_earlierBackoff = 0;
+    }
+
     void VblankLock::SetFloor(int refreshes)
     {
         std::lock_guard lock(m_mutex);
@@ -119,6 +127,7 @@ namespace video
         if (refreshes == m_floor)
             return;
         m_floor = refreshes;
+        m_earlierFailed = false;
         if (m_locked && m_extra < FirstExtra())
         {
             m_extra = FirstExtra();
@@ -161,6 +170,7 @@ namespace video
         // AdaptHold over, at the refresh right after the vblank's (as a new lock; or the floor, SetFloor).
         m_extra = FirstExtra();
         m_settle = kSettleFrames;
+        m_earlierFailed = false;
         m_earlierBackoff = 0;
         m_lastEarlier = false;
         m_sinceExtra = 0;
@@ -323,7 +333,11 @@ namespace video
             // An earlier target that didn't last (missed within 6 s): wait
             // twice as long before the next try.
             if (m_lastEarlier && m_sinceExtra < 3 * kHistory)
+            {
                 m_earlierBackoff = std::min(m_earlierBackoff + 1, kMaxEarlierBackoff);
+                static const bool retry = [] { const char* v = std::getenv("NFSC_HOLD_RETRY"); return v && v[0] == '1'; }();
+                m_earlierFailed = !retry;
+            }
             m_lastEarlier = false;
             m_extra++;
             m_extraChanges++;
@@ -332,7 +346,7 @@ namespace video
             m_earlyRun = m_earlyLate = 0;
             std::fill(m_missed, m_missed + kHistory, false);
         }
-        else if (m_earlyRun >= (spareNs >= 0 ? kEarlyByMargin : kEarlyToHoldShorter) << m_earlierBackoff)
+        else if (!m_earlierFailed && m_earlyRun >= (spareNs >= 0 ? kEarlyByMargin : kEarlyToHoldShorter) << m_earlierBackoff)
         {
             m_lastEarlier = true;
             m_extra--;

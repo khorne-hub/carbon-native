@@ -154,6 +154,9 @@ namespace video
         // right after, after each change of rate or return from our screens, the made pictures missed theirs and the
         // hold grew a refresh every 2 s, 15-30 s of judder on the Anbernic (QA of final17).
         void SetFloor(int refreshes);
+        // A new scene (the game's pictures back after a gap: a load, a new race): the hold may try an earlier refresh
+        // again once.
+        void NewScene();
         // Vsync thread, before each guest vblank's Next calls: the display's
         // vblanks a guest vblank is (Frame Rate 30: 2). With `hold`, a guest
         // vblank of 2 or more refreshes holds its frames for their refresh as
@@ -248,6 +251,9 @@ namespace video
         bool m_missed[kHistory] = {};
         uint32_t m_missedNext = 0, m_sinceExtra = 0, m_earlyRun = 0, m_earlyLate = 0, m_extraMissed = 0, m_earlierBackoff = 0;
         bool m_lastEarlier = false;
+        // An earlier target that didn't last: no more tries in this scene (a hitch each, the owner wants none): until a
+        // change of rate, of the floor or the lock, or NewScene. NFSC_HOLD_RETRY=1 (measuring): tries again later, as before.
+        bool m_earlierFailed = false;
         double m_chaseSumNs = 0;  // at a multiple: the lock's steps since 10 s held (variable refresh)
         // Held frames seen on screen within half a refresh of their present,
         // of the last kHistory held ones (variable refresh).
