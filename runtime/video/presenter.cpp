@@ -786,7 +786,8 @@ namespace video
         // turns, around a car that stays put in the camera (TEMBLOR.md). So each game picture is shown as many steps
         // after the last one as the world moved between them (its world steps: gpu/imports_video.cpp 'GSTP'), never
         // sooner than its own vblank's refresh: one that comes later than its pace moves the pace on from it, and a pace
-        // a refresh or more past every picture's own refresh for 2 s comes a refresh sooner. Only pictures
+        // a refresh or more past every picture's own refresh for 2 s comes a refresh sooner (twice as long after each
+        // try a late picture undid within 6 s, up to 32 s; a step back after a minute without one). Only pictures
         // move; the game's speed is its own. NFSC_GAME_PACE=0: as before; alt:<s>: on and off in turns (measuring).
         bool GamePaceOn()
         {
@@ -896,10 +897,11 @@ namespace video
             else if (now - p.logAt >= 10'000'000'000)
             {
                 fprintf(stderr, "[pace] %.0f s: %llu game pictures on the game's time: %llu held past their vblank's refresh (%.1f ms on "
-                                "average), %llu late for it (the pace moved on), %llu started it anew, %llu a refresh sooner\n",
+                                "average), %llu late for it (the pace moved on), %llu started it anew, %llu a refresh sooner (the "
+                                "next try after %d s of them all held)\n",
                     double(now - p.logAt) / 1e9, (unsigned long long)p.pictures, (unsigned long long)p.held,
                     p.held ? p.heldMs / double(p.held) : 0.0, (unsigned long long)p.late, (unsigned long long)p.anew,
-                    (unsigned long long)p.sooner);
+                    (unsigned long long)p.sooner, 2 << p.backoff);
                 p.pictures = p.held = p.late = p.anew = p.sooner = 0;
                 p.heldMs = 0;
                 p.logAt = now;

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 
 namespace video
@@ -78,7 +79,11 @@ namespace video
         // gap (our screens over the game, the app in the background) had moved new frames a refresh later each time, and
         // a GPU that never has a refresh to spare didn't bring them back (the Galaxy S25 Ultra at 120, the owner's log:
         // vblank to screen 15 -> 24 -> 40-49 ms after our settings were opened, back only with a suspension, which
-        // relocks). It moves them later again after 2 s if frames still miss theirs.
+        // relocks). It moves them later again after 2 s if frames still miss theirs. NFSC_HOLD_RESUME=0 (measuring):
+        // kept as it was.
+        static const bool over = [] { const char* v = std::getenv("NFSC_HOLD_RESUME"); return !(v && v[0] == '0'); }();
+        if (!over)
+            return;
         const int32_t first = m_locked ? 1 - Multiple() : 0;
         if (m_extra != first)
             m_extraChanges++;
