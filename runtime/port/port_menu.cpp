@@ -973,16 +973,12 @@ namespace port
                 static std::string help;
                 help = std::string(L("Cuántos cuadros por segundo muestra el juego. Auto: se adapta al calor (60, o 30 si el teléfono se "
                                      "calienta). 90/120: el juego sigue en 60 pasos por segundo (misma física y tiempos) y entre cada dos "
-                                     "cuadros suyos va uno intermedio (los recalculados, desde el próximo arranque). Nunca baja solo a 60: se "
-                                     "hacen todos los intermedios que entran, cuadro a cuadro, sin frenar al juego. Si el teléfono no da para "
-                                     "todos (por ejemplo, caliente), se ven menos. Si se calienta, bajá los FPS o los gráficos. Sin tope: sin "
-                                     "sincronía vertical. Pantalla: ",
+                                     "cuadros suyos va uno intermedio, siempre (los recalculados, desde el próximo arranque): nunca baja solo. "
+                                     "Si el teléfono se calienta, bajá los FPS o los gráficos. Sin tope: sin sincronía vertical. Pantalla: ",
                                      "How many pictures a second the game shows. Auto: adapts to the heat (60, or 30 when the phone gets "
                                      "hot). 90/120: the game still runs 60 steps a second (the same physics and timing) and an in-between "
-                                     "picture goes between each two of its own (redrawn ones from the next start). It never drops to 60 by "
-                                     "itself: every in-between picture that fits is made, picture by picture, without slowing the game. When "
-                                     "the phone can't fit them all (a hot phone, say), you see fewer. If it gets hot, lower the FPS or the "
-                                     "graphics. No cap: no V-Sync. Display: ")) +
+                                     "picture goes between each two of its own, always (redrawn ones from the next start): it never drops by "
+                                     "itself. If the phone gets hot, lower the FPS or the graphics. No cap: no V-Sync. Display: ")) +
                     jni::RefreshRates() + " Hz.";
                 if (Choice(L("FPS objetivo", "Target FPS"), &cur, names, count, help.c_str()))
                 {
@@ -997,25 +993,26 @@ namespace port
                     if (Choice(L("Cuadros intermedios", "In-between pictures"), &k, kinds, 2,
                             L("Cómo se hace el cuadro que va entre cada dos del juego a 90/120. Generados: el juego dibuja solo sus "
                               "cuadros y cada intermedio se arma de los dos que lo rodean, siguiendo el movimiento, sin dibujar la "
-                              "escena otra vez: cuesta poco. Se arman todos los que entran en la GPU, cuadro a cuadro, y nunca a costa "
-                              "de cuadros del juego (si no entra ninguno, se ven los del juego). "
+                              "escena otra vez: cuesta poco. Duplica los cuadros del juego: uno generado por cada uno propio, siempre. "
                               "En objetos finos que pasan muy rápido (postes, palmeras) y en los brillos de la ciudad puede verse un "
                               "defecto breve, y suma 8 ms de retraso. El HUD, los controles táctiles y los menús no se deforman; "
                               "solo se generan con el HUD del juego a la vista (en menús, películas, pausa y la cámara de espera se "
-                              "recalculan). Solo a 120 Hz (a 90 se recalculan). Recalculados: el juego vuelve a dibujar la escena "
-                              "entera a mitad de camino: más nítido, pero cuesta casi un cuadro más cada uno (también se hacen los que "
-                              "entran, sin frenar al juego); empiezan con el juego "
+                              "ven los cuadros del juego, sin intermedios). Solo a 120 Hz (a 90, los del juego). Recalculados: el juego "
+                              "vuelve a dibujar la escena "
+                              "entera a mitad de camino, uno por paso, siempre: más nítido, pero cuesta casi un cuadro más cada uno; "
+                              "empiezan con el juego "
                               "(si el juego arrancó a 60, desde el próximo arranque; hasta entonces, generados).",
                                 "How the picture between each two of the game's is made at 90/120. Generated: the game draws only its "
                                 "own pictures and each in-between one is built from the two around it, following the motion, without "
-                                "drawing the scene again: cheap. As many as fit on the GPU are made, picture by picture, never at the cost of "
-                                "the game's own (when none fits, you see the game's). Thin things passing "
+                                "drawing the scene again: cheap. It doubles the game's pictures: one generated for each of its own, "
+                                "always. Thin things passing "
                                 "very fast (poles, palms) and the city's glows may show a brief flaw, and it adds 8 ms of delay. The "
                                 "HUD, the touch controls and the menus are never warped; they are made only with the game's HUD up "
-                                "(in menus, movies, the pause and the idle camera they are redrawn). 120 Hz only (at 90 they are "
-                                "redrawn). Redrawn: the game draws the whole scene again halfway: sharper, but each costs nearly one "
-                                "more frame (these too are made as they fit, without slowing the game); they start with the game (if it "
-                                "started at 60, from the next start; generated ones until "
+                                "(in menus, movies, the pause and the idle camera the game's own pictures show, none between). 120 Hz "
+                                "only (at 90, the game's own). Redrawn: the game draws the whole scene again halfway: sharper, but each "
+                                "costs nearly one "
+                                "more frame (one a step, always); they start with the game (if it started at 60, from the next start; "
+                                "generated ones until "
                                 "then).")))
                         P().frameGen = k == 0 ? 1 : 2;
                     if (k == 1)  // (redrawn: Smooth Motion, from the next start when the game started without it)
@@ -1045,8 +1042,7 @@ namespace port
                           "llega a tiempo para el refresco de la pantalla se arma uno siguiendo el movimiento, como mucho uno "
                           "entre cada dos del juego. Nunca reemplaza un cuadro del juego: el juego dibuja los mismos que sin ella. "
                           "Mientras arma cuadros suma un refresco de retraso (16 ms); en lo que pasa muy rápido se ve un breve "
-                          "doble contorno en vez de objetos rotos; cada cuadro armado cuesta algo de GPU: se arman los que entran, "
-                          "sin frenar al juego. Con Ritmo parejo y el "
+                          "doble contorno en vez de objetos rotos; cada cuadro armado cuesta algo de GPU. Con Ritmo parejo y el "
                           "juego en 30 parejos (o Auto cuando baja a 30), arma uno entre cada dos: 30 se ven como 60. Solo en "
                           "pantallas de 60 Hz y con el HUD de la carrera a la vista (no en menús, películas ni la pausa). El HUD, "
                           "los controles y los menús nunca se deforman. Apagada de fábrica.",
@@ -1054,8 +1050,7 @@ namespace port
                             "isn't ready for the screen's refresh, one is made following the motion, at most one between two of "
                             "the game's. It never replaces a picture of the game's: the game draws the same ones as without it. "
                             "While it makes pictures it adds a refresh of delay (16 ms); very fast movement shows a brief double "
-                            "outline instead of broken objects; each made picture costs some GPU work: as many are made as fit, "
-                            "without slowing the game. With Steady frame rate and "
+                            "outline instead of broken objects; each made picture costs some GPU work. With Steady frame rate and "
                             "the game at an even 30 (or Auto when it drops to 30), one is made between each two: 30 looks like 60. "
                             "60 Hz screens only, with the race HUD up (not in menus, movies or the pause). The HUD, the controls "
                             "and the menus are never warped. Off by default."));
@@ -1067,15 +1062,15 @@ namespace port
                           "movimiento, así 30 se ven como 60. Solo con el juego a 30 en una pantalla de 60 Hz (FPS objetivo 30, o "
                           "Auto cuando baja a 30) y con el HUD de la carrera a la vista (no en los menús, películas ni la pausa). "
                           "Suma un poco de retraso (un refresco de la pantalla), en lo que pasa muy rápido pueden verse defectos "
-                          "breves en los bordes, y cuesta trabajo de GPU: se arman los que entran, cuadro a cuadro, sin bajar al "
-                          "juego de sus 30. El HUD, los controles y los menús "
+                          "breves en los bordes, y cuesta trabajo de GPU: uno por cada cuadro del juego, siempre. El HUD, los "
+                          "controles y los menús "
                           "nunca se deforman. Apagada de fábrica.",
                             "Doubles the frames you see when the game runs at 30: a picture is made between each two of the game's, "
                             "following the motion, so 30 looks like 60. Only with the game at 30 on a 60 Hz screen (Target FPS 30, or "
                             "Auto when it drops to 30) and with the race HUD up (not in menus, movies or the pause). It adds a little "
                             "delay (one refresh of the screen), very fast movement can show brief flaws at the edges, and it costs GPU "
-                            "work: as many are made as fit, picture by picture, without taking the game under its 30. The HUD, the "
-                            "controls and the menus are never warped. Off by default."));
+                            "work: one for each of the game's pictures, always. The HUD, the controls and the menus are never warped. "
+                            "Off by default."));
             }
             SbRow(Id::VSync);
             ResetRow(1);

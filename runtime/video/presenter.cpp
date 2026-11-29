@@ -6368,16 +6368,32 @@ void main()
         int s_fgShareKind = -1;  // FrameGenDecide: the share this picture's made one counts in (-1 none)
         const char* const kFgShareNames[3] = { "60", "120", "30" };
 
+        // Frame generation is a fixed double (the owner, 2026-11-29: "que dupliquen los fps simplemente, que es lo normal y
+        // natural en el frame gen"; the share above made the pictures shown swing between 60 and 120 on his Galaxy): one made
+        // picture for each of the game's at 30 and at 120, and at 60 one in each refresh the game leaves, always; what making
+        // them costs the game is frame generation's own cost. For measuring only (env.txt): NFSC_FRAMEGEN_SHARE=1 the share
+        // that fits (FgShare), NFSC_FRAMEGEN_BRAKE=1 the GPU's room (FgGpuRoom) and the pause at 30 (FrameGen30Count).
         bool FgShareOn()
         {
-            static const bool brake = [] {
-                const char* v = std::getenv("NFSC_FRAMEGEN_BRAKE");
-                const bool on = v && v[0] == '1';
-                if (on)
-                    fprintf(stderr, "[framegen] NFSC_FRAMEGEN_BRAKE=1: made pictures only with room on the GPU, paused for seconds as before\n");
-                return on;
+            static const bool on = [] {
+                const char* v = std::getenv("NFSC_FRAMEGEN_SHARE");
+                const bool share = v && v[0] == '1';
+                if (share)
+                    fprintf(stderr, "[framegen] NFSC_FRAMEGEN_SHARE=1: made pictures for the share that fits (measuring)\n");
+                return share;
             }();
-            return !brake && !port::SteadyWanted();
+            return on;
+        }
+        bool FgBrake()
+        {
+            static const bool on = [] {
+                const char* v = std::getenv("NFSC_FRAMEGEN_BRAKE");
+                const bool brake = v && v[0] == '1';
+                if (brake)
+                    fprintf(stderr, "[framegen] NFSC_FRAMEGEN_BRAKE=1: made pictures only with room on the GPU, paused for seconds (measuring)\n");
+                return brake;
+            }();
+            return on;
         }
 
         // A game picture where a made one can go (`chance`: at 60, one the game left a refresh before): the share's
@@ -6708,7 +6724,7 @@ void main()
             // 26-28 with the made pictures and 107-113 are shown a second, where the pause showed 30 for 20-80 s (FPS.md).
             const double floor = GuestVblank().HoldMultiple() == 4 ? 22.0 : 28.0;
             w.low = rate < floor ? w.low + 1 : 0;
-            if (w.low < 3 || never || FgShareOn())  // (a chosen 30: the share, FgShare, instead of a pause)
+            if (w.low < 3 || never || !FgBrake())  // (a fixed double: no pause, only with NFSC_FRAMEGEN_BRAKE=1)
                 return;
             w.low = 0;
             if (w.resumedAt && now - w.resumedAt < 60'000'000'000)
@@ -6819,12 +6835,12 @@ void main()
                 const bool hole = gr60 >= (held60 ? 1 : 2);
                 if (hole)
                     s_fg60HoleNs = NowNs();
-                // The game at 60 (no refresh left for 2 s), or no room on the GPU (Fg60GpuRoom; a chosen rate: none in
-                // the share that fits, FgShare): nothing kept, no GPU work at all, until it leaves one.
+                // The game at 60 (no refresh left for 2 s): nothing kept, no GPU work at all, until it leaves one. (Also
+                // with no room on the GPU or none in the share, only with NFSC_FRAMEGEN_BRAKE=1 or NFSC_FRAMEGEN_SHARE=1.)
                 const bool share = FgShareOn();
                 if (share)
                     FgShareCount(kFgShare60, hole), s_fgShareKind = kFgShare60;
-                const bool room = share ? s_fgShare[kFgShare60].share.Share() > 0.0 : FgGpuRoom(false);
+                const bool room = share ? s_fgShare[kFgShare60].share.Share() > 0.0 : !FgBrake() || FgGpuRoom(false);
                 if (!s_fg60HoleNs || NowNs() - s_fg60HoleNs > 2'000'000'000 || !room)
                 {
                     keep = false;
@@ -6838,11 +6854,11 @@ void main()
                     return;
                 }
             }
-            // At 120 (generated in-between pictures, a guest vblank of 2 or more refreshes of a 120 Hz display): made
-            // pictures only while the GPU has room or the game holds its full rate (FgGpuRoom); else none and nothing
-            // kept: the game's pictures shown as with no in-between pictures (Smooth Motion's stay off: FrameGenMaking).
-            // A chosen rate (FgShare): made pictures for the share of the game's that fits; one left out keeps the
-            // game's picture in the history when the next one gets a made picture, else nothing kept and no GPU work.
+            // At 120 (generated in-between pictures, a guest vblank of 2 or more refreshes of a 120 Hz display): a made
+            // picture for each of the game's, always (Smooth Motion's stay off: FrameGenMaking). Measuring only:
+            // NFSC_FRAMEGEN_BRAKE=1, only while the GPU has room (FgGpuRoom); NFSC_FRAMEGEN_SHARE=1, for the share of the
+            // game's that fits (one left out keeps the game's picture in the history when the next one gets a made
+            // picture, else nothing kept and no GPU work).
             auto shareTake = [&](int kind) {
                 FgShareCount(kind, true);
                 s_fgShareKind = kind;
@@ -6865,7 +6881,7 @@ void main()
                     if (!shareTake(kFgShare120))
                         return;
                 }
-                else if (!allowed || !FgGpuRoom(true))
+                else if (!allowed || (FgBrake() && !FgGpuRoom(true)))
                 {
                     keep = false;
                     framegen::Restart();

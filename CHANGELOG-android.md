@@ -29,11 +29,10 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
   picture between each two of the game's 60 steps; 90 and 120 never drop to 60 by themselves.
 - **In-between pictures** at 120: **Generated** (the default) builds each one from the two around it, following the
   motion, for about 1-1.5 ms of GPU instead of almost a whole picture. **Redrawn** is sharper.
-- In-between pictures at 90 and 120 (and the made ones at 30 and 60): every one that fits is made, picture by
-  picture. They never slow the game down, and nothing drops to 60 by itself for a few seconds. When fewer fit (a hot
-  phone, say), you see fewer. With Generated, a race with the HUD up never draws the scene twice. In the game's pause
-  at 120 on a warm Galaxy S25 Ultra the game used to fall to 30 a second for them (42 shown); now it keeps its own 52.
-  If the phone gets hot, lower the FPS or the graphics.
+- Generated doubles the game's pictures: one generated for each of its own, always (and at 30 too). Redrawn: one a
+  step, always. Nothing changes how many by itself, so the frame rate doesn't swing. With Generated the scene is never
+  drawn twice: where none can be generated (menus, the pause, movies) you see the game's own. At 60, frame generation
+  fills every refresh the game misses. If the phone gets hot, lower the FPS or the graphics.
 - **3D resolution racing** from 25 % to 100 %, with the HUD and the text sharp; bicubic, linear, sharp-pixel or FSR 1
   scaling.
 - **Low-end mode** (Auto, On, Off), and the game's own detail (world detail, car reflections, road reflection, motion
@@ -185,11 +184,10 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
   una imagen entre cada dos de los 60 pasos del juego; 90 y 120 nunca bajan solos a 60.
 - **Cuadros intermedios** a 120: **Generados** (de fábrica) arma cada uno con los dos que lo rodean, siguiendo el
   movimiento, por 1-1,5 ms de GPU en vez de casi una imagen entera. **Recalculados** es más nítido.
-- Los cuadros intermedios a 90 y 120 (y los armados a 30 y a 60): se hacen todos los que entran, cuadro a cuadro.
-  Nunca frenan al juego, y nada baja solo a 60 por unos segundos. Si entran menos (un teléfono caliente, por ejemplo),
-  se ven menos. Con Generados, en carrera con el HUD nunca se dibuja la escena dos veces. En la pausa del juego a 120,
-  en un Galaxy S25 Ultra tibio, el juego bajaba a 30 por segundo por ellos (se veían 42); ahora sigue en sus 52. Si el
-  teléfono se calienta, bajá los FPS o los gráficos.
+- Generados duplica los cuadros del juego: uno generado por cada uno propio, siempre (también a 30). Recalculados: uno
+  por paso, siempre. Nada cambia la cantidad solo, así los FPS no oscilan. Con Generados la escena nunca se dibuja dos
+  veces: donde no se puede generar (menús, pausa, películas) se ven los cuadros del juego. A 60, la generación rellena
+  cada refresco que el juego pierde. Si el teléfono se calienta, bajá los FPS o los gráficos.
 - **Resolución 3D en carrera** del 25 % al 100 %, con el HUD y los textos nítidos; escalado bicúbico, lineal, de píxeles
   nítidos o FSR 1.
 - **Modo gama baja** (Auto, Sí, No), y el detalle propio del juego (detalle del mundo, reflejos de los autos, reflejo

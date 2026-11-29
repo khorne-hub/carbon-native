@@ -29,9 +29,8 @@
 // picture; the load check (hfr_core.h LoadCheck) drops to an even 60 when
 // two pictures a step don't fit, and comes back. On Android a rate the player
 // chose (Target FPS 90/120) is kept instead (s_fixedRate): no load check, no
-// thermal rule and no even 60 for seconds; the steps that get an in-between
-// picture are all that fit, a half second at a time (video/between_share.h),
-// never at the cost of the game's own pictures.
+// thermal rule and no even 60 for seconds: every step its in-between picture,
+// always (with generated ones chosen, none: video/frame_gen.h makes them).
 //
 // NFSMW_HFR=1 (or Settings > Smooth Motion; on Android, a target above 60
 // in our frame-rate menu): on, where the hooks are connected. Diagnostics, as
@@ -187,12 +186,10 @@ namespace
     constexpr int64_t kCutHoldNs = core::LoadCheck::kCutHoldNs;
     // Android: the rate the player chose in our menu (90/120) is kept whatever the pictures cost or the phone's
     // temperature (the owner: "si yo elijo 120 fps que corra siempre así"; "que el juego corra a lo que dé el
-    // celular"): no even 60 from the load check, the thermal rule, our settings or the vblank lock's hold moving. The
-    // steps that get an in-between picture are all that fit (s_share), so the pictures shown stay between the game's
-    // own and the chosen rate, as the phone gives, and the in-between pictures never take the game under its own rate
-    // (the owner's Galaxy at 120 with its GPU held at 222 MHz: the pause menu's redrawn pictures took the game from ~50
-    // to 30 a second). Only a refresh grid measured anew (90 Hz) and a resume from the background still hold them back
-    // for kCutHoldNs (2 s), right after it, while the timing is measured again.
+    // celular"): no even 60 from the load check, the thermal rule, our settings or the vblank lock's hold moving; every
+    // step its in-between picture, a fixed number (2026-11-29: "que den lo que puedan dar con un valor fijo"). Only a
+    // refresh grid measured anew (90 Hz) and a resume from the background still hold them back for kCutHoldNs (2 s),
+    // right after it, while the timing is measured again.
     // NFSC_HFR_ADAPTIVE=1 (env.txt): the load check and the thermal rule as before (an A/B switch).
     bool s_fixedRate = false;
     // The chosen rate's share of steps with an in-between picture (video/between_share.h; main loop thread), from the
@@ -200,9 +197,10 @@ namespace
     // time: the game's real pictures, those after an in-between one, and their costs (as judged at 80 % of the top
     // clocks, or at the system's cap).
     video::BetweenShare s_share;
-    // NFSC_HFR_SHARE=0 (env.txt, an A/B switch): every step its in-between pictures at a chosen rate, whatever they cost the
-    // game (as in the 1.0.0 candidates).
-    const bool s_shareOn = [] { const char* v = std::getenv("NFSC_HFR_SHARE"); return !(v && v[0] == '0'); }();
+    // Off: at a chosen rate every step gets its in-between picture, whatever it costs (the owner, 2026-11-29: a fixed
+    // number of pictures, never one that changes by itself; the share made the pictures shown swing). NFSC_HFR_SHARE=1
+    // (env.txt, measuring): only the share that fits.
+    const bool s_shareOn = [] { const char* v = std::getenv("NFSC_HFR_SHARE"); return v && v[0] == '1'; }();
     struct ShareWindow
     {
         std::atomic<uint64_t> frames{ 0 }, between{ 0 }, withUs{ 0 }, withoutUs{ 0 };
@@ -473,17 +471,11 @@ namespace
         // camera, a race's end, the menus) Smooth Motion draws them as before.
         in.overloaded = s_load.Overloaded() || video::FrameGenMaking();
 #ifdef __ANDROID__
-        // With generated pictures chosen, never a redrawn scene in a race with the HUD up (the owner: two whole scenes
-        // a step, twice the GPU, more heat): the HUD seen in the last 3 s while racing keeps them off, so a moment
-        // without it (a part hidden, frame generation's own checks) doesn't bring them in. The menus, the pause, the
-        // movies and a race's start and end (no HUD) keep Smooth Motion's.
-        {
-            static int64_t hudSeen = 0;
-            if (video::FrameGenMaking())
-                hudSeen = in.nowNs;
-            if (hudSeen && in.nowNs - hudSeen < 3'000'000'000 && port::FrameGenWanted() && port::touch::RacingUnpaused())
-                in.overloaded = true;
-        }
+        // With generated pictures chosen, never a redrawn scene, anywhere (the owner, 2026-11-29): where none can be
+        // generated (the HUD down: the menus, the pause, the movies, the idle camera; a 90 Hz screen) only the game's
+        // own pictures are shown.
+        if (port::FrameGenWanted())
+            in.overloaded = true;
 #endif
         in.settleOn = !kApple;
         // A chosen rate: after a hitch (under a second) or our screens closing, only a few steps without in-between
@@ -1027,9 +1019,9 @@ namespace hfr
             // (Steady frame rate, port::SteadyWanted: the adaptive rule, the player's choice.)
             s_fixedRate = !(adaptive && adaptive[0] == '1') && !port::SteadyWanted();
             fprintf(stderr, "[hfr] %s\n", s_fixedRate ? "the chosen rate is kept: no going back to 60 for the load, the heat or our settings; "
-                                                        "in-between pictures for every step they fit in, never at the cost of the game's own "
+                                                        "an in-between picture every step, always "
                                                         "(2 s only after a resume or a new refresh grid; NFSC_HFR_ADAPTIVE=1: adaptive as before; "
-                                                        "NFSC_HFR_SHARE=0: every step, whatever they cost)"
+                                                        "NFSC_HFR_SHARE=1: only the share that fits, measuring)"
                                                       : "adaptive (NFSC_HFR_ADAPTIVE=1): back to 60 while two pictures a step don't fit or "
                                                         "the phone is hot");
         }
