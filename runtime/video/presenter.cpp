@@ -8488,16 +8488,17 @@ void main()
             }();
             const bool fg30 = FrameGenChosen() && GuestVblankDivider() == 2 && GuestVblank().HoldMultiple() == 2;
             static int lastFloor = -1;
-            // (Two refreshes: where the pairs fit on the Anbernic and the Moto, 65.5 ms from vblank to screen; from one, the
-            // hold grew to it over ~9 s of judder after 30 with frame generation was chosen in a race.)
-            const int floor = fg30 && floorOn ? 2 : 0;
+            // (Three refreshes past the one right after the vblank's: 65.5 ms from vblank to screen, where the pairs fit on
+            // the Anbernic and the Moto, heavy stretches of a race included (final17 grew to it: 59.9 a second, deviation
+            // 0.7). Two, 48.9 ms, missed in each heavy stretch: 2-7 s of 32-46 a second, QA of final18.)
+            const int floor = fg30 && floorOn ? 3 : 0;
             if (floor != lastFloor)
             {
                 lastFloor = floor;
                 GuestVblank().SetFloor(floor);
                 static int lines = 0;
                 if (lines++ < 20)
-                    fprintf(stderr, "[framegen] at 30: the hold %s\n", floor ? "a refresh past the one right after the vblank's at least" : "from the refresh right after the vblank's");
+                    fprintf(stderr, "[framegen] at 30: the hold %s\n", floor ? "fixed three refreshes past the one right after the vblank's (65.5 ms at 60 Hz)" : "from the refresh right after the vblank's");
             }
             bool pace30 = paceOn;
             if (paceAlt > 0.0)
