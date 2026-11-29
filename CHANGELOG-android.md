@@ -126,6 +126,9 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
   something changed (save, discard or keep editing).
 - If the game closes because of an error, a screen says so and shares the log; the next start is in a safe mode.
 - **Share the log** (Settings, System), **Verify the game's files**, **Clear the shader cache**.
+- The log you share has what it takes to look into a problem without asking you: the phone and its chip, the game's
+  code, every setting and each change you made, the heat and the battery, how the last runs ended, and the session
+  before (where a closed game usually is). Nothing of yours and nothing of the game; under 10 MB.
 - **Check for updates:** at most once a day the app asks GitHub for the latest release and tells you at the next start.
   It sends nothing else and never downloads anything by itself; Settings, System turns it off.
 - Every official APK is signed with the same key (its fingerprint is in the README's **Official downloads**); a copy
@@ -284,6 +287,9 @@ La primera versión de NFS Carbon para Android: tu propia copia de Need for Spee
 - Si el juego se cierra por un error, una pantalla lo dice y comparte el registro; el siguiente arranque es en un modo
   seguro.
 - **Compartir registro** (Ajustes, Sistema), **Verificar archivos del juego**, **Borrar caché de shaders**.
+- El registro que compartís trae lo necesario para revisar un problema sin preguntarte: el teléfono y su chip, el
+  código del juego, cada ajuste y cada cambio que hiciste, el calor y la batería, cómo terminaron las últimas veces y la
+  sesión anterior (donde suele estar un cierre). Nada tuyo ni del juego; menos de 10 MB.
 - **Buscar actualizaciones:** una vez por día como mucho la app le pregunta a GitHub por la última release y te avisa en
   el próximo arranque. No envía nada más y nunca descarga nada sola; se apaga en Ajustes, Sistema.
 - Cada APK oficial está firmada con la misma clave (su huella está en **Descargas oficiales** del README); una copia

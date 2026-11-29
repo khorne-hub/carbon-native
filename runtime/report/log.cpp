@@ -699,8 +699,10 @@ namespace report
             out << (i ? ", " : "") << before[i] << (reported.count(before[i]) ? " (with a report)" : "");
         out << (before.empty() ? "none" : "") << "\n\n";
         out << "==== " << s_logPath.filename().string() << " (this session: its beginning) ====\n";
+        // (Up to 64 KB more than where the app's copy will start: what this session writes meanwhile moves that
+        // start on, and a few lines twice beat a gap.)
         if (size > kAppTail)
-            AppendParts(out, s_logPath, size - kAppTail, kCurrentHead, 0);
+            AppendParts(out, s_logPath, size - kAppTail + (64 << 10), kCurrentHead, 0);
         else
             out << "[export] this session is short: the app puts all of it below, under \"==== " << s_logPath.filename().string() << " ====\"\n";
         for (size_t i = 0; i < before.size(); i++)
