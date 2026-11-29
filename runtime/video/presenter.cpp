@@ -8489,7 +8489,9 @@ void main()
             }();
             const bool fg30 = FrameGenChosen() && GuestVblankDivider() == 2 && GuestVblank().HoldMultiple() == 2;
             static int lastFloor = -1;
-            const int floor = fg30 && floorOn ? 1 : 0;
+            // (Two refreshes: where the pairs fit on the Anbernic and the Moto, 65.5 ms from vblank to screen; from one, the
+            // hold grew to it over ~9 s of judder after 30 with frame generation was chosen in a race.)
+            const int floor = fg30 && floorOn ? 2 : 0;
             if (floor != lastFloor)
             {
                 lastFloor = floor;
