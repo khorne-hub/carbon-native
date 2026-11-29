@@ -863,9 +863,13 @@ namespace video
                     p.windowAt = at;
                     p.spare = -1;
                 }
-                else if (double(want - at) > 4.0 * stepNs * double(GuestVblankDivider()))
+                else if (double(want - at) > stepNs * double(GuestVblankDivider()) + refresh / 2.0)
                 {
-                    p.anew++;  // the world well ahead of the pictures (a load's first frames): from here
+                    // More than a guest vblank past its own refresh: after a hitch (a picture that came later than that
+                    // moved the pace on) or with the world ahead of the pictures (a load's first frames). Shown on its
+                    // own refresh and the pace starts there: one jerk, not a hitch's delay kept from then on (on the Moto
+                    // g06 at 30 the pictures were held 84 ms on average).
+                    p.anew++;
                     want = at;
                 }
                 else if (want > at)
