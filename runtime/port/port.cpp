@@ -13,6 +13,7 @@
 
 #include <apu/audio.h>
 #include <cpu/guest_time.h>
+#include <report/report.h>
 #include <ui/ui.h>
 #include <video/gpu_driver.h>
 #include <video/presenter.h>
@@ -201,6 +202,18 @@ namespace port
 
     void Update()
     {
+        // NFSC_TEST_SHARE=<s> (testing, env.txt): <s> seconds in, the file Share the log hands the app
+        // (logs/share.txt) is made, without the app's share sheet.
+        static double testShareAt = [] {
+            const char* v = std::getenv("NFSC_TEST_SHARE");
+            return v ? std::atof(v) : -1.0;
+        }();
+        if (testShareAt >= 0.0 && report::SessionSeconds() >= testShareAt)
+        {
+            testShareAt = -1.0;
+            report::FlushLog();
+            report::ComposeShareFile();
+        }
         menu::Watch();
         padmap::Poll();
         FreezeUnderOurScreens();
