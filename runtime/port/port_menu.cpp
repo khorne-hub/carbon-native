@@ -1019,8 +1019,10 @@ namespace port
                                 "halfway: sharper, but it costs nearly one more frame; if the game started at 60, from the next "
                                 "start.")))
                         P().frameGen = k == 0 ? 1 : 2;
-                    if (k == 1)  // (redrawn: Smooth Motion, from the next start when the game started without it)
-                        RestartMark(L("Cuadros intermedios", "In-between pictures"), RedrawnWaits());
+                    // (Redrawn: Smooth Motion, from the next start only when the game started without it; the mark only
+                    // then, since otherwise they start right away.)
+                    if (k == 1 && RedrawnWaits())
+                        RestartMark(L("Cuadros intermedios", "In-between pictures"), true);
                 }
                 // Steady frame rate (the MH ports'). Live (at 90/120 redrawn: from the next start).
                 if (P().fps == 60 || P().fps > 60)
