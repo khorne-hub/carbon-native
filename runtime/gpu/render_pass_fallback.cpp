@@ -7,7 +7,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -69,8 +71,25 @@ namespace rpfb
         std::unordered_map<VkImageView, std::vector<FbKey>> s_viewFramebuffers;  // the framebuffers holding each view
         unsigned s_passCount = 0, s_fbCount = 0, s_fbLive = 0;
         std::atomic<unsigned long long> s_begun{ 0 };
+        std::atomic<unsigned> s_pipelineCount{ 0 };
         bool s_loggedUnknownView = false, s_loggedResolveMode = false, s_loggedDepthResolve = false, s_loggedViewMask = false,
-             s_loggedTwoViews = false, s_loggedFailure = false;
+             s_loggedTwoViews = false, s_loggedFailure = false, s_loggedGap = false, s_loggedPipelineFailure = false;
+
+        // NFSMW_VULKAN_1_1=1 (testing, env.txt): the device is taken as a Vulkan 1.1 one (presenter.cpp), so render passes.
+        bool Vulkan11Test()
+        {
+            static const bool on = [] { const char* v = std::getenv("NFSMW_VULKAN_1_1"); return v && v[0] == '1'; }();
+            return on;
+        }
+
+        // s_mutex held: a colour slot with no attachment between used ones (VK_ATTACHMENT_UNUSED stays there), once.
+        void NoteGap(const char* where)
+        {
+            if (s_loggedGap)
+                return;
+            s_loggedGap = true;
+            fprintf(stderr, "[video] render passes: %s with an empty colour slot between used ones (left unused there)\n", where);
+        }
 
         bool PowerOfTwoOrZero(unsigned v) { return (v & (v - 1)) == 0; }
 
@@ -167,10 +186,24 @@ namespace rpfb
         }
 
         // s_mutex held: a render pass for pipelines drawn into these attachments (ops and layouts don't matter to
-        // compatibility; the single subpass's resolves don't either).
-        VkRenderPass PipelinePass(uint32_t colorCount, const VkFormat* colorFormats, VkFormat depthFormat, VkSampleCountFlagBits samples)
+        // compatibility; the single subpass's resolves don't either). Colour slots without a format after the last
+        // one with a format are left out of the subpass (`usedColors`: how many it has), as CmdBeginRendering leaves
+        // out slots without a view after the last one with a view: the two stay compatible, and no
+        // VK_ATTACHMENT_UNUSED colour reference reaches the driver where it can be avoided. (PowerVR's BXM-8-256 driver,
+        // Vulkan 1.1.170, crashed in vkCreateGraphicsPipelines on the game's first pipeline: 1 colour + 3 unused slots
+        // and a depth attachment; the address it read looked like the heap's header just before a 32-byte block, as
+        // reading the attachments' array at the unused slot's index, -1, would.)
+        VkRenderPass PipelinePass(uint32_t colorCount, const VkFormat* colorFormats, VkFormat depthFormat, VkSampleCountFlagBits samples,
+            uint32_t* usedColors = nullptr)
         {
             colorCount = std::min(colorCount, kMaxColors);
+            while (colorCount && (!colorFormats || colorFormats[colorCount - 1] == VK_FORMAT_UNDEFINED))
+                colorCount--;
+            if (usedColors)
+                *usedColors = colorCount;
+            for (uint32_t i = 0; i < colorCount; i++)
+                if (colorFormats[i] == VK_FORMAT_UNDEFINED)
+                    NoteGap("a pipeline");
             VkAttachmentDescription att[kMaxAttachments];
             VkAttachmentReference colorRefs[kMaxColors];
             VkAttachmentReference depthRef{};
@@ -251,11 +284,12 @@ namespace rpfb
         const bool has = std::any_of(exts.begin(), exts.end(),
             [](const VkExtensionProperties& e) { return std::strcmp(e.extensionName, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) == 0; });
         const char* v = std::getenv("NFSMW_RENDER_PASSES");
-        const bool forced = v && v[0] == '1', never = v && v[0] == '0';
+        const bool forced = (v && v[0] == '1') || Vulkan11Test(), never = v && v[0] == '0';
         const bool on = never ? false : forced || !has;
         if (why)
             *why = !has ? (never ? "the device lacks VK_KHR_dynamic_rendering (NFSMW_RENDER_PASSES=0: not replaced)"
                                  : "the device lacks VK_KHR_dynamic_rendering")
+                 : Vulkan11Test() ? "NFSMW_VULKAN_1_1=1 (the device taken as a Vulkan 1.1 one), on a device with VK_KHR_dynamic_rendering"
                  : forced ? "NFSMW_RENDER_PASSES=1, on a device with VK_KHR_dynamic_rendering" : "";
         return on;
     }
@@ -273,7 +307,11 @@ namespace rpfb
     {
         const bool resuming = (ri->flags & VK_RENDERING_RESUMING_BIT_KHR) != 0;
         const bool suspending = (ri->flags & VK_RENDERING_SUSPENDING_BIT_KHR) != 0;
-        const uint32_t colorCount = std::min(ri->colorAttachmentCount, kMaxColors);
+        // (Slots without a view after the last one with a view are left out, as PipelinePass leaves out the ones without
+        // a format.)
+        uint32_t colorCount = std::min(ri->colorAttachmentCount, kMaxColors);
+        while (colorCount && ri->pColorAttachments[colorCount - 1].imageView == VK_NULL_HANDLE)
+            colorCount--;
         VkAttachmentDescription att[kMaxAttachments];
         VkImageView views[kMaxAttachments];
         VkClearValue clears[kMaxAttachments];
@@ -319,6 +357,7 @@ namespace rpfb
                 fk.Push(uint64_t(a.imageView));
                 if (a.imageView == VK_NULL_HANDLE)
                 {
+                    NoteGap("a pass");
                     colorRefs[i] = { VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_UNDEFINED };
                     pk.Push(~0u);
                     continue;
@@ -439,15 +478,25 @@ namespace rpfb
         if (!s_on)
             return vkCreateGraphicsPipelines(device, cache, count, infos, allocator, pipelines);
         std::vector<VkGraphicsPipelineCreateInfo> copies(infos, infos + count);
-        // The rendering info taken out of each chain while the pipelines are made (the caller's structs, put back after).
+        // Colour blend states cut to the subpass's colour attachments (its attachmentCount must equal theirs).
+        std::vector<VkPipelineColorBlendStateCreateInfo> blends(count);
+        // The rendering info taken out of each chain while the pipelines are made (the caller's structs, put back after;
+        // every chain of ours has it first, so this only happens for another caller's).
         struct Unlinked
         {
             VkBaseOutStructure* prev;
             VkBaseOutStructure* node;
         };
         std::vector<Unlinked> unlinked;
-        for (VkGraphicsPipelineCreateInfo& c : copies)
+        // The first pipelines, and each one that made a new render pass, in the log step by step: should a driver
+        // crash in vkCreateGraphicsPipelines, its last line says which.
+        std::string detail;
+        bool logged = false;
+        unsigned number = 0;
+        for (uint32_t k = 0; k < count; k++)
         {
+            VkGraphicsPipelineCreateInfo& c = copies[k];
+            number = s_pipelineCount.fetch_add(1, std::memory_order_relaxed) + 1;
             if (c.renderPass != VK_NULL_HANDLE)
                 continue;
             VkBaseOutStructure* prev = nullptr;
@@ -471,15 +520,55 @@ namespace rpfb
             const VkSampleCountFlagBits samples = c.pMultisampleState ? c.pMultisampleState->rasterizationSamples : VK_SAMPLE_COUNT_1_BIT;
             const VkFormat depthFormat = !rci ? VK_FORMAT_UNDEFINED
                 : rci->depthAttachmentFormat != VK_FORMAT_UNDEFINED ? rci->depthAttachmentFormat : rci->stencilAttachmentFormat;
+            uint32_t used = 0;
+            bool newPass = false;
             {
                 std::lock_guard lock(s_mutex);
-                c.renderPass = PipelinePass(rci ? rci->colorAttachmentCount : 0, rci ? rci->pColorAttachmentFormats : nullptr, depthFormat, samples);
+                const unsigned before = s_passCount;
+                c.renderPass = PipelinePass(rci ? rci->colorAttachmentCount : 0, rci ? rci->pColorAttachmentFormats : nullptr, depthFormat,
+                    samples, &used);
+                newPass = s_passCount != before;
             }
             c.subpass = 0;
+            const uint32_t blendCount = c.pColorBlendState ? c.pColorBlendState->attachmentCount : 0;
+            if (c.pColorBlendState && blendCount != used)
+            {
+                blends[k] = *c.pColorBlendState;
+                blends[k].attachmentCount = std::min(blendCount, used);
+                if (!blends[k].attachmentCount)
+                    blends[k].pAttachments = nullptr;
+                c.pColorBlendState = &blends[k];
+            }
+            if (number <= 4 || newPass)
+            {
+                std::string formats;
+                for (uint32_t i = 0; rci && i < rci->colorAttachmentCount; i++)
+                    formats += std::to_string(rci->pColorAttachmentFormats ? int(rci->pColorAttachmentFormats[i]) : 0) +
+                        (i + 1 < rci->colorAttachmentCount ? " " : "");
+                detail += std::format("{}pipeline {}: colour formats [{}] -> {} attachments, depth {}, {} samples, blend states {} -> {}, "
+                                      "render pass {}{}",
+                    detail.empty() ? "" : "; ", number, formats, used, int(depthFormat), int(samples), blendCount,
+                    c.pColorBlendState ? c.pColorBlendState->attachmentCount : 0, newPass ? "new" : "kept",
+                    c.renderPass ? "" : " (none: vkCreateRenderPass failed)");
+                logged = true;
+            }
         }
+        if (logged)
+            fprintf(stderr, "[video] render passes: %s; the driver makes it now\n", detail.c_str());
         const VkResult r = vkCreateGraphicsPipelines(device, cache, count, copies.data(), allocator, pipelines);
         for (const Unlinked& u : unlinked)
             u.prev->pNext = u.node;
+        if (logged)
+            fprintf(stderr, "[video] render passes: pipeline %u made (%d)\n", number, int(r));
+        else if (r != VK_SUCCESS)
+        {
+            std::lock_guard lock(s_mutex);
+            if (!s_loggedPipelineFailure)
+            {
+                s_loggedPipelineFailure = true;
+                fprintf(stderr, "[video] render passes: pipeline %u: vkCreateGraphicsPipelines failed (%d)\n", number, int(r));
+            }
+        }
         return r;
     }
 

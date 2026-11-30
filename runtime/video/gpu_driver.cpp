@@ -297,12 +297,12 @@ namespace video::driver
         return r == VK_SUCCESS ? true : SDL_SetError("vkCreateAndroidSurfaceKHR: %d", int(r));
     }
 
-    void DeviceMade(VkPhysicalDevice physical)
+    void DeviceMade(VkPhysicalDevice physical, uint32_t apiVersion)
     {
         VkPhysicalDeviceProperties props;
         vkGetPhysicalDeviceProperties(physical, &props);
         std::string driver;
-        if (props.apiVersion >= VK_API_VERSION_1_2)
+        if (apiVersion >= VK_API_VERSION_1_2)
         {
             VkPhysicalDeviceDriverProperties dp{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
             VkPhysicalDeviceProperties2 p2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };

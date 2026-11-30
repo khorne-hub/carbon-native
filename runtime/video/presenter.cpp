@@ -219,6 +219,12 @@ namespace video
         std::mutex s_queueMutex;
         VulkanContext s_context{};
         bool s_contextReady = false;
+        // The Vulkan version the instance asks for: what a device's features are used up to (its own version, at most
+        // this). NFSMW_VULKAN_1_1=1 (testing, env.txt): 1.1, and render passes (gpu/render_pass_fallback.h): a newer
+        // device used as a Vulkan 1.1 driver is, so the validation layer checks what such a driver gets.
+        const bool s_vulkan11Test = [] { const char* v = std::getenv("NFSMW_VULKAN_1_1"); return v && v[0] == '1'; }();
+        const uint32_t s_appApi = s_vulkan11Test ? VK_API_VERSION_1_1 : VK_API_VERSION_1_2;
+        uint32_t UsableApi(uint32_t deviceApi) { return std::min(deviceApi, s_appApi); }
         uint32_t s_frameIndex = 0;
 
         // The source image the front buffer is copied into before scaling.
@@ -2112,7 +2118,17 @@ namespace video
             if (s_identityOnTurned)
                 info.preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;
 #endif
+            // Opaque where the surface offers it; else what it does offer (Android's surfaces: inherit only, the
+            // window's own opacity, which is opaque).
             info.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+            if (!(caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR))
+                for (VkCompositeAlphaFlagBitsKHR a : { VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+                         VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR })
+                    if (caps.supportedCompositeAlpha & a)
+                    {
+                        info.compositeAlpha = a;
+                        break;
+                    }
             // V-Sync off: mailbox (no tearing, newest frame) where there is
             // one, else immediate.
             info.presentMode = VK_PRESENT_MODE_FIFO_KHR;
@@ -5060,7 +5076,7 @@ void main()
                 // Mesa's Dozen (Vulkan on Direct3D 12: Windows, WSL) lists GPUs
                 // a native driver may list too.
                 bool dozen = false;
-                if (props.apiVersion >= VK_API_VERSION_1_2)
+                if (UsableApi(props.apiVersion) >= VK_API_VERSION_1_2)
                 {
                     VkPhysicalDeviceDriverProperties driver{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
                     VkPhysicalDeviceProperties2 props2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
@@ -5202,7 +5218,9 @@ void main()
 
         VkApplicationInfo app{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
         app.pApplicationName = SB_APP_NAME;
-        app.apiVersion = VK_API_VERSION_1_2;
+        app.apiVersion = s_appApi;
+        if (s_vulkan11Test)
+            fprintf(stderr, "[video] NFSMW_VULKAN_1_1=1: Vulkan 1.1 asked for (a test: the device used as a 1.1 driver is)\n");
         VkInstanceCreateInfo ici{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
         ici.flags = portability ? VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR : 0;
         ici.pApplicationInfo = &app;
@@ -5331,6 +5349,18 @@ void main()
         s_hdrMetadataExt = hdrMetadata;
         if (hdrMetadata)
             devExts.push_back(VK_EXT_HDR_METADATA_EXTENSION_NAME);
+        // An image's list of view formats (VkImageFormatListCreateInfo, the renderer's mutable-format images): core in
+        // Vulkan 1.2; before, only with VK_KHR_image_format_list enabled, and left out of the image where the device
+        // hasn't it (a hint only).
+        bool imageFormatList = UsableApi(props.apiVersion) >= VK_API_VERSION_1_2;
+        if (!imageFormatList)
+            for (auto& e : avail)
+                if (strcmp(e.extensionName, VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME) == 0)
+                {
+                    imageFormatList = true;
+                    devExts.push_back(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
+                    break;
+                }
 #ifdef __ANDROID__
         // nfsc-gpu6: the Qualcomm extensions the device lists (once, for the log); NFSMW_TILE_PROPS=1 enables
         // VK_QCOM_tile_properties (a query only) for the renderer's tile sizes.
@@ -5460,7 +5490,7 @@ void main()
             {
                 VkPhysicalDeviceProperties base{};
                 vkGetPhysicalDeviceProperties(s_physical, &base);
-                if (base.apiVersion >= VK_API_VERSION_1_2)
+                if (UsableApi(base.apiVersion) >= VK_API_VERSION_1_2)
                 {
                     VkPhysicalDeviceDriverProperties driver{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
                     VkPhysicalDeviceProperties2 props2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
@@ -5529,7 +5559,7 @@ void main()
         if (occlusion)
         {
             occlusionCounting = supported.occlusionQueryPrecise;
-            if (occlusionCounting && props.apiVersion >= VK_API_VERSION_1_2)
+            if (occlusionCounting && UsableApi(props.apiVersion) >= VK_API_VERSION_1_2)
             {
                 VkPhysicalDeviceFeatures2 features2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
                 features2.pNext = &hostQueryReset;
@@ -5586,7 +5616,7 @@ void main()
             return false;
         }
 #ifdef __ANDROID__
-        video::driver::DeviceMade(s_physical);  // (the driver in use, in the log)
+        video::driver::DeviceMade(s_physical, UsableApi(props.apiVersion));  // (the driver in use, in the log)
 #endif
         vkGetDeviceQueue(s_device, s_queueFamily, 0, &s_queue);
 #ifdef __ANDROID__
@@ -5595,7 +5625,7 @@ void main()
 #endif
         pushfb::SetDevice(s_device, pushExt);
         rpfb::SetDevice(s_device, renderPasses);
-        gpu::renderer::SetShaderTarget(props.apiVersion);
+        gpu::renderer::SetShaderTarget(UsableApi(props.apiVersion));
         if (s_hdrMetadataExt)
             s_setHdrMetadata = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(s_device, "vkSetHdrMetadataEXT"));
         if (!s_setHdrMetadata)
@@ -5706,6 +5736,8 @@ void main()
             renderPasses ? rpfb::CmdEndRendering : (PFN_vkCmdEndRenderingKHR)vkGetDeviceProcAddr(s_device, "vkCmdEndRenderingKHR"), rateW, rateH,
             occlusionCounting,
             hostQueryReset.hostQueryReset ? (PFN_vkResetQueryPool)vkGetDeviceProcAddr(s_device, "vkResetQueryPool") : nullptr };
+        s_context.apiVersion = UsableApi(props.apiVersion);
+        s_context.imageFormatList = imageFormatList;
 #ifdef _WIN32
         s_context.integratedGpuDefaults = integratedGpuDefaults;
 #endif
@@ -5739,7 +5771,7 @@ void main()
                     : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU ? "virtual"
                     : props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ? "software" : "other";
                 std::string driver = std::format("driver version {:08X}", props.driverVersion);
-                if (props.apiVersion >= VK_API_VERSION_1_2)
+                if (UsableApi(props.apiVersion) >= VK_API_VERSION_1_2)
                 {
                     VkPhysicalDeviceDriverProperties driverProps{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
                     VkPhysicalDeviceProperties2 props2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
@@ -5780,7 +5812,7 @@ void main()
                     "Properties > General > Game Resolution to Native in Steam.", mode->w, mode->h, nativeW, nativeH);
         }
         s_uiReady = ui::Initialize(s_window, { s_instance, s_physical, s_device, s_queueFamily, s_queue, &s_queueMutex,
-            std::min<uint32_t>(VK_API_VERSION_1_2, props.apiVersion), TargetFormat() });
+            UsableApi(props.apiVersion), TargetFormat() });
         if (!s_resolutionHint.empty())
         {
             fprintf(stderr, "[video] %s\n", s_resolutionHint.c_str());

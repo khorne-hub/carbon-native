@@ -40,7 +40,7 @@ namespace video::driver
     bool CreateSurface(SDL_Window* window, VkInstance instance, VkSurfaceKHR* surface);
     // The device is made: the driver in use, in the log (and the bug reports' system lines); a player's driver that
     // didn't load is given up.
-    void DeviceMade(VkPhysicalDevice physical);
+    void DeviceMade(VkPhysicalDevice physical, uint32_t apiVersion);
     // The player's driver couldn't make the instance, find a device or make it (`what`): given up, and the app
     // started again on the system's. False when the system's runs (nothing done).
     bool Failed(const char* what);

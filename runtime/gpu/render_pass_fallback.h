@@ -13,9 +13,17 @@
 // and frame generation goes through; a view made elsewhere (the swapchain's images have no CreateImage) is as large
 // as the render area.
 //
+// Colour slots past the last one in use (no view when begun, no format in a pipeline) are left out of the subpass, so
+// no VK_ATTACHMENT_UNUSED colour reference reaches the driver unless a slot in between is empty (1.0.0.2: PowerVR's
+// BXM-8-256 driver crashed making the game's first pipeline, 1 colour attachment and 3 unused slots); a pipeline's
+// colour blend state is cut to match. The first pipelines, and each that makes a new render pass, are logged before
+// and after the driver makes them.
+//
 // With the extension present nothing changes: the wrappers call Vulkan directly. NFSMW_RENDER_PASSES=1 (env.txt)
 // uses render passes even where the extension exists (to check them on a device that has it); =0 never (the device
-// then needs the extension, as before 1.0.0.1).
+// then needs the extension, as before 1.0.0.1). NFSMW_VULKAN_1_1=1 (testing): the instance asks for Vulkan 1.1 and
+// render passes are used, so a newer device runs as a Vulkan 1.1 driver would be used (SPIR-V 1.3, no 1.2 features,
+// only the extensions enabled): with the validation layer, what such a driver gets is checked.
 #pragma once
 
 #include <vulkan/vulkan.h>

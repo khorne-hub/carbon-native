@@ -688,6 +688,10 @@ namespace gpu::renderer
 
         void DestroyImage(Image& img);
 
+        // An image's list of view formats, as its create info's pNext: nullptr where the device can't take one
+        // (before Vulkan 1.2 without VK_KHR_image_format_list).
+        const void* FormatList(const VkImageFormatListCreateInfo* list) { return s_vk->imageFormatList ? list : nullptr; }
+
         // `imageNext`, `viewNext`: chained to the image's and its view's create infos.
         // `fallible`: an image or view the device turns down returns an empty
         // Image (nothing kept) instead of aborting.
@@ -832,6 +836,10 @@ namespace gpu::renderer
             VkCommandBuffer cmd = VK_NULL_HANDLE;
             VkFence fence = VK_NULL_HANDLE;
             bool inFlight = false;
+            // Given to vkQueueSubmit (under s_submitMutex): with the recorder thread (NFSMW_DEFER_CMD) a submission is in
+            // flight before that, and the completion thread waits for it before it looks at the fence (a fence
+            // vkQueueSubmit is given is the caller's alone meanwhile: the validation layer's threading error).
+            bool queued = false;
             // Texture uploads put ahead of the submission (HoistUpload): recorded directly on the command processor
             // (its own pool), submitted before `cmd` in the same vkQueueSubmit. preOpen: begun, not ended yet;
             // preUsed: goes with this submission (set before its job is closed, read by the recorder).
@@ -1378,7 +1386,9 @@ namespace gpu::renderer
                 {
                     std::lock_guard lock(s_submitMutex);
                     sub.submitted = std::chrono::steady_clock::now();
+                    sub.queued = true;
                 }
+                s_submitCv.notify_all();
                 s_recNs.fetch_add(replayNs + uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()),
                     std::memory_order_relaxed);
                 {
@@ -1412,6 +1422,10 @@ namespace gpu::renderer
             }
             vkResetFences(s_dev, 1, &sub.fence);
             sub.preUsed = false;  // (its last submission has retired)
+            {
+                std::lock_guard lock(s_submitMutex);
+                sub.queued = false;
+            }
             s_cmd = sub.cmd;
             s_deferNow = s_deferCmd && (!s_deferAlt || s_frame / 120 % 2 == 1);
             if (s_deferNow)
@@ -1691,6 +1705,8 @@ namespace gpu::renderer
             {
                 std::lock_guard lock(s_submitMutex);
                 sub.inFlight = true;
+                if (!s_deferNow)
+                    sub.queued = true;  // (the recorder's own once it has submitted it)
                 sub.submitted = std::chrono::steady_clock::now();
                 if (s_inFlight.empty())
                     s_emptyUs += std::chrono::duration<double, std::micro>(sub.submitted - s_emptySince).count();
@@ -1846,6 +1862,10 @@ namespace gpu::renderer
                     slot = s_inFlight.front();
                 }
                 Submission& sub = s_submissions[slot];
+                {
+                    std::unique_lock lock(s_submitMutex);
+                    s_submitCv.wait(lock, [&] { return sub.queued; });
+                }
                 // Publish writes as the GPU passes their events; block on the
                 // fence once none is left to watch.
                 size_t done = 0;
@@ -6837,7 +6857,7 @@ void main()
                             (t.attachable ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0),
                         cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT,
                         VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT | (cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0),
-                        1, &list, &sampled, cube);
+                        1, FormatList(&list), &sampled, cube);
                     VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
                     vci.image = t.image.image;
                     vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -8882,7 +8902,7 @@ void main()
             VkImageViewUsageCreateInfo sampled{ VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr, VK_IMAGE_USAGE_SAMPLED_BIT };
             low.image = CreateImage(VK_IMAGE_TYPE_2D, t.format, { low.width, low.height, 1 }, 1,
                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_VIEW_TYPE_2D,
-                VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 1, &list, &sampled, true);
+                VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 1, FormatList(&list), &sampled, true);
             if (!low.image.image)
             {
                 t.low.reset();
@@ -9400,7 +9420,7 @@ void main()
             d->image = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, { width, height, 1 }, 1,
                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                     (s_frontFragMode ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0), VK_IMAGE_VIEW_TYPE_2D,
-                VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 1, &list, &sampled, true);
+                VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, 1, FormatList(&list), &sampled, true);
             if (!d->image.image)
             {
                 *d = FrontDirect{};
@@ -12882,11 +12902,11 @@ void main()
             // copy, one more full write and read of the texture.
             s_scaled.scratchSize = VkDeviceSize(s_scaled.scale.HostPixels(1600, 1600)) * 4;
             {
-                // (The image's format list is Vulkan 1.2.)
+                // (The image's format list is Vulkan 1.2, or VK_KHR_image_format_list.)
                 const char* v = std::getenv("NFSMW_SCALED_DIRECT");
                 VkFormatProperties fp;
                 vkGetPhysicalDeviceFormatProperties(s_vk->physical, VK_FORMAT_R32_UINT, &fp);
-                s_scaled.direct = !(v && v[0] == '0') && props.apiVersion >= VK_API_VERSION_1_2 &&
+                s_scaled.direct = !(v && v[0] == '0') && s_vk->imageFormatList &&
                     (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
                 for (uint32_t f = 0; f < 64 && s_scaled.direct; f++)
                 {
@@ -13473,8 +13493,13 @@ void main()
 
         uint32_t DriverId(const VkPhysicalDeviceProperties& props)
         {
-            if (props.apiVersion < VK_API_VERSION_1_2)
-                return 0;
+            // Before Vulkan 1.2 (the version used: s_vk->apiVersion) there is no driver ID to ask for: ARM's and
+            // Imagination's own drivers are told by their vendor (the old Mali and PowerVR drivers that draw with render
+            // passes get ARM's settings as the newer Mali drivers do: pipelines one at a time, among others).
+            if (std::min(props.apiVersion, s_vk->apiVersion ? s_vk->apiVersion : props.apiVersion) < VK_API_VERSION_1_2)
+                return props.vendorID == 0x13B5 ? uint32_t(VK_DRIVER_ID_ARM_PROPRIETARY)
+                    : props.vendorID == 0x1010  ? uint32_t(VK_DRIVER_ID_IMAGINATION_PROPRIETARY)
+                                                : 0u;
             VkPhysicalDeviceDriverProperties driver{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
             VkPhysicalDeviceProperties2 props2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
             props2.pNext = &driver;
@@ -13706,7 +13731,8 @@ void main()
             gpu::SetScalarRegistersDefault(DriverId(props) == VK_DRIVER_ID_AMD_PROPRIETARY ? 2u : 0u);
             {
                 const char* v = std::getenv("NFSMW_SERIAL_PIPELINES");
-                s_serialPipelines = v ? v[0] == '1' : DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY;
+                // (Also wherever render passes stand in for dynamic rendering: Vulkan 1.1 drivers, older ones.)
+                s_serialPipelines = v ? v[0] == '1' : DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY || rpfb::On();
                 if (s_constPack < 0)
                     s_constPack = DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY ? 1 : 0;
                 if (s_constPack)
@@ -13776,7 +13802,8 @@ void main()
                 if (s_envThrottle > 1)
                     fprintf(stderr, "[renderer] the cars' reflection cube: a third of its faces a frame (%u)\n", s_envThrottle);
                 if (s_serialPipelines)
-                    fprintf(stderr, "[renderer] pipelines created one at a time (%s)\n", v ? "NFSMW_SERIAL_PIPELINES" : "ARM's driver");
+                    fprintf(stderr, "[renderer] pipelines created one at a time (%s)\n", v ? "NFSMW_SERIAL_PIPELINES"
+                        : DriverId(props) == VK_DRIVER_ID_ARM_PROPRIETARY ? "ARM's driver" : "render passes: an older driver");
             }
             fprintf(stderr, "[renderer] shader registers: %s\n",
                 gpu::ScalarRegisters() == 3u ? "variables" : gpu::ScalarRegisters() == 0u ? "array"
@@ -13856,7 +13883,7 @@ void main()
             VkBufferCreateInfo bci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
             bci.size = s_ringSize;
             bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
             // Texture uploads copy the untiled texels from the ring into
             // their images (vkCmdCopyBufferToImage), which needs TRANSFER_SRC:
             // without it the validation layer reports
@@ -13865,8 +13892,9 @@ void main()
             // ring (vkCmdCopyImageToBuffer), which needs TRANSFER_DST
             // (VUID-vkCmdCopyImageToBuffer-dstBuffer-00191).
             // The drivers met so far copy anyway; a new driver needn't.
-            // Windows only for now, so the other platforms stay as they are;
-            // the spec wants it everywhere.
+            // Windows and Android (1.0.0.2: the validation layer's error on
+            // every upload there too) for now, so the other platforms stay as
+            // they are; the spec wants it everywhere.
             bci.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 #endif
             Check(vkCreateBuffer(s_dev, &bci, nullptr, &s_ring), "vkCreateBuffer(ring)");

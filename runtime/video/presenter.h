@@ -221,6 +221,10 @@ namespace video
         // NFSMW_TILE_PROPS=1 (measurement, Adreno): vkGetDynamicRenderingTilePropertiesQCOM where the device has
         // VK_QCOM_tile_properties (the renderer logs each pass kind's tile size once); nullptr otherwise.
         PFN_vkGetDynamicRenderingTilePropertiesQCOM tileProperties = nullptr;
+        // The Vulkan version used: the device's, at most the instance's (1.2; 1.1 with NFSMW_VULKAN_1_1=1).
+        uint32_t apiVersion = 0;
+        // VkImageFormatListCreateInfo may be chained to an image (Vulkan 1.2, or VK_KHR_image_format_list enabled).
+        bool imageFormatList = false;
     };
 
     // nullptr when running headless.
