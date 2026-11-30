@@ -41,6 +41,7 @@
 #if defined(__ANDROID__) && SB_GAME_CARBON
 #include <game/hud_layout.h>  // nfsc-android: the HUD's parts the player moved (not parked, not clipped)
 #include <game/carbon/car_cube.h>  // nfsc-cubo: the cars' reflections Off (the cube's draws left out)
+#include <game/movie_pacing.h>  // 1.0.0.2: no after-grade resolve left out while a movie plays
 #endif
 #ifdef __ANDROID__
 #include <port/port_settings.h>  // the PS1 look's wobble, the 3D resolution
@@ -11411,7 +11412,17 @@ void main()
                     s_afterGradeBase = s_regs[XE_GPU_REG_RB_COPY_DEST_BASE] & 0x1FFFFFFF;
                     s_afterGradeFrame = s_frame;
                     s_afterGradePending = true;
+                    // Never while a movie plays (an XMV frame in the last half second): the player draws each frame into a
+                    // 1280x720 target and resolves it here, the same shape, and the front end then draws that texture
+                    // (the boot logos and the cutscenes full screen, the tutorials and the crew over the garage) through
+                    // a fetch this watch doesn't see. Left out from the session's 600th frame on, the picture stayed
+                    // the one before it while the sound went on (1.0.0.2: a cutscene stuck, a tutorial showing the
+                    // garage; the title's attract movie stuck a second in, every time, on the Anbernic).
+                    const int64_t movieNs = game::LastMovieFrameNs();
+                    const bool moviePlaying = movieNs &&
+                        std::chrono::steady_clock::now().time_since_epoch() - std::chrono::nanoseconds(movieNs) < std::chrono::milliseconds(500);
                     s_afterGradeSkipped = skipAfterGrade && !port::P().gameMotionBlur && (skipAfterGrade == 1 || s_frame / 120 % 2 == 1) &&
+                        !moviePlaying &&
                         s_frame > s_afterGradeReadFrame + 600;  // (not in the first 600 frames either: the menus at the start read it)
                     if (s_afterGradeSkipped)
                     {

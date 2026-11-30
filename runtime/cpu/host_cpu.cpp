@@ -15,6 +15,7 @@
 #include <unordered_set>
 #include <unistd.h>
 #include <gpu/command_processor.h>
+#include <game/movie_pacing.h>
 #endif
 
 namespace hostcpu
@@ -203,6 +204,15 @@ namespace hostcpu
                 {
                     // Loaders: guest threads (not g2, the render thread) that read 1 MB or more in the last 2 s, or
                     // that the game gave a priority below normal; they stay loaders for 10 s after their last read.
+                    // None while a movie plays (an XMV frame in the last second): the player's threads read the movie
+                    // as they decode it (a 1280x720 WMV, ~0.8 MB a second) and were taken for loaders, its decoder on
+                    // the little cores at nice 10 (1.0.0.2: on the Moto g06 the PSA movie took 18 s for its 11.4,
+                    // the picture behind the sound; the decoder ~95 % of a little core).
+                    const int64_t movieNs = game::LastMovieFrameNs();
+                    const bool movie = movieNs &&
+                        std::chrono::steady_clock::now().time_since_epoch() - std::chrono::nanoseconds(movieNs) < std::chrono::seconds(1);
+                    if (movie)
+                        loaderUntil.clear();
                     for (const Seen& s : seen)
                     {
                         uint32_t id = 0;
@@ -217,7 +227,7 @@ namespace hostcpu
                             auto p = s_guestPriority.find(id);
                             priority = p == s_guestPriority.end() ? 0 : p->second;
                         }
-                        if (read >= (1u << 20) || priority < 0)
+                        if (!movie && (read >= (1u << 20) || priority < 0))
                             loaderUntil[s.tid] = tick + 40;
                     }
                     loaders.clear();
