@@ -13,6 +13,7 @@
 #include "edge_bars.h"
 #include "memory_plan.h"
 #include "pipeline_cache_header.h"
+#include "render_pass_fallback.h"  // Android port: render passes where dynamic rendering is missing
 #include "shader_translator.h"
 #include "zpd_report.h"
 #include "depth24_glsl.h"
@@ -151,7 +152,7 @@ namespace gpu::renderer
         void DestroyView(VkDevice dev, VkImageView view, const VkAllocationCallbacks* allocator)
         {
             pushfb::ForgetImageView(view);
-            vkDestroyImageView(dev, view, allocator);
+            rpfb::DestroyImageView(dev, view, allocator);
         }
         std::atomic<bool> s_spirv13{ false };  // Android port: shaders for a Vulkan 1.1 device
         bool s_decodeBC = false;  // Android port: no BC textures (or NFSMW_DECODE_BC=1): DXT decoded to RGBA8
@@ -709,7 +710,7 @@ namespace gpu::renderer
             ici.tiling = VK_IMAGE_TILING_OPTIMAL;  // (image memory blocks hold nothing linear)
             ici.usage = usage;
             ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            VkResult result = vkCreateImage(s_dev, &ici, nullptr, &img.image);
+            VkResult result = rpfb::CreateImage(s_dev, &ici, nullptr, &img.image);
             if (fallible && result != VK_SUCCESS)
                 return {};
             Check(result, "vkCreateImage");
@@ -745,7 +746,7 @@ namespace gpu::renderer
             vci.viewType = viewType;
             vci.format = format;
             vci.subresourceRange = { aspect, 0, levels, 0, layers };
-            result = vkCreateImageView(s_dev, &vci, nullptr, &img.view);
+            result = rpfb::CreateImageView(s_dev, &vci, nullptr, &img.view);
             if (fallible && result != VK_SUCCESS)
             {
                 img.view = VK_NULL_HANDLE;
@@ -765,7 +766,7 @@ namespace gpu::renderer
             if (img.view)
                 DestroyView(s_dev, img.view, nullptr);
             if (img.image)
-                vkDestroyImage(s_dev, img.image, nullptr);
+                rpfb::DestroyImage(s_dev, img.image, nullptr);
             if (ImageBlock* block = img.block)
             {
                 if (!block->ranges.Free(img.offset, img.bytes))
@@ -3743,7 +3744,7 @@ namespace gpu::renderer
                 vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
                 vci.format = rt->vkFormat;
                 vci.subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
-                Check(vkCreateImageView(s_dev, &vci, nullptr, &rt->sampleView), "vkCreateImageView(depth)");
+                Check(rpfb::CreateImageView(s_dev, &vci, nullptr, &rt->sampleView), "vkCreateImageView(depth)");
             }
             else
             {
@@ -4841,7 +4842,7 @@ namespace gpu::renderer
                 gpci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
             {
                 DriverLock driver;
-                r = vkCreateGraphicsPipelines(s_dev, s_pipelineCache, 1, &gpci, nullptr, &pipeline);
+                r = rpfb::CreateGraphicsPipelines(s_dev, s_pipelineCache, 1, &gpci, nullptr, &pipeline);
             }
             if (r != VK_SUCCESS)
             {
@@ -6475,7 +6476,7 @@ void main()
             vci.format = VK_FORMAT_R8G8B8A8_UNORM;
             vci.components = { comp(swizzle), comp(swizzle >> 3), comp(swizzle >> 6), comp(swizzle >> 9) };
             vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, 1 };
-            Check(vkCreateImageView(s_dev, &vci, nullptr, &view), "vkCreateImageView(pack)");
+            Check(rpfb::CreateImageView(s_dev, &vci, nullptr, &view), "vkCreateImageView(pack)");
             return view;
         }
 
@@ -6600,7 +6601,7 @@ void main()
             vci.format = t.format;
             vci.components = { comp(swizzle), comp(swizzle >> 3), comp(swizzle >> 6), comp(swizzle >> 9) };
             vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, t.cube ? 6u : 1u };
-            Check(vkCreateImageView(s_dev, &vci, nullptr, &view), "vkCreateImageView(texture)");
+            Check(rpfb::CreateImageView(s_dev, &vci, nullptr, &view), "vkCreateImageView(texture)");
             return view;
         }
 
@@ -6844,7 +6845,7 @@ void main()
                     for (uint32_t layer = 0; layer < layers && made; layer++)
                     {
                         vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, layer, 1 };
-                        VkResult result = vkCreateImageView(s_dev, &vci, nullptr, &t.storeViews[layer]);
+                        VkResult result = rpfb::CreateImageView(s_dev, &vci, nullptr, &t.storeViews[layer]);
                         if (!cube)
                             Check(result, "vkCreateImageView(scaled store)");
                         if (result != VK_SUCCESS)
@@ -8360,7 +8361,7 @@ void main()
             vci.format = d.format;
             vci.components = { comp(mapped[0]), comp(mapped[1]), comp(mapped[2]), comp(mapped[3]) };
             vci.subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
-            Check(vkCreateImageView(s_dev, &vci, nullptr, &view), "vkCreateImageView(lent depth)");
+            Check(rpfb::CreateImageView(s_dev, &vci, nullptr, &view), "vkCreateImageView(lent depth)");
             LogOnce(0x2A00 + (swizzle & 0xFFF), "deferred shadow resolve: a texture samples a depth image in place (swizzle %03X -> %d%d%d%d)",
                 swizzle & 0xFFF, int(mapped[0]), int(mapped[1]), int(mapped[2]), int(mapped[3]));
             return view;
@@ -8522,7 +8523,7 @@ void main()
                 vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
                 vci.format = rt.vkFormat;
                 vci.subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
-                Check(vkCreateImageView(s_dev, &vci, nullptr, &d->sampleView), "vkCreateImageView(pooled depth)");
+                Check(rpfb::CreateImageView(s_dev, &vci, nullptr, &d->sampleView), "vkCreateImageView(pooled depth)");
                 ToGeneral(d->image.image, aspect, 1);
                 fprintf(stderr, "[renderer] deferred shadow resolves: depth image %u made (%ux%u)\n", ++s_lendImages, rt.width, rt.height);
             }
@@ -8657,7 +8658,7 @@ void main()
             vci.format = t.format;
             vci.components = { comp(swizzle), comp(swizzle >> 3), comp(swizzle >> 6), comp(swizzle >> 9) };
             vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-            Check(vkCreateImageView(s_dev, &vci, nullptr, &view), "vkCreateImageView(low texture)");
+            Check(rpfb::CreateImageView(s_dev, &vci, nullptr, &view), "vkCreateImageView(low texture)");
             return view;
         }
 
@@ -8892,7 +8893,7 @@ void main()
             vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
             vci.format = VK_FORMAT_R32_UINT;
             vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-            if (vkCreateImageView(s_dev, &vci, nullptr, &low.storeView) != VK_SUCCESS)
+            if (rpfb::CreateImageView(s_dev, &vci, nullptr, &low.storeView) != VK_SUCCESS)
             {
                 low.storeView = VK_NULL_HANDLE;
                 DestroyLowImage(low);
@@ -9155,7 +9156,7 @@ void main()
             VkResult r;
             {
                 DriverLock driver;
-                r = vkCreateGraphicsPipelines(s_dev, s_pipelineCache, 1, &gpci, nullptr, &s_frontFragPipeline);
+                r = rpfb::CreateGraphicsPipelines(s_dev, s_pipelineCache, 1, &gpci, nullptr, &s_frontFragPipeline);
             }
             vkDestroyShaderModule(s_dev, vm, nullptr);
             vkDestroyShaderModule(s_dev, fm, nullptr);
@@ -9315,7 +9316,7 @@ void main()
             VkResult r;
             {
                 DriverLock driver;
-                r = vkCreateGraphicsPipelines(s_dev, s_pipelineCache, 1, &gpci, nullptr, &pipe);
+                r = rpfb::CreateGraphicsPipelines(s_dev, s_pipelineCache, 1, &gpci, nullptr, &pipe);
             }
             vkDestroyShaderModule(s_dev, vm, nullptr);
             vkDestroyShaderModule(s_dev, fm, nullptr);
@@ -9410,7 +9411,7 @@ void main()
             vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
             vci.format = VK_FORMAT_R32_UINT;
             vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-            if (vkCreateImageView(s_dev, &vci, nullptr, &d->storeView) != VK_SUCCESS)
+            if (rpfb::CreateImageView(s_dev, &vci, nullptr, &d->storeView) != VK_SUCCESS)
             {
                 d->storeView = VK_NULL_HANDLE;
                 DestroyImage(d->image);
@@ -9424,7 +9425,7 @@ void main()
                 VkImageViewCreateInfo rvci = vci;
                 rvci.pNext = &rtUsage;
                 rvci.format = VK_FORMAT_R8G8B8A8_UNORM;
-                if (vkCreateImageView(s_dev, &rvci, nullptr, &d->rtView) != VK_SUCCESS)
+                if (rpfb::CreateImageView(s_dev, &rvci, nullptr, &d->rtView) != VK_SUCCESS)
                     d->rtView = VK_NULL_HANDLE;
             }
             Begin();
@@ -9737,7 +9738,7 @@ void main()
             vci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
             vci.components = { comp(swizzle), comp(swizzle >> 3), comp(swizzle >> 6), comp(swizzle >> 9) };
             vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-            Check(vkCreateImageView(s_dev, &vci, nullptr, &view), "vkCreateImageView(HDR float copy)");
+            Check(rpfb::CreateImageView(s_dev, &vci, nullptr, &view), "vkCreateImageView(HDR float copy)");
             return view;
         }
 
@@ -11051,7 +11052,7 @@ void main()
             VkResult r;
             {
                 DriverLock driver;
-                r = vkCreateGraphicsPipelines(s_dev, s_pipelineCache, 1, &gpci, nullptr, &s_leanFragPipeline);
+                r = rpfb::CreateGraphicsPipelines(s_dev, s_pipelineCache, 1, &gpci, nullptr, &s_leanFragPipeline);
             }
             vkDestroyShaderModule(s_dev, vm, nullptr);
             vkDestroyShaderModule(s_dev, fm, nullptr);

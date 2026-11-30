@@ -48,6 +48,7 @@
 #include <SDL3/SDL_main.h>  // SDLActivity loads the library and calls SDL_main (main, renamed)
 #include <port/port.h>      // the Android port's layer (our menu, touch controls, import screen)
 #include <port/port_mods.h> // its mods and cheats
+#include <port/port_settings.h> // its options (the language of the message when the graphics can't start)
 #endif
 
 #include <cerrno>
@@ -504,6 +505,32 @@ int main(int argc, char** argv)
     // The window must live on the main thread (macOS); the game gets its own.
     bool windowed = video::Initialize();
 #ifdef __ANDROID__
+    // The graphics couldn't start (a GPU driver without something the game needs, or a Vulkan call that failed):
+    // a message says so, with the log to share (the app's error box adds Share the log: Android 14 hides
+    // Android/data), and the game ends. Up to 1.0.0 it ran on unseen: a black screen with the game's sound.
+    if (const char* headless = std::getenv("NFSMW_HEADLESS"); !windowed && !(headless && headless[0] == '1'))
+    {
+        port::LoadPrefs();  // (the language: the device may have failed before the presenter read the options)
+        const std::string why = video::InitializeFailure().empty() ? std::string("no Vulkan window") : video::InitializeFailure();
+        fprintf(stderr, "[runtime] the graphics couldn't start (%s): a message says so, then the game ends\n", why.c_str());
+        report::FlushLog();
+        const std::string text = std::format("{}\n\n{}: {}", port::L(
+            "El juego no pudo usar la GPU de este teléfono (Vulkan). Puede ser que su driver no tenga algo que el juego "
+            "necesita. Compartí el registro en el canal de errores de nuestro Discord, con el modelo del teléfono: con eso "
+            "lo podemos revisar.",
+            "The game couldn't use this phone's GPU (Vulkan). Its driver may lack something the game needs. Share the log "
+            "in our Discord's bug reports, with your phone's model: that's what we need to look into it."),
+            port::L("Detalle", "Detail"), why);
+        const SDL_MessageBoxButtonData close{ SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0,
+            port::L("Cerrar", "Close") };
+        const SDL_MessageBoxData box{ SDL_MESSAGEBOX_ERROR, nullptr, port::L("No se pudieron iniciar los gráficos", "The graphics couldn't start"),
+            text.c_str(), 1, &close, nullptr };
+        int pressed = -1;
+        SDL_ShowMessageBox(&box, &pressed);
+        fprintf(stderr, "[runtime] message closed: the game ends\n");
+        report::FlushLog();
+        return 1;
+    }
     port::Init();  // after the settings and the window (its frame-rate request needs the activity)
 #endif
 #ifdef __ANDROID__

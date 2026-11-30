@@ -43,6 +43,7 @@
 #include "frame_gen.h"
 
 #include <gpu/push_fallback.h>
+#include <gpu/render_pass_fallback.h>
 #include <gpu/renderer.h>
 
 #include <algorithm>
@@ -561,7 +562,7 @@ void main()
             ii.samples = VK_SAMPLE_COUNT_1_BIT;
             ii.tiling = VK_IMAGE_TILING_OPTIMAL;
             ii.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | extra;
-            if (vkCreateImage(s.device, &ii, nullptr, &im.image) != VK_SUCCESS)
+            if (rpfb::CreateImage(s.device, &ii, nullptr, &im.image) != VK_SUCCESS)
                 return false;
             VkMemoryRequirements req;
             vkGetImageMemoryRequirements(s.device, im.image, &req);
@@ -570,7 +571,7 @@ void main()
             ai.memoryTypeIndex = s_gpu.memoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(s.device, &ai, nullptr, &im.memory) != VK_SUCCESS)
             {
-                vkDestroyImage(s.device, im.image, nullptr);
+                rpfb::DestroyImage(s.device, im.image, nullptr);
                 im = {};
                 return false;
             }
@@ -580,7 +581,7 @@ void main()
             vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
             vci.format = format;
             vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-            vkCreateImageView(s.device, &vci, nullptr, &im.view);
+            rpfb::CreateImageView(s.device, &vci, nullptr, &im.view);
             im.fresh = true;
             return true;
         }
@@ -588,9 +589,9 @@ void main()
         void FreeImg(Img& im)
         {
             if (im.view)
-                vkDestroyImageView(s.device, im.view, nullptr);
+                rpfb::DestroyImageView(s.device, im.view, nullptr);
             if (im.image)
-                vkDestroyImage(s.device, im.image, nullptr);
+                rpfb::DestroyImage(s.device, im.image, nullptr);
             if (im.memory)
                 vkFreeMemory(s.device, im.memory, nullptr);
             im = {};
@@ -926,7 +927,7 @@ void main()
             vci.pNext = &viewUsage;
         }
         VkImageView pb = VK_NULL_HANDLE;
-        if (vkCreateImageView(s.device, &vci, nullptr, &pb) != VK_SUCCESS)
+        if (rpfb::CreateImageView(s.device, &vci, nullptr, &pb) != VK_SUCCESS)
             return false;
         s.views[slot].push_back(pb);
         ToGeneral(cmd);
@@ -1036,7 +1037,7 @@ void main()
         if (slot >= kSlots || s.tried <= 0)
             return;
         for (VkImageView v : s.views[slot])
-            vkDestroyImageView(s.device, v, nullptr);
+            rpfb::DestroyImageView(s.device, v, nullptr);
         s.views[slot].clear();
         if (s.timed[slot])
         {
@@ -1093,7 +1094,7 @@ void main()
         for (auto& v : s.views)
         {
             for (VkImageView view : v)
-                vkDestroyImageView(s.device, view, nullptr);
+                rpfb::DestroyImageView(s.device, view, nullptr);
             v.clear();
         }
         FreeImages();

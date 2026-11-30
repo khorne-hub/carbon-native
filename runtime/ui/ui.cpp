@@ -8,6 +8,7 @@
 #include <hid/wheel.h>       // the settings chord and the menus from a steering wheel
 #include <hid/wheel_map.h>   // ...which buttons those are
 #include <gpu/renderer.h>
+#include <gpu/render_pass_fallback.h>  // a render pass for its pipeline where dynamic rendering is missing
 #include <kernel/xam.h>
 #include <report/report.h>
 #include <user/settings.h>
@@ -587,10 +588,21 @@ namespace ui
             // the presenter keeps 2 frames in flight.
             info.MinImageCount = 2;
             info.ImageCount = 3;
-            info.UseDynamicRendering = true;
-            info.PipelineInfoMain.PipelineRenderingCreateInfo = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
-            info.PipelineInfoMain.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
-            info.PipelineInfoMain.PipelineRenderingCreateInfo.pColorAttachmentFormats = &format;  // copied
+            // (Without VK_KHR_dynamic_rendering, gpu/render_pass_fallback.h: the pipeline made for a render pass
+            // compatible with the presenter's, which begins one where dynamic rendering would.)
+            if (VkRenderPass pass = rpfb::CompatiblePass(1, &format, VK_FORMAT_UNDEFINED))
+            {
+                info.UseDynamicRendering = false;
+                info.PipelineInfoMain.RenderPass = pass;
+                info.PipelineInfoMain.Subpass = 0;
+            }
+            else
+            {
+                info.UseDynamicRendering = true;
+                info.PipelineInfoMain.PipelineRenderingCreateInfo = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
+                info.PipelineInfoMain.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
+                info.PipelineInfoMain.PipelineRenderingCreateInfo.pColorAttachmentFormats = &format;  // copied
+            }
             info.CheckVkResultFn = CheckVk;
             std::lock_guard lock(*s_target.queueMutex);
             return ImGui_ImplVulkan_Init(&info);
@@ -737,9 +749,14 @@ namespace ui
             return;
         s_target.format = format;
         ImGui_ImplVulkan_PipelineInfo pipeline{};
-        pipeline.PipelineRenderingCreateInfo = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
-        pipeline.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
-        pipeline.PipelineRenderingCreateInfo.pColorAttachmentFormats = &format;
+        if (VkRenderPass pass = rpfb::CompatiblePass(1, &format, VK_FORMAT_UNDEFINED))
+            pipeline.RenderPass = pass;  // (render passes in place of dynamic rendering: InitRenderer)
+        else
+        {
+            pipeline.PipelineRenderingCreateInfo = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
+            pipeline.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
+            pipeline.PipelineRenderingCreateInfo.pColorAttachmentFormats = &format;
+        }
         ImGui_ImplVulkan_CreateMainPipeline(&pipeline);
     }
 

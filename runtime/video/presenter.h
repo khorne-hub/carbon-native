@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <future>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include <vulkan/vulkan.h>
@@ -21,6 +22,9 @@ namespace video
     // Main thread only (macOS requires windows there). Returns false if no
     // window could be created; the game then runs headless.
     bool Initialize();
+    // After an Initialize that returned false: the Vulkan call that failed
+    // ("" when none did: no window, or NFSMW_HEADLESS).
+    const std::string& InitializeFailure();
 
     // Any thread (the command processor): the front buffer to show next.
     // `fetch` is its texture fetch constant (6 dwords, host order).

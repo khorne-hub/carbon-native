@@ -35,6 +35,7 @@
 #include "fsr1.h"
 #include "upscale.h"
 #include "frame_gen.h"
+#include <gpu/render_pass_fallback.h>  // render passes where VK_KHR_dynamic_rendering is missing
 #include "between_share.h"
 #include <ui/ui.h>
 #if defined(__APPLE__) && TARGET_OS_IOS
@@ -541,10 +542,30 @@ namespace video
 #endif
         }
 
+        // The last Vulkan call that failed, for InitializeFailure (the message when the graphics can't start).
+        std::string s_lastFailure;
+
+        // NFSMW_VALIDATION=1 (Initialize): what Khronos' validation layer reports, in the log (the first 300, then every
+        // 1000th, with the count so far).
+        VKAPI_ATTR VkBool32 VKAPI_CALL ValidationMessage(VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT,
+            const VkDebugUtilsMessengerCallbackDataEXT* data, void*)
+        {
+            static std::atomic<unsigned> count{ 0 };
+            const unsigned c = ++count;
+            if (c <= 300 || c % 1000 == 0)
+                fprintf(stderr, "[vvl] #%u %s %s: %s\n", c, severity >= VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT ? "error" : "warning",
+                    data && data->pMessageIdName ? data->pMessageIdName : "-", data && data->pMessage ? data->pMessage : "");
+            return VK_FALSE;
+        }
+
         bool Check(VkResult r, const char* what)
         {
             if (r != VK_SUCCESS)
+            {
                 fprintf(stderr, "[video] %s failed: %d\n", what, int(r));
+                if (!s_contextReady)  // (Initialize, on the main thread)
+                    s_lastFailure = std::format("{} failed ({})", what, int(r));
+            }
             return r == VK_SUCCESS;
         }
 
@@ -1827,7 +1848,7 @@ namespace video
                 vkDestroySemaphore(s_device, s, nullptr);
             s_renderDone.clear();
             for (VkImageView v : s_swapViews)
-                vkDestroyImageView(s_device, v, nullptr);
+                rpfb::DestroyImageView(s_device, v, nullptr);
             s_swapViews.clear();
             if (s_swapchain)
                 vkDestroySwapchainKHR(s_device, s_swapchain, nullptr);
@@ -2216,7 +2237,7 @@ namespace video
                 vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
                 vci.format = s_swapFormat;
                 vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-                vkCreateImageView(s_device, &vci, nullptr, &s_swapViews[i]);
+                rpfb::CreateImageView(s_device, &vci, nullptr, &s_swapViews[i]);
             }
             return true;
         }
@@ -2228,7 +2249,7 @@ namespace video
             WaitIdle();
             if (s_source)
             {
-                vkDestroyImage(s_device, s_source, nullptr);
+                rpfb::DestroyImage(s_device, s_source, nullptr);
                 vkFreeMemory(s_device, s_sourceMemory, nullptr);
             }
             VkImageCreateInfo ii{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
@@ -2241,7 +2262,7 @@ namespace video
             ii.tiling = VK_IMAGE_TILING_OPTIMAL;
             ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
             ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            if (!Check(vkCreateImage(s_device, &ii, nullptr, &s_source), "vkCreateImage"))
+            if (!Check(rpfb::CreateImage(s_device, &ii, nullptr, &s_source), "vkCreateImage"))
                 return false;
             VkMemoryRequirements req;
             vkGetImageMemoryRequirements(s_device, s_source, &req);
@@ -3157,13 +3178,13 @@ void main()
         {
             DestroyHdrAverage();
             if (s_hdrTargets.sceneView)
-                vkDestroyImageView(s_device, s_hdrTargets.sceneView, nullptr);
+                rpfb::DestroyImageView(s_device, s_hdrTargets.sceneView, nullptr);
             if (s_hdrTargets.uiView)
-                vkDestroyImageView(s_device, s_hdrTargets.uiView, nullptr);
+                rpfb::DestroyImageView(s_device, s_hdrTargets.uiView, nullptr);
             if (s_hdrTargets.scene)
-                vkDestroyImage(s_device, s_hdrTargets.scene, nullptr);
+                rpfb::DestroyImage(s_device, s_hdrTargets.scene, nullptr);
             if (s_hdrTargets.ui)
-                vkDestroyImage(s_device, s_hdrTargets.ui, nullptr);
+                rpfb::DestroyImage(s_device, s_hdrTargets.ui, nullptr);
             if (s_hdrTargets.sceneMemory)
                 vkFreeMemory(s_device, s_hdrTargets.sceneMemory, nullptr);
             if (s_hdrTargets.uiMemory)
@@ -3211,7 +3232,7 @@ void main()
                 ii.samples = VK_SAMPLE_COUNT_1_BIT;
                 ii.tiling = VK_IMAGE_TILING_OPTIMAL;
                 ii.usage = usage;
-                if (!Check(vkCreateImage(s_device, &ii, nullptr, &image), "HDR target image"))
+                if (!Check(rpfb::CreateImage(s_device, &ii, nullptr, &image), "HDR target image"))
                     return false;
                 VkMemoryRequirements req;
                 vkGetImageMemoryRequirements(s_device, image, &req);
@@ -3226,7 +3247,7 @@ void main()
                 vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
                 vci.format = kSdrFormat;
                 vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-                return Check(vkCreateImageView(s_device, &vci, nullptr, &view), "HDR target view");
+                return Check(rpfb::CreateImageView(s_device, &vci, nullptr, &view), "HDR target view");
             };
             if (!create(s_hdrTargets.scene, s_hdrTargets.sceneMemory, s_hdrTargets.sceneView,
                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -3434,7 +3455,7 @@ void main()
             gpci.pColorBlendState = &cb;
             gpci.pDynamicState = &ds;
             gpci.layout = s_hdrComposite.layout;
-            if (vkCreateGraphicsPipelines(s_device, VK_NULL_HANDLE, 1, &gpci, nullptr, &s_hdrComposite.pipeline) != VK_SUCCESS)
+            if (rpfb::CreateGraphicsPipelines(s_device, VK_NULL_HANDLE, 1, &gpci, nullptr, &s_hdrComposite.pipeline) != VK_SUCCESS)
             {
                 s_hdrComposite.pipeline = VK_NULL_HANDLE;
                 fprintf(stderr, "[video] HDR: the composite shader/pipeline couldn't be made\n");
@@ -3596,7 +3617,7 @@ void main()
             gpci.pDynamicState = &ds;
             gpci.layout = layout;
             VkPipeline pipeline = VK_NULL_HANDLE;
-            if (vkCreateGraphicsPipelines(s_device, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipeline) != VK_SUCCESS)
+            if (rpfb::CreateGraphicsPipelines(s_device, VK_NULL_HANDLE, 1, &gpci, nullptr, &pipeline) != VK_SUCCESS)
                 return VK_NULL_HANDLE;
             return pipeline;
         }
@@ -3681,8 +3702,8 @@ void main()
             WaitIdle();
             if (s_post.aaImage)
             {
-                vkDestroyImageView(s_device, s_post.aaView, nullptr);
-                vkDestroyImage(s_device, s_post.aaImage, nullptr);
+                rpfb::DestroyImageView(s_device, s_post.aaView, nullptr);
+                rpfb::DestroyImage(s_device, s_post.aaImage, nullptr);
                 vkFreeMemory(s_device, s_post.aaMemory, nullptr);
             }
             VkImageCreateInfo ii{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
@@ -3694,7 +3715,7 @@ void main()
             ii.samples = VK_SAMPLE_COUNT_1_BIT;
             ii.tiling = VK_IMAGE_TILING_OPTIMAL;
             ii.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-            vkCreateImage(s_device, &ii, nullptr, &s_post.aaImage);
+            rpfb::CreateImage(s_device, &ii, nullptr, &s_post.aaImage);
             VkMemoryRequirements req;
             vkGetImageMemoryRequirements(s_device, s_post.aaImage, &req);
             VkMemoryAllocateInfo ai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
@@ -3707,7 +3728,7 @@ void main()
             vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
             vci.format = VK_FORMAT_R8G8B8A8_UNORM;
             vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-            vkCreateImageView(s_device, &vci, nullptr, &s_post.aaView);
+            rpfb::CreateImageView(s_device, &vci, nullptr, &s_post.aaView);
             s_post.aaWidth = width;
             s_post.aaHeight = height;
         }
@@ -3719,8 +3740,8 @@ void main()
             WaitIdle();
             if (s_aaOnce.image)
             {
-                vkDestroyImageView(s_device, s_aaOnce.view, nullptr);
-                vkDestroyImage(s_device, s_aaOnce.image, nullptr);
+                rpfb::DestroyImageView(s_device, s_aaOnce.view, nullptr);
+                rpfb::DestroyImage(s_device, s_aaOnce.image, nullptr);
                 vkFreeMemory(s_device, s_aaOnce.memory, nullptr);
                 s_aaOnce = {};
             }
@@ -3733,7 +3754,7 @@ void main()
             ii.samples = VK_SAMPLE_COUNT_1_BIT;
             ii.tiling = VK_IMAGE_TILING_OPTIMAL;
             ii.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-            if (vkCreateImage(s_device, &ii, nullptr, &s_aaOnce.image) != VK_SUCCESS)
+            if (rpfb::CreateImage(s_device, &ii, nullptr, &s_aaOnce.image) != VK_SUCCESS)
                 return s_aaOnce = {}, false;
             VkMemoryRequirements req;
             vkGetImageMemoryRequirements(s_device, s_aaOnce.image, &req);
@@ -3742,7 +3763,7 @@ void main()
             ai.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
             if (vkAllocateMemory(s_device, &ai, nullptr, &s_aaOnce.memory) != VK_SUCCESS)
             {
-                vkDestroyImage(s_device, s_aaOnce.image, nullptr);
+                rpfb::DestroyImage(s_device, s_aaOnce.image, nullptr);
                 return s_aaOnce = {}, false;
             }
             vkBindImageMemory(s_device, s_aaOnce.image, s_aaOnce.memory, 0);
@@ -3751,7 +3772,7 @@ void main()
             vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
             vci.format = VK_FORMAT_R8G8B8A8_UNORM;
             vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-            vkCreateImageView(s_device, &vci, nullptr, &s_aaOnce.view);
+            rpfb::CreateImageView(s_device, &vci, nullptr, &s_aaOnce.view);
             s_aaOnce.width = width;
             s_aaOnce.height = height;
             return true;
@@ -3806,7 +3827,7 @@ void main()
                 ii.samples = VK_SAMPLE_COUNT_1_BIT;
                 ii.tiling = VK_IMAGE_TILING_OPTIMAL;
                 ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-                if (!Check(vkCreateImage(s_device, &ii, nullptr, &s_tone.image), "tone table image"))
+                if (!Check(rpfb::CreateImage(s_device, &ii, nullptr, &s_tone.image), "tone table image"))
                     return false;
                 VkMemoryRequirements req;
                 vkGetImageMemoryRequirements(s_device, s_tone.image, &req);
@@ -3821,7 +3842,7 @@ void main()
                 vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
                 vci.format = VK_FORMAT_R16G16B16A16_SFLOAT;
                 vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-                if (!Check(vkCreateImageView(s_device, &vci, nullptr, &s_tone.view), "tone table view"))
+                if (!Check(rpfb::CreateImageView(s_device, &vci, nullptr, &s_tone.view), "tone table view"))
                     return false;
 
                 VkBufferCreateInfo bci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
@@ -4169,8 +4190,8 @@ void main()
             WaitIdle();
             if (s_fsr.image)
             {
-                vkDestroyImageView(s_device, s_fsr.view, nullptr);
-                vkDestroyImage(s_device, s_fsr.image, nullptr);
+                rpfb::DestroyImageView(s_device, s_fsr.view, nullptr);
+                rpfb::DestroyImage(s_device, s_fsr.image, nullptr);
                 vkFreeMemory(s_device, s_fsr.memory, nullptr);
             }
             VkImageCreateInfo ii{ VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
@@ -4182,7 +4203,7 @@ void main()
             ii.samples = VK_SAMPLE_COUNT_1_BIT;
             ii.tiling = VK_IMAGE_TILING_OPTIMAL;
             ii.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-            vkCreateImage(s_device, &ii, nullptr, &s_fsr.image);
+            rpfb::CreateImage(s_device, &ii, nullptr, &s_fsr.image);
             VkMemoryRequirements req;
             vkGetImageMemoryRequirements(s_device, s_fsr.image, &req);
             VkMemoryAllocateInfo ai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
@@ -4195,7 +4216,7 @@ void main()
             vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
             vci.format = VK_FORMAT_R8G8B8A8_UNORM;
             vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-            vkCreateImageView(s_device, &vci, nullptr, &s_fsr.view);
+            rpfb::CreateImageView(s_device, &vci, nullptr, &s_fsr.view);
             s_fsr.width = width;
             s_fsr.height = height;
         }
@@ -4491,7 +4512,7 @@ void main()
                 ii.samples = VK_SAMPLE_COUNT_1_BIT;
                 ii.tiling = VK_IMAGE_TILING_OPTIMAL;
                 ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-                if (vkCreateImage(s_device, &ii, nullptr, &shot.image) != VK_SUCCESS)
+                if (rpfb::CreateImage(s_device, &ii, nullptr, &shot.image) != VK_SUCCESS)
                     break;
                 VkMemoryRequirements req;
                 vkGetImageMemoryRequirements(s_device, shot.image, &req);
@@ -4505,7 +4526,7 @@ void main()
                 vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
                 vci.format = shotFormat;
                 vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-                vkCreateImageView(s_device, &vci, nullptr, &shot.view);
+                rpfb::CreateImageView(s_device, &vci, nullptr, &shot.view);
                 VkBufferCreateInfo bci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
                 bci.size = VkDeviceSize(shot.width) * shot.height * 4;
                 bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -4606,7 +4627,7 @@ void main()
                     vkUnmapMemory(s_device, c.bufferMemory);
                     vkDestroyBuffer(s_device, c.buffer, nullptr);
                     vkFreeMemory(s_device, c.bufferMemory, nullptr);
-                    vkDestroyImage(s_device, c.image, nullptr);
+                    rpfb::DestroyImage(s_device, c.image, nullptr);
                     vkFreeMemory(s_device, c.imageMemory, nullptr);
                 }
                 c = CoverCheck{};
@@ -4621,7 +4642,7 @@ void main()
                 ici.samples = VK_SAMPLE_COUNT_1_BIT;
                 ici.tiling = VK_IMAGE_TILING_OPTIMAL;
                 ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-                vkCreateImage(s_device, &ici, nullptr, &c.image);
+                rpfb::CreateImage(s_device, &ici, nullptr, &c.image);
                 VkMemoryRequirements req;
                 vkGetImageMemoryRequirements(s_device, c.image, &req);
                 VkMemoryAllocateInfo ai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
@@ -4740,8 +4761,8 @@ void main()
                     }
                     vkUnmapMemory(s_device, shot.bufferMemory);
                 }
-                vkDestroyImageView(s_device, shot.view, nullptr);
-                vkDestroyImage(s_device, shot.image, nullptr);
+                rpfb::DestroyImageView(s_device, shot.view, nullptr);
+                rpfb::DestroyImage(s_device, shot.image, nullptr);
                 vkFreeMemory(s_device, shot.memory, nullptr);
                 vkDestroyBuffer(s_device, shot.buffer, nullptr);
                 vkFreeMemory(s_device, shot.bufferMemory, nullptr);
@@ -4963,9 +4984,15 @@ void main()
 
         // The device extensions the game can't start without: Initialize
         // enables them, and ChooseDevice puts a device with all of them first.
-        constexpr const char* kNeededDeviceExtensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME,
-            VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME, VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME,
-            VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME, VK_KHR_MULTIVIEW_EXTENSION_NAME, VK_KHR_MAINTENANCE_2_EXTENSION_NAME };
+        constexpr const char* kNeededDeviceExtensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+        // Dynamic rendering and the extensions it needs: enabled where the
+        // device has them. Where it hasn't (Vulkan 1.1 drivers: a Mali-G57
+        // with an older driver, PowerVR's BXM), the game draws with classic
+        // render passes instead (gpu/render_pass_fallback.h; up to 1.0.0 such
+        // a device made no picture at all: vkCreateDevice failed).
+        constexpr const char* kDynamicRenderingExtensions[] = { VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME,
+            VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME, VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME,
+            VK_KHR_MULTIVIEW_EXTENSION_NAME, VK_KHR_MAINTENANCE_2_EXTENSION_NAME };
         // (Android port: VK_KHR_push_descriptor is optional, gpu/push_fallback.h;
         // Initialize enables it where the device has it.)
 
@@ -5016,14 +5043,17 @@ void main()
                     if (std::none_of(exts.begin(), exts.end(),
                             [needed](const VkExtensionProperties& e) { return strcmp(e.extensionName, needed) == 0; }))
                         lacks += (lacks.empty() ? "" : " and ") + std::string(needed);  // (all of them, for the log)
+                [[maybe_unused]] const bool dynamicRendering = std::any_of(exts.begin(), exts.end(),
+                    [](const VkExtensionProperties& e) { return strcmp(e.extensionName, VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) == 0; });
 #ifdef __ANDROID__
                 {
                     VkPhysicalDeviceFeatures f;
                     vkGetPhysicalDeviceFeatures(d, &f);
-                    fprintf(stderr, "[video] device %zu %s: Vulkan %u.%u.%u, driver %08X; BC %s, ETC2 %s, ASTC %s; %u extensions%s%s\n", i,
+                    fprintf(stderr, "[video] device %zu %s: Vulkan %u.%u.%u, driver %08X; BC %s, ETC2 %s, ASTC %s; %u extensions%s%s%s\n", i,
                         props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion), VK_API_VERSION_MINOR(props.apiVersion),
                         VK_API_VERSION_PATCH(props.apiVersion), props.driverVersion, f.textureCompressionBC ? "yes" : "no",
                         f.textureCompressionETC2 ? "yes" : "no", f.textureCompressionASTC_LDR ? "yes" : "no", extCount,
+                        dynamicRendering ? "" : "; no VK_KHR_dynamic_rendering (render passes instead)",
                         lacks.empty() ? "" : "; lacks ", lacks.c_str());
                 }
 #endif
@@ -5049,6 +5079,8 @@ void main()
             s_queueFamily = families[choice.pick];
         }
     }
+
+    const std::string& InitializeFailure() { return s_lastFailure; }
 
     bool Initialize()
     {
@@ -5151,6 +5183,23 @@ void main()
                     s_swapchainColorspaceExt = true;
                 }
 
+        // NFSMW_VALIDATION=1 (testing, env.txt): Khronos' validation layer, where the app carries it (only a test
+        // build has libVkLayer_khronos_validation.so among its libraries): its errors and warnings in the log, [vvl].
+        const char* const validationLayer = "VK_LAYER_KHRONOS_validation";
+        bool validation = false;
+        if (const char* v = std::getenv("NFSMW_VALIDATION"); v && v[0] == '1')
+        {
+            uint32_t layerCount = 0;
+            vkEnumerateInstanceLayerProperties(&layerCount, nullptr);
+            std::vector<VkLayerProperties> layerList(layerCount);
+            vkEnumerateInstanceLayerProperties(&layerCount, layerList.data());
+            validation = std::any_of(layerList.begin(), layerList.end(),
+                [&](const VkLayerProperties& l) { return strcmp(l.layerName, validationLayer) == 0; });
+            if (validation)
+                exts.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
+            fprintf(stderr, "[video] validation (NFSMW_VALIDATION): %s\n", validation ? "on" : "the layer isn't there: off");
+        }
+
         VkApplicationInfo app{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
         app.pApplicationName = SB_APP_NAME;
         app.apiVersion = VK_API_VERSION_1_2;
@@ -5159,12 +5208,25 @@ void main()
         ici.pApplicationInfo = &app;
         ici.enabledExtensionCount = uint32_t(exts.size());
         ici.ppEnabledExtensionNames = exts.data();
+        ici.enabledLayerCount = validation ? 1 : 0;
+        ici.ppEnabledLayerNames = validation ? &validationLayer : nullptr;
         if (!Check(vkCreateInstance(&ici, nullptr, &s_instance), "vkCreateInstance"))
         {
 #ifdef __ANDROID__
             video::driver::Failed("vkCreateInstance");  // (the player's: the app starts again on the system's)
 #endif
             return false;
+        }
+        if (validation)
+        {
+            auto create = (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(s_instance, "vkCreateDebugUtilsMessengerEXT");
+            VkDebugUtilsMessengerCreateInfoEXT mci{ VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT };
+            mci.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
+            mci.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
+            mci.pfnUserCallback = ValidationMessage;
+            VkDebugUtilsMessengerEXT messenger = VK_NULL_HANDLE;  // (kept for the session)
+            if (!create || create(s_instance, &mci, nullptr, &messenger) != VK_SUCCESS)
+                fprintf(stderr, "[video] validation: no messenger (its messages go to the system log)\n");
         }
 #ifdef __ANDROID__
         if (!video::driver::CreateSurface(s_window, s_instance, &s_surface))
@@ -5200,6 +5262,7 @@ void main()
             video::driver::Failed("finding a device that can present to the window");
 #endif
             fprintf(stderr, "[video] no Vulkan device can present to the window\n");
+            s_lastFailure = "no Vulkan device can show pictures in the window";
             return false;
         }
         VkPhysicalDeviceProperties props;
@@ -5231,10 +5294,18 @@ void main()
         }
 #endif
 
-        // The renderer needs dynamic rendering, and imports guest memory as
-        // a buffer where the device can (host-memory import; Turnip, the
-        // Steam Frame's driver, can't: the renderer's GPU copy instead).
+        // The renderer draws with dynamic rendering (or, where the device
+        // lacks it, render passes: gpu/render_pass_fallback.h), and imports
+        // guest memory as a buffer where the device can (host-memory import;
+        // Turnip, the Steam Frame's driver, can't: the renderer's GPU copy
+        // instead).
+        std::string renderPassesWhy;
+        const bool renderPasses = rpfb::Wanted(s_physical, &renderPassesWhy);
+        if (renderPasses)
+            fprintf(stderr, "[video] render passes in place of dynamic rendering: %s\n", renderPassesWhy.c_str());
         std::vector<const char*> devExts(std::begin(kNeededDeviceExtensions), std::end(kNeededDeviceExtensions));
+        if (!renderPasses)
+            devExts.insert(devExts.end(), std::begin(kDynamicRenderingExtensions), std::end(kDynamicRenderingExtensions));
         const bool pushExt = pushfb::WantExtension(s_physical);
         if (pushExt)
             devExts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
@@ -5272,7 +5343,7 @@ void main()
             if (!qcom.empty())
                 fprintf(stderr, "[video] Qualcomm extensions: %s\n", qcom.c_str());
             const char* v = std::getenv("NFSMW_TILE_PROPS");
-            tileProps = v && v[0] == '1' && qcom.find(VK_QCOM_TILE_PROPERTIES_EXTENSION_NAME) != std::string::npos;
+            tileProps = v && v[0] == '1' && qcom.find(VK_QCOM_TILE_PROPERTIES_EXTENSION_NAME) != std::string::npos && !renderPasses;
             if (tileProps)
                 devExts.push_back(VK_QCOM_TILE_PROPERTIES_EXTENSION_NAME);
         }
@@ -5433,6 +5504,8 @@ void main()
         dynamicRendering.dynamicRendering = VK_TRUE;
         if (s_presentTiming)
             dynamicRendering.pNext = &presentIdFeatures;  // and presentWaitFeatures
+        // (With render passes the extension isn't enabled: its features aren't asked for either.)
+        void* const firstFeatures = renderPasses ? dynamicRendering.pNext : &dynamicRendering;
         // NFSMW_OCCLUSION (=1 on, anything else off): count the game's
         // occlusion queries on the GPU (presenter.h), which the sun's glare
         // fades by. On by default on Apple, Linux and Windows, for every GPU
@@ -5473,10 +5546,10 @@ void main()
         }
 
         VkDeviceCreateInfo dci{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
-        dci.pNext = &dynamicRendering;
+        dci.pNext = firstFeatures;
         if (rateW)
         {
-            rateFeatures.pNext = &dynamicRendering;
+            rateFeatures.pNext = firstFeatures;
             dci.pNext = &rateFeatures;
         }
         if (hostQueryReset.hostQueryReset)
@@ -5501,7 +5574,11 @@ void main()
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = uint32_t(devExts.size());
         dci.ppEnabledExtensionNames = devExts.data();
-        if (!Check(vkCreateDevice(s_physical, &dci, nullptr, &s_device), "vkCreateDevice"))
+        // NFSMW_TEST_DEVICE_FAIL=1 (testing, env.txt): vkCreateDevice taken as failed with -7 (an extension missing),
+        // without calling it: the message a player then sees (main.cpp).
+        const char* failTest = std::getenv("NFSMW_TEST_DEVICE_FAIL");
+        if (!Check(failTest && failTest[0] == '1' ? VK_ERROR_EXTENSION_NOT_PRESENT : vkCreateDevice(s_physical, &dci, nullptr, &s_device),
+                "vkCreateDevice"))
         {
 #ifdef __ANDROID__
             video::driver::Failed("vkCreateDevice");
@@ -5517,6 +5594,7 @@ void main()
             vkGetDeviceQueue(s_device, s_queueFamily, 1, &s_presentQueue);
 #endif
         pushfb::SetDevice(s_device, pushExt);
+        rpfb::SetDevice(s_device, renderPasses);
         gpu::renderer::SetShaderTarget(props.apiVersion);
         if (s_hdrMetadataExt)
             s_setHdrMetadata = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(vkGetDeviceProcAddr(s_device, "vkSetHdrMetadataEXT"));
@@ -5624,8 +5702,9 @@ void main()
         CreateSwapchain();
         s_context = { s_instance, s_physical, s_device, s_queueFamily, s_queue, &s_queueMutex,
             hostImport ? (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(s_device, "vkGetMemoryHostPointerPropertiesEXT") : nullptr,
-            (PFN_vkCmdBeginRenderingKHR)vkGetDeviceProcAddr(s_device, "vkCmdBeginRenderingKHR"),
-            (PFN_vkCmdEndRenderingKHR)vkGetDeviceProcAddr(s_device, "vkCmdEndRenderingKHR"), rateW, rateH, occlusionCounting,
+            renderPasses ? rpfb::CmdBeginRendering : (PFN_vkCmdBeginRenderingKHR)vkGetDeviceProcAddr(s_device, "vkCmdBeginRenderingKHR"),
+            renderPasses ? rpfb::CmdEndRendering : (PFN_vkCmdEndRenderingKHR)vkGetDeviceProcAddr(s_device, "vkCmdEndRenderingKHR"), rateW, rateH,
+            occlusionCounting,
             hostQueryReset.hostQueryReset ? (PFN_vkResetQueryPool)vkGetDeviceProcAddr(s_device, "vkResetQueryPool") : nullptr };
 #ifdef _WIN32
         s_context.integratedGpuDefaults = integratedGpuDefaults;
@@ -7607,12 +7686,12 @@ void main()
         }
         if (f.sourceView)
         {
-            vkDestroyImageView(s_device, f.sourceView, nullptr);  // the last use of this frame slot has finished
+            rpfb::DestroyImageView(s_device, f.sourceView, nullptr);  // the last use of this frame slot has finished
             f.sourceView = VK_NULL_HANDLE;
         }
         if (f.aaOnceView)
         {
-            vkDestroyImageView(s_device, f.aaOnceView, nullptr);
+            rpfb::DestroyImageView(s_device, f.aaOnceView, nullptr);
             f.aaOnceView = VK_NULL_HANDLE;
         }
         uint32_t imageIndex;
@@ -7738,7 +7817,7 @@ void main()
                     vci.pNext = &viewUsage;
                 }
                 vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-                vkCreateImageView(s_device, &vci, nullptr, &f.aaOnceView);
+                rpfb::CreateImageView(s_device, &vci, nullptr, &f.aaOnceView);
                 VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
                 mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
                 mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -7984,7 +8063,7 @@ void main()
                     vci.pNext = &viewUsage;
                 }
                 vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
-                vkCreateImageView(s_device, &vci, nullptr, &f.sourceView);
+                rpfb::CreateImageView(s_device, &vci, nullptr, &f.sourceView);
                 scaleInput = f.sourceView;
                 if (s_timestamps)
                 {
@@ -9598,7 +9677,7 @@ namespace video
             ici.tiling = VK_IMAGE_TILING_OPTIMAL;
             ici.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
             ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            vkCreateImage(s_device, &ici, nullptr, &images[i]);
+            rpfb::CreateImage(s_device, &ici, nullptr, &images[i]);
             VkMemoryRequirements req;
             vkGetImageMemoryRequirements(s_device, images[i], &req);
             VkMemoryAllocateInfo mai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
