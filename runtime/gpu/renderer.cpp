@@ -4698,6 +4698,7 @@ namespace gpu::renderer
             }
         };
         std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> s_pipelines;
+        bool s_depthClamp = true;  // the device's depthClamp feature (Initialize)
         uint64_t s_pipelineEpoch = 0;  // bumped when s_pipelines is emptied (NFSMW_SHD_AB)
         int s_legacyXmulMode = 0;      // the SM3 multiply before the smart one (NFSMW_SHD_AB): Mali dot, others exact
 
@@ -13692,6 +13693,10 @@ void main()
             VkPhysicalDeviceFeatures features;
             vkGetPhysicalDeviceFeatures(s_vk->physical, &features);  // the presenter enables anisotropy when supported
             s_maxAnisotropy = features.samplerAnisotropy ? props.limits.maxSamplerAnisotropy : 1.0f;
+            // (The presenter enables depth clamping where the device has it: pipelines ask for it only there.)
+            s_depthClamp = features.depthClamp;
+            if (!s_depthClamp)
+                fprintf(stderr, "[renderer] no depth clamping on this device: draws with clipping off are clipped\n");
             s_autoAnisotropy = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 16 : 4;
 #if defined(__APPLE__) && TARGET_OS_IOS
             // An M-series iPad renders at 1x (ReadRenderScale), where 16x
@@ -15715,7 +15720,9 @@ void main()
         // (The alpha test tests the pixel shader's alpha: none depth-only.)
         bool alphaTest = colorControlKey.alpha_test_enable && colorControlKey.alpha_func != xenos::CompareFunction::kAlways &&
             gpu::RunsGuestPixelShader(edramMode, s_depthOnlyGuestPs);
-        key.raster = cull | (modeCntl.face ? 4u : 0u) | (clipCntl.clip_disable ? 8u : 0u) | (depthBias ? 16u : 0u) |
+        // (Clipping off is depth clamping on, where the device has the feature: without it a pipeline must not ask for
+        // it, VUID-VkPipelineRasterizationStateCreateInfo-depthClampEnable-00782, as the Moto g06's Mali-G52 got.)
+        key.raster = cull | (modeCntl.face ? 4u : 0u) | (clipCntl.clip_disable && s_depthClamp ? 8u : 0u) | (depthBias ? 16u : 0u) |
             (alphaTest ? 32u : 0u);
 
         bool pipelinePending;
