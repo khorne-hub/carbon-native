@@ -200,17 +200,18 @@ namespace hostcpu
                     std::lock_guard lock(s_noteMutex);
                     files = s_fileBytes;
                 }
+                // A movie plays (an XMV frame in the last second).
+                const int64_t movieNs = game::LastMovieFrameNs();
+                const bool movie = movieNs &&
+                    std::chrono::steady_clock::now().time_since_epoch() - std::chrono::nanoseconds(movieNs) < std::chrono::seconds(1);
                 if (placeTick)
                 {
                     // Loaders: guest threads (not g2, the render thread) that read 1 MB or more in the last 2 s, or
                     // that the game gave a priority below normal; they stay loaders for 10 s after their last read.
-                    // None while a movie plays (an XMV frame in the last second): the player's threads read the movie
-                    // as they decode it (a 1280x720 WMV, ~0.8 MB a second) and were taken for loaders, its decoder on
-                    // the little cores at nice 10 (1.0.0.2: on the Moto g06 the PSA movie took 18 s for its 11.4,
-                    // the picture behind the sound; the decoder ~95 % of a little core).
-                    const int64_t movieNs = game::LastMovieFrameNs();
-                    const bool movie = movieNs &&
-                        std::chrono::steady_clock::now().time_since_epoch() - std::chrono::nanoseconds(movieNs) < std::chrono::seconds(1);
+                    // None while a movie plays: the player's threads read the movie as they decode it (a 1280x720
+                    // WMV, ~0.8 MB a second) and were taken for loaders, its decoder on the little cores at nice 10
+                    // (1.0.0.2: on the Moto g06 the PSA movie took 18 s for its 11.4, the picture behind the sound;
+                    // the decoder ~95 % of a little core).
                     if (movie)
                         loaderUntil.clear();
                     for (const Seen& s : seen)
@@ -280,6 +281,9 @@ namespace hostcpu
                     // big cores; the other busy ones (the audio thread g10, the main thread) may run on any core, so
                     // the scheduler moves them to a little one when the big ones are taken (round 4: CP + g2 on the
                     // A75s, g10 on an A55, was the best placement, 29.0 fps against 25.1); a loader, the little ones.
+                    // While a movie plays the busy ones have the big cores too: the chain is light then, and the
+                    // movie's decoder is the one that must keep up with the sound (Moto g06: "any core" left the PSA
+                    // movie at 12.8 s for its 11.4; the big cores, 11.6).
                     static cpu_set_t allSet = [] {
                         cpu_set_t a;
                         CPU_ZERO(&a);
@@ -295,7 +299,7 @@ namespace hostcpu
                         if (!fixed.empty())
                             want = fixedBig(s.name) ? 1 : 0;
                         else if (niceOn)
-                            want = loader ? 0 : chain ? 1 : OursHeavyCandidate(s.name) && heavy++ < s_bigCount + 1 && s.delta >= 30 ? 2 : 0;
+                            want = loader ? 0 : chain ? 1 : OursHeavyCandidate(s.name) && heavy++ < s_bigCount + 1 && s.delta >= 30 ? (movie ? 1 : 2) : 0;
                         else
                             want = OursHeavyCandidate(s.name) && heavy++ < s_bigCount + 1 && s.delta >= 30 ? 1 : 0;
                         auto p = placed.find(s.tid);
