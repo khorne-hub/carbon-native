@@ -4,6 +4,14 @@
 
 [Español más abajo](#español)
 
+## 1.0.0.1
+
+- **Phones whose GPU driver is Vulkan 1.1 without dynamic rendering now show the game.** On them the game ran with its
+  sound, but the screen stayed black. It now draws there with classic render passes: the same picture and the same
+  speed as on the phones that have it.
+- **If the graphics still can't start,** a message says so instead of a black screen, with **Share the log** right
+  there (from Android 14 on, the log's folder can't be opened with a file manager).
+
 ## 1.0.0
 
 The first version of NFS Carbon for Android: your own copy of Need for Speed: Carbon (the Collector's Edition for the
@@ -179,6 +187,14 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
 ---
 
 ## Español
+
+## 1.0.0.1
+
+- **Los teléfonos cuyo driver de la GPU es Vulkan 1.1 sin dynamic rendering ahora muestran el juego.** En ellos el
+  juego andaba con su sonido, pero la pantalla quedaba negra. Ahora ahí dibuja con render passes clásicos: la misma
+  imagen y la misma velocidad que en los teléfonos que lo tienen.
+- **Si los gráficos igual no pueden arrancar,** un cartel lo dice en vez de la pantalla negra, con **Compartir
+  registro** ahí mismo (desde Android 14 la carpeta del registro no se puede abrir con un explorador de archivos).
 
 ## 1.0.0
 
