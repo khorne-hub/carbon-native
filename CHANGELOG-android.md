@@ -4,6 +4,23 @@
 
 [Español más abajo](#español)
 
+## 1.0.0.2
+
+- **Movies and cutscenes play to the end.** From about 20 seconds into a session, the game's movies (the story's
+  cutscenes, the crew's and the bosses' videos, the tutorials, the title's attract movie) could stop on one picture while
+  the sound went on, and a tutorial could show the garage where its video goes. A shortcut meant for races left out the
+  movie's picture. It is never taken while a movie plays now. It showed most where the game's motion blur is off (the
+  low-end mode turns it off).
+- **Movies keep up with their sound on slower phones.** The movie's decoder was taken for a thread loading the game's
+  files and moved to the slow cores: on a moto g06 an 11-second movie took 18. It runs on the fast cores now.
+- **PowerVR (and other Vulkan 1.1 drivers): the crash when the game starts drawing.** 1.0.0.1 closed itself there 3
+  seconds in, on the game's first picture: the driver read the colour slots a picture doesn't use as if they were
+  there. The render passes it draws with now leave those slots out, and the log says step by step how the first
+  pictures' pipelines are made. (We have no PowerVR phone to try it on: tell us how it goes, with the log.)
+- Older Mali drivers (Vulkan 1.1) get the settings of the newer ones (shaders made one at a time, among others).
+- What Vulkan's validation layer reported on our phones, fixed: among it, the draws with clipping off asked for depth
+  clamping also where the GPU doesn't offer it (moto g06).
+
 ## 1.0.0.1
 
 - **Phones whose GPU driver is Vulkan 1.1 without dynamic rendering now show the game.** On them the game ran with its
@@ -187,6 +204,25 @@ Xbox 360, from the USA), native on Android, on the runtime of SpeedBreaker: Carb
 ---
 
 ## Español
+
+## 1.0.0.2
+
+- **Las películas y las cinemáticas se ven hasta el final.** Desde unos 20 segundos de la sesión, las películas del
+  juego (las cinemáticas de la historia, los videos del equipo y de los jefes, los tutoriales, la película del título)
+  podían quedarse en una imagen mientras el sonido seguía, y un tutorial podía mostrar el garaje donde va su video. Un
+  atajo pensado para las carreras dejaba afuera la imagen de la película. Ahora nunca se toma mientras hay una película.
+  Se notaba más con el desenfoque de movimiento del juego apagado (el modo de gama baja lo apaga).
+- **Las películas siguen a su sonido en los teléfonos más lentos.** El decodificador de la película se tomaba por un hilo
+  que carga los archivos del juego y se pasaba a los núcleos lentos: en un moto g06 una película de 11 segundos duraba
+  18. Ahora va en los núcleos rápidos.
+- **PowerVR (y otros drivers de Vulkan 1.1): el cierre cuando el juego empieza a dibujar.** La 1.0.0.1 se cerraba ahí a
+  los 3 segundos, en la primera imagen del juego: el driver leía los lugares de color que una imagen no usa como si
+  estuvieran. Los render passes con los que dibuja ahora los dejan afuera, y el registro cuenta paso a paso cómo se
+  arman los pipelines de las primeras imágenes. (No tenemos un teléfono con PowerVR para probarlo: cuéntanos cómo
+  anda, con el registro.)
+- Los drivers de Mali viejos (Vulkan 1.1) usan los ajustes de los nuevos (los shaders de a uno, entre otros).
+- Lo que marcaba la capa de validación de Vulkan en nuestros teléfonos, arreglado: entre eso, los dibujos sin recorte
+  pedían "depth clamping" también donde la GPU no lo ofrece (moto g06).
 
 ## 1.0.0.1
 
